@@ -223,6 +223,8 @@ static gsa_anisette_t gsa_anisette(const gsa_anisette_t *src) {
 // machine data rides beside them, and the client self-description stays in
 // the header where the Android and Windows clients put it. The client time
 // carries the zone offset, not a Z: that is the spelling both clients send.
+static void plist_dump_log(const plist_t *p, int node, int depth);
+
 static void anisette_to_plist(plistw_t *w, const gsa_anisette_t *an) {
 	char client_time[64];
 	snprintf(client_time, sizeof(client_time), "%s", "");
@@ -691,6 +693,11 @@ bool gsa_login_complete(const gsa_anisette_t *anisette, const char *username,
 	snprintf(out->adsid, sizeof(out->adsid), "%s", adsid);
 	snprintf(out->idms_token, sizeof(out->idms_token), "%s", idms);
 
+	// The complete's whole answer, for the log: the code push's behaviour is
+	// only diagnosable from what Apple actually says here.
+	fprintf(stderr, "gsa< --- complete response ---\n");
+	plist_dump_log(&reply, 0, 0);
+
 	// The second-factor ask lives in Status.au -- the 2FA-pending answer
 	// carries no spd or identity at all, and missing the ask here would
 	// read as a signed-in session whose every field is empty.
@@ -824,6 +831,8 @@ bool gsa_2fa_totp(const gsa_anisette_t *anisette, const gsa_login_t *login, cons
 	plist_t reply;
 	memset(&reply, 0, sizeof(reply));
 	if (ok && plist_parse(out, out_len, &reply)) {
+		fprintf(stderr, "gsa< --- validate response (status %d) ---\n", status);
+		plist_dump_log(&reply, 0, 0);
 		ok = check_error(&reply, error, error_size);
 		plist_free(&reply);
 	} else if (!ok) {
@@ -1069,4 +1078,45 @@ bool gsa_media_tokens(const gsa_anisette_t *anisette, const char *cookies,
 	}
 	fprintf(stderr, "gsa: media music token acquired (%zu bytes)\n", strlen(mus));
 	return true;
+}
+
+// The debug walker: the whole answer's shape to the log, strings trimmed and
+// data sized -- the ground truth the next diagnosis needs.
+static void plist_dump_log(const plist_t *p, int node, int depth) {
+	if (node < 0 || node >= p->count || depth > 6) {
+		return;
+	}
+	for (int i = 0; i < p->count; i++) {
+		if (p->nodes[i].parent != node) {
+			continue;
+		}
+		char line[256];
+		const char *key = p->nodes[i].key ? p->nodes[i].key : "(root)";
+		switch (p->nodes[i].kind) {
+		case PLIST_DICT:
+			snprintf(line, sizeof(line), "%*s%s: dict", depth * 2, "", key);
+			fprintf(stderr, "gsa< %s\n", line);
+			plist_dump_log(p, i, depth + 1);
+			break;
+		case PLIST_ARRAY:
+			snprintf(line, sizeof(line), "%*s%s: array(%d)", depth * 2, "", key, p->count);
+			fprintf(stderr, "gsa< %s\n", line);
+			plist_dump_log(p, i, depth + 1);
+			break;
+		case PLIST_STRING:
+			snprintf(line, sizeof(line), "%*s%s: %.64s", depth * 2, "", key,
+					 p->nodes[i].str ? p->nodes[i].str : "");
+			fprintf(stderr, "gsa< %s\n", line);
+			break;
+		case PLIST_INT:
+			snprintf(line, sizeof(line), "%*s%s: %lld", depth * 2, "", key, p->nodes[i].i);
+			fprintf(stderr, "gsa< %s\n", line);
+			break;
+		case PLIST_DATA:
+			snprintf(line, sizeof(line), "%*s%s: data %zu bytes", depth * 2, "", key,
+					 p->nodes[i].data_len);
+			fprintf(stderr, "gsa< %s\n", line);
+			break;
+		}
+	}
 }
