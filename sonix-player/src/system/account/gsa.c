@@ -217,12 +217,43 @@ static gsa_anisette_t gsa_anisette(const gsa_anisette_t *src) {
 	return *src;
 }
 
+// The cpd's shape is the real client's own, and every field of it is read:
+// the service flags (bootstrap, icscrec, prkgen, svct) tell Apple what kind
+// of login this is -- the second-factor code push is routed by them --, the
+// machine data rides beside them, and the client self-description stays in
+// the header where the Android and Windows clients put it. The client time
+// carries the zone offset, not a Z: that is the spelling both clients send.
 static void anisette_to_plist(plistw_t *w, const gsa_anisette_t *an) {
-	plistw_dict_begin(w, "cpd");
+	char client_time[64];
+	snprintf(client_time, sizeof(client_time), "%s", "");
 	for (int i = 0; i < an->count; i++) {
+		if (strcmp(an->kv[i].key, "X-Apple-I-Client-Time") == 0) {
+			snprintf(client_time, sizeof(client_time), "%s", an->kv[i].value);
+		}
+	}
+	// ...Z -> ...+0000: the same instant, the offset spelling the clients send.
+	size_t zlen = strlen(client_time);
+	if (zlen > 0 && client_time[zlen - 1] == 'Z') {
+		snprintf(client_time + zlen - 1, sizeof(client_time) - zlen + 1, "%s", "+0000");
+	}
+	plistw_dict_begin(w, "cpd");
+	plistw_string(w, "bootstrap", "true");
+	plistw_string(w, "icscrec", "true");
+	plistw_string(w, "loc", "en_US");
+	plistw_string(w, "pbe", "false");
+	plistw_string(w, "prkgen", "true");
+	plistw_string(w, "svct", "iCloud");
+	for (int i = 0; i < an->count; i++) {
+		// the client self-description lives in the header; the client time
+		// was written above in the offset form
+		if (strcmp(an->kv[i].key, "X-Mme-Client-Info") == 0 ||
+			strcmp(an->kv[i].key, "X-Apple-I-Client-Time") == 0) {
+			continue;
+		}
 		// the anisette keys arrive lower-cased; GrandSlam wants them that way
 		plistw_string(w, an->kv[i].key, an->kv[i].value);
 	}
+	plistw_string(w, "X-Apple-I-Client-Time", client_time);
 	plistw_dict_end(w);
 }
 
@@ -700,6 +731,7 @@ bool gsa_login_complete(const gsa_anisette_t *anisette, const char *username,
 
 bool gsa_2fa_totp(const gsa_anisette_t *anisette, const gsa_login_t *login, const char *code,
 				  char *error, size_t error_size) {
+	(void)login;
 	// GET GsService2/validate with the security-code and identity-token
 	// headers, plus the anisette set the other GrandSlam calls carry: the
 	// validate is what marks the identity as second-factor-passed, and it
