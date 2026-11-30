@@ -28,13 +28,6 @@ static void session_path(char *out, size_t size) {
 	snprintf(out, size, "%s/" AMPNATIVE_DIR "/session.txt", account_root);
 }
 
-bool ampnative_signed_in(void) {
-	char path[768];
-	session_path(path, sizeof(path));
-	struct stat st;
-	return root_ready && stat(path, &st) == 0 && st.st_size > 0;
-}
-
 // The session file, one key per line. The GsIdmsToken runs long, so the
 // lines are read generously.
 typedef struct {
@@ -165,6 +158,13 @@ static bool session_load(native_session_t *s) {
 	return s->adsid[0] && s->idms[0];
 }
 
+// A file alone is not a session: the second-factor-pending state saves one
+// too, and calling that signed in would gate the page on nothing.
+bool ampnative_signed_in(void) {
+	native_session_t s;
+	return session_load(&s) && s.adsid[0] && s.idms[0];
+}
+
 // The login struct the session came in on, kept only as long as the save.
 static void login_to_session(const gsa_login_t *login, native_session_t *s) {
 	memset(s, 0, sizeof(*s));
@@ -281,22 +281,12 @@ ampnative_result_t ampnative_2fa(const char *apple_id, const char *password, con
 	if (!anisette_ready(&anisette, error, error_size)) {
 		return AMPNATIVE_FAILED;
 	}
-	native_session_t s;
-	if (!session_load(&s)) {
-		snprintf(error, error_size, "ampnative_no_session");
+	// The validate that marks the second factor carries the security code
+	// and the machine data alone -- no identity exists before it. The
+	// sign-in then runs again, and this time the server lets it through.
+	if (!gsa_2fa_totp(&anisette, NULL, code, error, error_size)) {
 		return AMPNATIVE_FAILED;
 	}
-	gsa_login_t login;
-	memset(&login, 0, sizeof(login));
-	snprintf(login.adsid, sizeof(login.adsid), "%s", s.adsid);
-	snprintf(login.idms_token, sizeof(login.idms_token), "%s", s.idms);
-	if (!gsa_2fa_totp(&anisette, &login, code, error, error_size)) {
-		memset(&login, 0, sizeof(login));
-		return AMPNATIVE_FAILED;
-	}
-	memset(&login, 0, sizeof(login));
-	// The second factor is accepted; the sign-in runs again, and this time
-	// the server lets it through.
 	return run_login(apple_id, password, error, error_size);
 }
 
