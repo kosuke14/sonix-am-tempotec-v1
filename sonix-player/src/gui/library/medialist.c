@@ -2640,7 +2640,7 @@ static void index_theme_refresh(void) {
 	panel_t *panels[] = {&panel_names, &panel_tracks, &panel_artist_albums};
 	for (size_t i = 0; i < sizeof(panels) / sizeof(panels[0]); i++) {
 		if (panels[i]->index_bar) {
-			lv_obj_set_style_bg_color(panels[i]->index_bar, theme()->surface, 0);
+			theme_glass_index_bar(panels[i]->index_bar);
 		}
 		if (panels[i]->index_hint) {
 			lv_obj_set_style_bg_color(panels[i]->index_hint, theme()->accent, 0);
@@ -2664,9 +2664,8 @@ static void index_build(panel_t *p, gui_config_t *cfg) {
 	lv_obj_set_size(p->index_bar, bar_width, bar_height);
 	lv_obj_align(p->index_bar, LV_ALIGN_TOP_RIGHT, -2, content_top + 4);
 	lv_obj_set_style_pad_ver(p->index_bar, INDEX_BAR_PAD_V, 0);
-	lv_obj_set_style_bg_color(p->index_bar, theme()->surface, 0);
-	lv_obj_set_style_bg_opa(p->index_bar, LV_OPA_60, 0);
 	lv_obj_set_style_radius(p->index_bar, bar_width / 2, 0);
+	theme_glass_index_bar(p->index_bar);
 	lv_obj_set_scrollable(p->index_bar, false);
 	lv_obj_set_hidden(p->index_bar, true);
 	lv_obj_set_flex_flow(p->index_bar, LV_FLEX_FLOW_COLUMN);
@@ -3483,6 +3482,7 @@ static void play_artist(panel_t *p, bool shuffled) {
 		}
 	}
 	stamp_last_album(p);
+	device_state_refresh_normalization();
 
 	player_refresh_now_playing();
 	switch_screen(player_screen);
@@ -3545,6 +3545,7 @@ static void play_menu_albums_random_cb(lv_event_t *e) {
 	// The queue is this record, so the chaining knows which one has ended and
 	// can draw the next.
 	playlist_set_album(album);
+	device_state_refresh_normalization();
 	player_refresh_now_playing();
 	switch_screen(player_screen);
 }
@@ -4073,6 +4074,7 @@ static void build_panel(panel_t *p, gui_config_t *cfg, bool is_tracks, int slot_
 		lv_obj_set_hidden(row->button, true);
 		lv_obj_set_event_bubble(row->button, true); // so the player sheet can be dragged in
 		lv_obj_add_event_cb(row->button, row_pressed_cb, LV_EVENT_PRESSED, p);
+		lv_obj_add_event_cb(row->button, row_pressed_cb, LV_EVENT_PRESSING, p);
 		lv_obj_add_event_cb(row->button, row_clicked_cb, LV_EVENT_CLICKED, p);
 		lv_obj_add_event_cb(row->button, row_long_pressed_cb, LV_EVENT_LONG_PRESSED, p);
 
@@ -4111,7 +4113,8 @@ static void build_panel(panel_t *p, gui_config_t *cfg, bool is_tracks, int slot_
 		lv_obj_add_style(row->label, &theme_style_text, 0);
 		lv_obj_set_style_text_font(row->label, ROW_TITLE_FONT, 0);
 		scrolltext_apply(row->label);
-		scrolltext_set_active(row->label, false);
+		/* diagnostic: keep active to verify scrolling works */
+		(void)0;
 
 		row->detail = lv_obj_create(row->text);
 		lv_obj_remove_style_all(row->detail);
@@ -4142,7 +4145,7 @@ static void build_panel(panel_t *p, gui_config_t *cfg, bool is_tracks, int slot_
 		lv_obj_set_style_text_font(row->artist, ROW_DETAIL_FONT, 0);
 		scrolltext_apply(row->artist);
 		scrolltext_set(row->artist, "");
-		scrolltext_set_active(row->artist, false);
+		/* diagnostic: keep active to verify scrolling works */
 		lv_obj_set_hidden(row->artist, true);
 
 		// Out of the flex layout on purpose: it sits in the row's own left

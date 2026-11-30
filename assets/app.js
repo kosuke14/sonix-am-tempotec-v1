@@ -7,6 +7,10 @@
   const button = document.querySelector('#download-button');
   const releaseLink = document.querySelector('#release-link');
   const themeButton = document.querySelector('#theme-button');
+  const changelog = document.querySelector('#release-changelog');
+  const releaseDownloads = document.querySelector('#release-downloads');
+  const releaseCount = document.querySelector('#release-download-count');
+  const releaseCountDate = document.querySelector('#release-count-date');
 
   // Release notes are untrusted Markdown: extract a readable short preview, never HTML.
   function highlights(body) {
@@ -16,6 +20,26 @@
       .replace(/^[-*+]\s+/, '').replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
       .replace(/\s+by @\S+ in https?:\/\/\S+.*$/, '')
       .replace(/[*_`#]/g, '').trim()).filter(Boolean).join(' · ') || window.sonixI18n.t('rel_notes_external');
+  }
+
+  // Keep the release notes readable without rendering untrusted GitHub HTML.
+  function cleanChangelog(body) {
+    return (body || '')
+      .replace(/<img\b[^>]*>/gi, '')
+      .replace(/!\[[^\]]*\]\([^\n)]*\)/g, '')
+      .split(/\r?\n/)
+      .filter(line => !/^\s*(?:\*\*|__)?full changelog(?:\*\*|__)?\s*:/i.test(line))
+      .map(line => line
+        .replace(/\s+by\s+@[-\w]+\s+in\s+(?:https?:\/\/\S+|\[[^\]]+\]\(https?:\/\/[^)]+\))\s*$/i, '')
+        .replace(/\[([^\]]+)\]\(https?:\/\/[^)]+\)/g, '$1')
+        .replace(/^\s*#{1,6}\s+/, '')
+        .replace(/^\s*[-*+]\s+/, '• ')
+        .replace(/\*\*([^*]+)\*\*|__([^_]+)__/g, (_, a, b) => a || b)
+        .replace(/`([^`]+)`/g, '$1')
+        .trimEnd())
+      .join('\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
   }
 
   function uptAsset(release) {
@@ -32,11 +56,17 @@
 
   let shownRelease = false;
   let lastRelease = null;
+  let lastAsOf = null;
   let unavailable = false;
 
-  function render(release) {
+  // asOf is null for live data — confirmed current this very moment, so the
+  // count shows no date line. A Date marks any dated stand-in: the deploy
+  // snapshot (count_as_of) or the localStorage cache (fetchedAt). Those show
+  // "as of …" so the number is never presented as fresher than it is.
+  function render(release, asOf = null) {
     if (!release || typeof release !== 'object') return;
     lastRelease = release;
+    lastAsOf = asOf;
     unavailable = false;
     const asset = uptAsset(release);
     version.textContent = release.tag_name || 'Latest release';
@@ -47,6 +77,20 @@
       : '—';
 
     notes.textContent = highlights(release.body);
+    // Render cleaned notes as text, never as executable markup.
+    if (changelog) changelog.textContent = cleanChangelog(release.body) || window.sonixI18n.t('rel_notes_external');
+    if (releaseDownloads && releaseCount && releaseCountDate) {
+      // A dated source without a usable date is worse than no count at all.
+      const dated = asOf !== null;
+      const validAsOf = dated && !Number.isNaN(asOf.valueOf());
+      const hasCount = asset && Number.isSafeInteger(asset.download_count) && asset.download_count >= 0 && (!dated || validAsOf);
+      releaseDownloads.hidden = !hasCount;
+      if (hasCount) {
+        releaseCount.textContent = new Intl.NumberFormat(document.documentElement.lang || 'en').format(asset.download_count);
+        releaseCountDate.hidden = !validAsOf;
+        if (validAsOf) releaseCountDate.textContent = window.sonixI18n.t('download_count_as_of') + ' ' + new Intl.DateTimeFormat(document.documentElement.lang || 'en', { year: 'numeric', month: 'short', day: 'numeric', timeZone: 'UTC' }).format(asOf);
+      }
+    }
     if (release.html_url && release.html_url.startsWith('https://github.com/')) releaseLink.href = release.html_url;
     const themes = themeAsset(release);
     if (themeButton) {
@@ -72,12 +116,13 @@
     version.textContent = window.sonixI18n.t('rel_unavailable');
     date.textContent = '—';
     notes.textContent = window.sonixI18n.t('rel_failed');
+    if (changelog) changelog.textContent = window.sonixI18n.t('rel_failed');
     button.href = releases;
     button.querySelector('span').textContent = window.sonixI18n.t('view_release').replace(/<[^>]*>/g, '');
   }
 
   function refreshLanguage() {
-    if (lastRelease) render(lastRelease);
+    if (lastRelease) render(lastRelease, lastAsOf);
     else if (unavailable) {
       shownRelease = false;
       showUnavailable();
@@ -87,25 +132,25 @@
   document.addEventListener('sonix:languagechange', refreshLanguage);
   refreshLanguage();
 
-  // The workflow refreshes this JSON at deploy time, so the strip works even
-  // when api.github.com is rate-limited or blocked in the visitor's browser.
+  // The workflow refreshes this JSON at deploy time and on a timer, so the
+  // strip works even when api.github.com is rate-limited or blocked in the
+  // visitor's browser.
   const local = fetch('./assets/release.json?t=' + Date.now(), { cache: 'no-store' })
     .then(response => { if (!response.ok) throw new Error('No local release snapshot'); return response.json(); })
-    .then(render);
+    .then(release => render(release, new Date(release.count_as_of)));
 
   local
     .catch(() => {})
     .finally(() => {
-      fetch(api + '?t=' + Date.now(), {
-        headers: { Accept: 'application/vnd.github+json' },
-        cache: 'no-store',
+      // No cache-busting query on the API URL: sonixReleaseCache keys its
+      // localStorage cache by URL and revalidates with If-None-Match instead,
+      // which keeps the visitor inside the unauthenticated rate limit and
+      // falls back to the last cached answer when the limit is hit anyway.
+      window.sonixReleaseCache.load(api, ({ data, fetchedAt, live }) => {
+        // Never replace a working download with a rate-limit/error payload.
+        if (shownRelease && !uptAsset(data)) return;
+        render(data, live ? null : new Date(fetchedAt));
       })
-        .then(response => { if (!response.ok) throw new Error('Release unavailable'); return response.json(); })
-        .then(live => {
-          // Never replace a working download with a rate-limit/error payload.
-          if (shownRelease && !uptAsset(live)) return;
-          render(live);
-        })
         .catch(showUnavailable);
     });
 
