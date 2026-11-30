@@ -1410,7 +1410,8 @@ ALBUMGRID_UI_SRC = $(ROOT)/tests/ui/test_albumgrid_ui.c $(ROOT)/src/gui/library/
                    $(ROOT)/src/gui/library/albumgrid.c $(ROOT)/src/gui/shell/scrolltext.c \
                    $(ROOT)/src/gui/shell/settingsrow.c \
                    $(ROOT)/src/gui/shell/theme.c $(ROOT)/src/gui/board_profile.c \
-                   $(ROOT)/src/system/core/config.c $(ROOT)/tests/ui/glassbg_stub.c
+                   $(ROOT)/src/system/core/config.c $(ROOT)/tests/ui/glassbg_stub.c \
+                   $(ROOT)/tests/ui/devstate_stub.c
 ALBUMGRID_UI_OBJ = $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(ALBUMGRID_UI_SRC)) \
                    $(BUILD)/ui/src/gui/shell/scrolltext.o \
                    $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(UI_LVGL_SRC))

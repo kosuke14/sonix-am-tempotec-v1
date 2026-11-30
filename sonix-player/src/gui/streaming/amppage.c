@@ -188,7 +188,7 @@ static void *worker_main(void *arg) {
 				memset(job.code, 0, sizeof(job.code));
 			} else if (job.kind == JOB_LOGOUT) {
 				ampnative_logout(); // the native session leaves with the tap
-				result->count = amplocal_logout(result->error, sizeof(result->error)) ? 0 : -1;
+				result->count = 0;
 		} else if (job.kind == JOB_PREVIEW) {
 			// The guest catalog: the row's thirty-second preview, fetched
 			// to the card and then handed to the queue like any local
