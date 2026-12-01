@@ -34,20 +34,18 @@
 // middle is plain framing over the same TLS the rest of the player uses.
 
 #define ANISETTE_DIR ".local/amp-anisette"
-// The first choice is the SideStore community server: its edge takes every
-// client. The iloader one sits behind a Cloudflare front that bans some TLS
-// client signatures outright (error 1010 -- the player's own among them), so
-// it is a fallback for the installs that already work through it, and the
-// second SideStore name rides along for its DNS alone.
-#define ANISETTE_DEFAULT_SERVER "https://ani.sidestore.io"
+// The first choice is jkcoxson's Mac server: it is the one that answered
+// every call of the sign-in flow reliably (the SideStore names hiccup in
+// 502 bursts, and the iloader one bans whole TLS client signatures).
+#define ANISETTE_DEFAULT_SERVER "https://mac-ani.jkcoxson.com"
 #define ANISETTE_TIMEOUT 25
 
 // The servers a failing one hands over to, tried in this order after the
 // user's own choice and the one the current ADI blob was provisioned on.
 static const char *const ANISETTE_FALLBACKS[] = {
+	"https://mac-ani.jkcoxson.com",
+	"https://ani.jkcoxson.com",
 	"https://ani.sidestore.io",
-	"https://anisette-v3.sidestore.io",
-	"https://ani.iloader.app",
 };
 
 // The cross toolchain carries no openssl headers: the entropy comes from

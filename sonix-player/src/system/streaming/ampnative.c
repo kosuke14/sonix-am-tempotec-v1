@@ -232,7 +232,14 @@ static ampnative_result_t run_login(const char *apple_id, const char *password, 
 		// asks Apple to send it, and the answer lands while the user types
 		gsa_anisette_t an;
 		if (anisette_ready(&an, error, error_size)) {
-			gsa_2fa_request_code(&an, login.adsid, login.idms_token, error, error_size);
+			// A failed push is worth seeing: the code can never arrive if
+			// the push hop itself was refused (a flaky server, a 403 gate).
+			if (!gsa_2fa_request_code(&an, login.adsid, login.idms_token, error,
+									  error_size)) {
+				fprintf(stderr, "ampnative: the code push failed: %s\n", error);
+			} else {
+				error[0] = '\0';
+			}
 		}
 		memset(&login, 0, sizeof(login));
 		return AMPNATIVE_2FA;
