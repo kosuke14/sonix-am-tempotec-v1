@@ -511,6 +511,22 @@ $(BUILD)/test_ampitunes: $(ITUNES_SRC) $(ROOT)/src/system/streaming/ampitunes.h
 # the playlist walk, the fMP4 slicing, the wrapper batches and the ADTS
 # re-emission -- against the same local fakes, plus the queue's pseudo-path
 # rules. Plain C, no LVGL, no Apple anything.
+# The MusicKit client: the search in all four kinds, the library's own
+# lists and the drill-downs, against a local socket that serves the JSON.
+# The same URL-and-parse rules the page on the device rides.
+AMPI_SRC = test_ampapi.c $(ROOT)/src/system/streaming/ampapi.c \
+           $(ROOT)/src/system/image/tinfl.c \
+           $(ROOT)/src/system/net/http.c $(ROOT)/src/system/net/tls.c \
+           $(ROOT)/src/system/core/json.c $(ROOT)/src/system/core/config.c \
+           $(ROOT)/src/system/core/lang.c
+.PHONY: ampapi
+ampapi: $(BUILD)/test_ampapi
+	$(BUILD)/test_ampapi
+
+$(BUILD)/test_ampapi: $(AMPI_SRC) $(ROOT)/src/system/streaming/ampapi.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(AMPI_SRC) $(LDFLAGS) $(LDLIBS)
+
 AMPS_SRC = test_ampstream.c support.c $(ROOT)/src/system/streaming/ampstream.c \
            $(ROOT)/src/system/streaming/amplocal.c \
            $(ROOT)/src/system/streaming/ampwrapper.c $(ROOT)/src/system/streaming/ampapi.c \

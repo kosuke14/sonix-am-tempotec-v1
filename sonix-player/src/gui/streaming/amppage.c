@@ -57,16 +57,58 @@ static char pending_user[128], pending_pass[128]; // wiped once the outcome is i
 // One page of search results, which is what the low-end screen needs.
 #define AMP_PAGE 20
 
+// What the one list screen is showing. The four search kinds share the
+// pills, the four library kinds the library screen's rows, and the three
+// drill-downs carry their parent so the back row can restore it.
+typedef enum {
+	VIEW_SEARCH_SONGS = 0,
+	VIEW_SEARCH_ALBUMS,
+	VIEW_SEARCH_ARTISTS,
+	VIEW_SEARCH_PLAYLISTS,
+	VIEW_LIBRARY_SONGS,
+	VIEW_LIBRARY_ALBUMS,
+	VIEW_LIBRARY_ARTISTS,
+	VIEW_LIBRARY_PLAYLISTS,
+	VIEW_ALBUM_TRACKS,
+	VIEW_PLAYLIST_TRACKS,
+	VIEW_ARTIST_ALBUMS,
+	VIEW_COUNT,
+} list_view_t;
+
+static bool view_is_search(list_view_t v) {
+	return v >= VIEW_SEARCH_SONGS && v <= VIEW_SEARCH_PLAYLISTS;
+}
+static bool view_is_library(list_view_t v) {
+	return v >= VIEW_LIBRARY_SONGS && v <= VIEW_LIBRARY_PLAYLISTS;
+}
+// The kind a search or library view lists, the string the API takes.
+static const char *view_kind_api(list_view_t v) {
+	static const char *const kinds[] = {AMPAPI_SONGS, AMPAPI_ALBUMS, AMPAPI_ARTISTS,
+										AMPAPI_PLAYLISTS};
+	return kinds[v % 4];
+}
+static int kind_index(list_view_t v) {
+	return (int)v % 4;
+}
+static const char *view_kind_key(list_view_t v) {
+	static const char *const keys[] = {"amp_kind_songs", "amp_kind_albums", "amp_kind_artists",
+									   "amp_kind_playlists"};
+	return keys[v % 4];
+}
+
 // The same single-mailbox worker shape the other streaming pages use: results
 // own their memory until the GUI takes them, and a late worker can never
 // overwrite a list the GUI is reading.
-typedef enum { JOB_SEARCH, JOB_ALBUM, JOB_PREVIEW, JOB_ME, JOB_LOGIN, JOB_2FA, JOB_LOGOUT }
+typedef enum { JOB_SEARCH, JOB_ALBUM, JOB_PREVIEW, JOB_ME, JOB_LOGIN, JOB_2FA, JOB_LOGOUT,
+			   JOB_DRILL }
 	job_kind_t;
 typedef struct {
 	unsigned serial;
 	job_kind_t kind;
 	char term[64];
-	char album_id[32]; // the catalog album a JOB_ALBUM page lists
+	char album_id[32]; // the collection id a JOB_ALBUM/JOB_DRILL page lists
+	int view;		   // the list view a JOB_SEARCH/JOB_DRILL serves
+	bool library;	   // the drill-down reads the account's own, not the catalog
 	ampapi_song_t song; // the row a JOB_PREVIEW fetches its preview for
 	char username[128]; // the Apple ID, and its password for a sign-in
 	char password[128];
@@ -92,6 +134,16 @@ static job_t pending;
 static result_t *mail;
 static ampapi_song_t *shown;
 static int shown_count;
+static list_view_t view_kind = VIEW_SEARCH_SONGS; // what the list screen shows
+static int search_kind_idx; // the pill the search runs under, 0..3
+static char search_term[64];
+// The list a drill-down came from, restored by the back row.
+static list_view_t parent_view = VIEW_SEARCH_SONGS;
+static bool parent_valid;
+static char parent_title[128];
+static ampapi_song_t *parent_shown;
+static int parent_count;
+static lv_obj_t *library_screen;
 static bool session_signed_in;  // the account row, refreshed from /me
 static char session_apple_id[128];
 
@@ -219,19 +271,36 @@ if (job.kind == JOB_SEARCH) {
 						 config_get("applemusic", "storefront",
 									ampapi_default_storefront()));
 				result->songs = calloc(AMP_PAGE, sizeof(*result->songs));
-				if (result->songs) {
+				if (!result->songs) {
+					result->count = -1;
+				} else if (view_is_library((list_view_t)job.view)) {
+					// The account's own lists: the media token is the
+					// whole ticket, the storefront plays no part.
 					if (have_me && me.authenticated) {
 						result->count =
-							ampapi_search_songs(me.dev_token, me.music_user_token,
-												storefront, job.term, result->songs,
-												AMP_PAGE, result->error,
+							ampapi_library_kind(me.dev_token, me.music_user_token,
+												view_kind_api((list_view_t)job.view),
+												result->songs, AMP_PAGE, result->error,
 												sizeof(result->error));
 					} else {
-						result->count = ampitunes_search(job.term, result->songs, AMP_PAGE,
-														 result->error, sizeof(result->error));
+						result->count = -1;
+						snprintf(result->error, sizeof(result->error),
+								 "amp_not_authenticated");
 					}
+				} else if (have_me && me.authenticated) {
+					result->count =
+						ampapi_search_kind(me.dev_token, me.music_user_token, storefront,
+										   view_kind_api((list_view_t)job.view), job.term,
+										   result->songs, AMP_PAGE, result->error,
+										   sizeof(result->error));
+				} else if (job.view == VIEW_SEARCH_SONGS) {
+					// Unsigned, the token-free iTunes catalog answers the
+					// songs; the other kinds have no free stand-in.
+					result->count = ampitunes_search(job.term, result->songs, AMP_PAGE,
+													 result->error, sizeof(result->error));
 				} else {
 					result->count = -1;
+					snprintf(result->error, sizeof(result->error), "amp_not_authenticated");
 				}
 			} else if (!have_me) {
 				if (job.kind == JOB_ME) {
@@ -269,15 +338,23 @@ if (job.kind == JOB_SEARCH) {
 					result->count = -1;
 				}
 			} else {
+				// The drill-downs one list below another: an album's or
+				// playlist's tracks, an artist's albums -- the catalog's
+				// or, when the list was the library's, the account's own.
 				char storefront[32];
 				snprintf(storefront, sizeof(storefront), "%.20s",
 						 config_get("applemusic", "storefront",
 									ampapi_default_storefront()));
+				ampapi_collection_t what = job.view == VIEW_ALBUM_TRACKS
+											   ? AMPAPI_COLLECTION_ALBUM
+										   : job.view == VIEW_PLAYLIST_TRACKS
+											   ? AMPAPI_COLLECTION_PLAYLIST
+											   : AMPAPI_COLLECTION_ARTIST;
 				result->songs = calloc(AMP_PAGE, sizeof(*result->songs));
 				result->count = result->songs
-					? ampapi_search_songs(me.dev_token, me.music_user_token, storefront,
-										  job.term, result->songs, AMP_PAGE,
-										  result->error, sizeof(result->error))
+					? ampapi_collection(me.dev_token, me.music_user_token, storefront,
+										job.library, what, job.album_id, result->songs,
+										AMP_PAGE, result->error, sizeof(result->error))
 					: -1;
 			}
 			if (have_me) {
@@ -337,7 +414,8 @@ static bool submit(job_t *job) {
 	pthread_cond_signal(&job_ready);
 	pthread_mutex_unlock(&job_lock);
 	busy = true;
-	job_owner = (job->kind == JOB_SEARCH || job->kind == JOB_ALBUM || job->kind == JOB_PREVIEW)
+	job_owner = (job->kind == JOB_SEARCH || job->kind == JOB_ALBUM || job->kind == JOB_DRILL ||
+				 job->kind == JOB_PREVIEW)
 					? list_screen
 					: settings_screen;
 	toast_busy("loading");
@@ -1033,16 +1111,65 @@ static void open_2fa_box(void) {
 // search: the term typed on the keyboard, the page of songs that came back
 // ---------------------------------------------------------------------------
 
-static void run_search(const char *term) {
+static void rebuild_list(void);
+
+// The list screen starts over for a view: the rows go, the busy title goes
+// up. The caller submits the job.
+static void list_clear(list_view_t view) {
 	free(shown);
 	shown = NULL;
 	shown_count = 0;
+	view_kind = view;
 	lv_obj_clean(list_container);
+	lv_obj_scroll_to_y(list_container, 0, LV_ANIM_OFF);
 	lv_label_set_text(list_title, tr("applemusic_searching"));
 	if (lv_screen_active() != list_screen) {
 		switch_screen(list_screen);
 	}
-	job_t job = {.kind = JOB_SEARCH};
+}
+
+// A fresh navigation (a search, a library kind): the parent memory is
+// dropped, the back row will point at the page this came from instead.
+static void list_reset(list_view_t view) {
+	free(parent_shown);
+	parent_shown = NULL;
+	parent_count = 0;
+	parent_valid = false;
+	list_clear(view);
+}
+
+// One list down from another: the current list rides out under the parent
+// pointers, and the back row brings it back without a round trip.
+static void drill_save_parent(void) {
+	free(parent_shown);
+	parent_shown = shown;
+	parent_count = shown_count;
+	parent_valid = shown != NULL;
+	shown = NULL;
+	shown_count = 0;
+	snprintf(parent_title, sizeof(parent_title), "%s", lv_label_get_text(list_title));
+}
+
+// The drill-downs one list below another: an album's or playlist's tracks,
+// an artist's albums. `library` reads the account's own collections rather
+// than the catalog's.
+static void drill_open(job_kind_t kind, list_view_t next, bool library, const char *id,
+					   const char *title) {
+	if (busy) {
+		return;
+	}
+	drill_save_parent();
+	list_clear(next);
+	job_t job = {.kind = kind, .view = next, .library = library};
+	snprintf(job.album_id, sizeof(job.album_id), "%s", id);
+	snprintf(job.term, sizeof(job.term), "%s", title && title[0] ? title : "");
+	submit(&job);
+}
+
+static void run_search(const char *term) {
+	snprintf(search_term, sizeof(search_term), "%s", term);
+	list_reset(VIEW_SEARCH_SONGS + search_kind_idx);
+	job_t job = {.kind = JOB_SEARCH, .view = view_kind};
 	snprintf(job.term, sizeof(job.term), "%s", term);
 	submit(&job);
 }
@@ -1055,18 +1182,12 @@ bool amppage_open_album(const char *album_id, const char *title) {
 	if (!album_id || !album_id[0] || busy) {
 		return false;
 	}
-	free(shown);
-	shown = NULL;
-	shown_count = 0;
-	lv_obj_clean(list_container);
-	lv_label_set_text(list_title, tr("applemusic_searching"));
-	if (lv_screen_active() != list_screen) {
-		switch_screen(list_screen);
-	}
 	// Closing the player sheet comes back to the album list, the way the
 	// Qobuz album page does.
 	switcher_set_player_return(list_screen);
-	job_t job = {.kind = JOB_ALBUM};
+	drill_save_parent();
+	list_clear(VIEW_ALBUM_TRACKS);
+	job_t job = {.kind = JOB_ALBUM, .view = VIEW_ALBUM_TRACKS};
 	snprintf(job.album_id, sizeof(job.album_id), "%s", album_id);
 	snprintf(job.term, sizeof(job.term), "%s",
 			 title && title[0] ? title : tr("applemusic_search"));
@@ -1092,6 +1213,33 @@ static void search_cb(lv_event_t *e) {
 	switch_screen(edit_screen);
 }
 
+// The library: the account's own songs, albums, artists and playlists. The
+// screen holds one row per kind; the list screen does the listing.
+static void open_library_cb(lv_event_t *e) {
+	(void)e;
+	if (busy || switcher_back_drag_active()) {
+		return;
+	}
+	switch_screen(library_screen);
+}
+
+static void open_library_kind_cb(lv_event_t *e) {
+	if (busy || switcher_back_drag_active()) {
+		return;
+	}
+	// The library endpoints are the media token's alone: without a session
+	// there is nothing to list.
+	if (!session_signed_in) {
+		toast_error("amp_not_signed_in");
+		return;
+	}
+	int idx = (int)(intptr_t)lv_event_get_user_data(e);
+	list_reset(VIEW_LIBRARY_SONGS + idx);
+	job_t job = {.kind = JOB_SEARCH, .view = view_kind};
+	snprintf(job.term, sizeof(job.term), "%s", tr(view_kind_key(view_kind)));
+	submit(&job);
+}
+
 static void row_cb(lv_event_t *e) {
 	if (busy || switcher_back_drag_active() || player_sheet_drag_active()) {
 		return;
@@ -1100,43 +1248,109 @@ static void row_cb(lv_event_t *e) {
 	if (index < 0 || index >= shown_count) {
 		return;
 	}
-	// The native playback: the rows carry the DRM-free thirty-second
-	// preview, fetched to the card first and then handed to the queue like
-	// any local file. One track per tap -- the whole page would mean
-	// downloading twenty files to hear one. The full-track FairPlay decrypt
-	// stays behind the ampstream path where a runtime exists.
-	if (!configured() || !shown[index].preview[0]) {
-		job_t job = {.kind = JOB_PREVIEW};
-		job.song = shown[index];
-		submit(&job);
+	ampapi_song_t *row = &shown[index];
+	// The collections drill down: an album or a playlist opens its tracks,
+	// an artist opens the albums. The songs themselves play.
+	bool lib = view_is_library(view_kind);
+	if (view_kind == VIEW_SEARCH_ALBUMS || view_kind == VIEW_LIBRARY_ALBUMS) {
+		drill_open(lib ? JOB_DRILL : JOB_ALBUM, VIEW_ALBUM_TRACKS, lib, row->id, row->title);
 		return;
 	}
-	// Paths are small, fixed and credential-free. The playlist takes copies
-	// synchronously; the bridge retains only the track metadata.
-	char (*paths)[AMP_PATH_MAX] = calloc(AMP_PAGE, sizeof(*paths));
-	const char **pointers = calloc(AMP_PAGE, sizeof(*pointers));
-	int count = 0, selected = 0;
-	char error[192] = "";
-	bool ok = paths && pointers && ampstream_queue(shown, shown_count, index, paths, pointers,
-												   &count, &selected, error, sizeof(error));
-	if (ok) {
-		streamturn_abandon_all();
-		device_state_play_list(pointers, count, selected);
-		player_refresh_now_playing();
-		player_sheet_open(true);
-	} else {
-		// The decrypt runtime is not on the card: the preview plays instead.
-		job_t job = {.kind = JOB_PREVIEW};
-		job.song = shown[index];
-		submit(&job);
+	if (view_kind == VIEW_SEARCH_ARTISTS || view_kind == VIEW_LIBRARY_ARTISTS) {
+		drill_open(JOB_DRILL, VIEW_ARTIST_ALBUMS, lib, row->id, row->title);
+		return;
 	}
-	free(pointers);
-	free(paths);
+	if (view_kind == VIEW_SEARCH_PLAYLISTS || view_kind == VIEW_LIBRARY_PLAYLISTS) {
+		drill_open(JOB_DRILL, VIEW_PLAYLIST_TRACKS, lib, row->id, row->title);
+		return;
+	}
+	// The native playback: the row's DRM-free thirty-second preview, fetched
+	// to the card first and then played like any local file. One track per
+	// tap -- the whole page would mean downloading twenty files to hear one.
+	// The full-track FairPlay decrypt is the research wall it has always
+	// been: the daemon path beneath it only ever answered
+	// "amp_guest_write_failed", so the tap goes straight to what plays.
+	job_t job = {.kind = JOB_PREVIEW};
+	job.song = *row;
+	submit(&job);
+}
+
+// The four kinds share a look wherever they appear: the note for songs,
+// the sleeve for albums, the face for artists, the list for playlists.
+static void kind_row_look(int i, const lv_image_dsc_t **icon, theme_semantic_t *tone) {
+	static const lv_image_dsc_t *const icons[4] = {&icon_music_note, &icon_album,
+												   &icon_artist, &icon_list_music};
+	static const theme_semantic_t tones[4] = {THEME_SEMANTIC_CYAN, THEME_SEMANTIC_BLUE,
+											  THEME_SEMANTIC_GREEN, THEME_SEMANTIC_PURPLE};
+	if (i < 0 || i > 3) {
+		i = 0;
+	}
+	*icon = icons[i];
+	*tone = tones[i];
+}
+
+// The kind pills above a search's results: the same term read as songs,
+// albums, artists or playlists. A tap re-runs the search under the new kind.
+static void kind_pill_cb(lv_event_t *e) {
+	int idx = (int)(intptr_t)lv_event_get_user_data(e);
+	if (busy || switcher_back_drag_active()) {
+		return;
+	}
+	if (kind_index(view_kind) == idx) {
+		return;
+	}
+	search_kind_idx = idx;
+	if (search_term[0]) {
+		run_search(search_term);
+	} else {
+		view_kind = VIEW_SEARCH_SONGS + idx;
+	}
+}
+
+// The back row of a list that went down a level: the parent list comes back
+// from memory when there is one, otherwise the screen the list came from.
+static void back_cb(lv_event_t *e) {
+	(void)e;
+	if (busy || switcher_back_drag_active()) {
+		return;
+	}
+	if (parent_valid && parent_shown) {
+		free(shown);
+		shown = parent_shown;
+		shown_count = parent_count;
+		parent_shown = NULL;
+		parent_count = 0;
+		parent_valid = false;
+		view_kind = parent_view;
+		lv_label_set_text(list_title, parent_title);
+		rebuild_list();
+		return;
+	}
+	if (view_is_library(view_kind) && library_screen) {
+		switch_screen_return_to(library_screen);
+	} else {
+		switch_screen_return_to(amp_screen);
+	}
 }
 
 static void rebuild_list(void) {
 	lv_obj_clean(list_container);
 	lv_obj_scroll_to_y(list_container, 0, LV_ANIM_OFF);
+	// The header: the four kind pills under a search, the back row
+	// everywhere else.
+	if (view_is_search(view_kind)) {
+		lv_obj_t *pill_parent;
+		settingsrow_pills(list_container, "amp_browse", &pill_parent);
+		for (int i = 0; i < 4; i++) {
+			lv_obj_t *pill =
+				settingsrow_pill_text(pill_parent, tr(view_kind_key(VIEW_SEARCH_SONGS + i)),
+									  i, kind_pill_cb);
+			settingsrow_pill_active(pill, kind_index(view_kind) == i);
+		}
+	} else {
+		lv_obj_t *back_row = settingsrow_action(list_container, "amp_back", back_cb, NULL);
+		settingsrow_add_icon(back_row, &icon_chevron_left, THEME_SEMANTIC_CYAN);
+	}
 	if (!shown_count) {
 		lv_obj_t *empty = lv_label_create(list_container);
 		lv_obj_add_style(empty, &theme_style_text_dim, 0);
@@ -1145,13 +1359,24 @@ static void rebuild_list(void) {
 		lv_label_set_text(empty, tr("amp_no_results"));
 		return;
 	}
+	int look = view_is_search(view_kind) || view_is_library(view_kind) ? kind_index(view_kind)
+																	   : 0; // tracks: the note
+	const lv_image_dsc_t *icon;
+	theme_semantic_t tone;
+	kind_row_look(look, &icon, &tone);
 	for (int i = 0; i < shown_count; i++) {
 		lv_obj_t *row = settingsrow_add(list_container, "", NULL, row_cb, (void *)(intptr_t)i);
 		char text[512];
-		snprintf(text, sizeof(text), "%s\n%s", shown[i].title, shown[i].artist);
-		lv_label_set_text(settingsrow_name_label(row), text); // data, not a translation key
-		settingsrow_name_lines(row, 2);
-		settingsrow_add_icon(row, &icon_music_note, THEME_SEMANTIC_CYAN);
+		const char *sub = shown[i].artist[0] ? shown[i].artist : shown[i].album;
+		if (sub[0]) {
+			snprintf(text, sizeof(text), "%s\n%s", shown[i].title, sub);
+			lv_label_set_text(settingsrow_name_label(row), text); // data, not a key
+			settingsrow_name_lines(row, 2);
+		} else {
+			lv_label_set_text(settingsrow_name_label(row), shown[i].title);
+			settingsrow_name_lines(row, 1);
+		}
+		settingsrow_add_icon(row, icon, tone);
 	}
 }
 
@@ -1209,6 +1434,8 @@ void amppage_init(gui_config_t *cfg) {
 	settingsrow_add_icon(row, &icon_music_settings, THEME_SEMANTIC_BLUE);
 	row = settingsrow_action(home, "applemusic_search", search_cb, NULL);
 	settingsrow_add_icon(row, &icon_search, THEME_SEMANTIC_GREEN);
+	row = settingsrow_action(home, "applemusic_library", open_library_cb, NULL);
+	settingsrow_add_icon(row, &icon_list_music, THEME_SEMANTIC_PURPLE);
 	player_sheet_attach_drag(home, true);
 
 	// The settings page, in two states the refresh switches between: the
@@ -1280,6 +1507,21 @@ void amppage_init(gui_config_t *cfg) {
 	list_title = settingsrow_page_title(list_screen);
 	player_sheet_attach_drag(list_container, true);
 
+	// The library screen: one row per kind, each opening the account's own
+	// list on the shared list screen.
+	library_screen = screen();
+	lv_obj_t *lib = settingsrow_page(library_screen, cfg, "applemusic_library");
+	player_sheet_attach_drag(lib, true);
+	for (int i = 0; i < 4; i++) {
+		lv_obj_t *kind_row = settingsrow_action(lib, view_kind_key(VIEW_LIBRARY_SONGS + i),
+												open_library_kind_cb,
+												(void *)(intptr_t)i);
+		const lv_image_dsc_t *icon;
+		theme_semantic_t tone;
+		kind_row_look(i, &icon, &tone);
+		settingsrow_add_icon(kind_row, icon, tone);
+	}
+
 	edit_screen = screen();
 	edit_title = settingsrow_title(edit_screen, cfg, "applemusic_search");
 	edit_field = lv_textarea_create(edit_screen);
@@ -1336,12 +1578,15 @@ static void poll_cb(lv_timer_t *timer) {
 				if (entering_2fa) {
 					open_2fa_box(); // a rejected code asks to be typed again
 				}
-			} else if (result->job.kind == JOB_SEARCH || result->job.kind == JOB_ALBUM) {
+			} else if (result->job.kind == JOB_SEARCH || result->job.kind == JOB_ALBUM ||
+					   result->job.kind == JOB_DRILL) {
 				free(shown);
 				shown = result->songs;
 				result->songs = NULL;
 				shown_count = result->count;
-				if (result->job.kind == JOB_ALBUM) {
+				// The title is the list's name: the term for a search, the
+				// kind for a library list, the collection for a drill-down.
+				if (result->job.term[0]) {
 					lv_label_set_text(list_title, result->job.term);
 				}
 				rebuild_list();
