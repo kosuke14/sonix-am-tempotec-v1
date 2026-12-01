@@ -62,7 +62,13 @@ static uint8_t gmul(uint8_t a, uint8_t b) {
 }
 
 static void aes256_init(aes256_t *ctx, const uint8_t key[32]) {
-	memcpy(ctx->rk, key, 32);
+	// The words load big-endian: every other step in here (the rotation and
+	// substitution by byte position, the round-key byte extraction) reads the
+	// words that way, and a memcpy would hold them in the host's order.
+	for (int i = 0; i < 8; i++) {
+		ctx->rk[i] = ((uint32_t)key[i * 4 + 0] << 24) | ((uint32_t)key[i * 4 + 1] << 16) |
+					 ((uint32_t)key[i * 4 + 2] << 8) | (uint32_t)key[i * 4 + 3];
+	}
 	uint32_t rcon = 1;
 	for (int i = 8; i < 60; i++) {
 		uint32_t t = ctx->rk[i - 1];
@@ -84,17 +90,9 @@ static void aes256_init(aes256_t *ctx, const uint8_t key[32]) {
 }
 
 static void aes256_decrypt_block(const aes256_t *ctx, uint8_t block[16]) {
-	// AddRoundKey(Nr), then InvCipher rounds: ShiftRows/InvSubBytes inverse
-	// order handled with the equivalent straight decrypt loop ( InvShiftRows
-	// + InvSubBytes + AddRoundKey, then InvMixColumns ).
-	static const uint8_t RS[4][16] = {
-		{0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11},
-		{0, 5, 10, 15, 4, 9, 14, 3, 8, 13, 2, 7, 12, 1, 6, 11},
-	};
-	(void)RS;
-	uint8_t s[16];
-	memcpy(s, block, 16);
-	// inverse shift rows table: where each output byte comes from
+	// The FIPS-197 inverse cipher: AddRoundKey(Nr), then per round
+	// InvShiftRows, InvSubBytes, AddRoundKey(round), InvMixColumns -- and the
+	// closing InvShiftRows, InvSubBytes, AddRoundKey(0).
 	static const uint8_t INV_SR[16] = {0, 13, 10, 7, 4, 1, 14, 11, 8, 5, 2, 15, 12, 9, 6, 3};
 	static const uint8_t INV_SBOX[256] = {
 		0x52, 0x09, 0x6a, 0xd5, 0x30, 0x36, 0xa5, 0x38, 0xbf, 0x40, 0xa3, 0x9e, 0x81, 0xf3, 0xd7, 0xfb,
@@ -114,34 +112,44 @@ static void aes256_decrypt_block(const aes256_t *ctx, uint8_t block[16]) {
 		0xa0, 0xe0, 0x3b, 0x4d, 0xae, 0x2a, 0xf5, 0xb0, 0xc8, 0xeb, 0xbb, 0x3c, 0x83, 0x53, 0x99, 0x61,
 		0x17, 0x2b, 0x04, 0x7e, 0xba, 0x77, 0xd6, 0x26, 0xe1, 0x69, 0x14, 0x63, 0x55, 0x21, 0x0c, 0x7d,
 	};
-	for (int round = 14; round >= 1; round--) {
-		// AddRoundKey
-		for (int i = 0; i < 16; i++) {
-			uint32_t rk = ctx->rk[round * 4 + i / 4];
-			s[i] ^= (uint8_t)(rk >> (24 - 8 * (i % 4)));
-		}
+	uint8_t s[16];
+	memcpy(s, block, 16);
+	// AddRoundKey(Nr)
+	for (int i = 0; i < 16; i++) {
+		uint32_t rk = ctx->rk[14 * 4 + i / 4];
+		s[i] ^= (uint8_t)(rk >> (24 - 8 * (i % 4)));
+	}
+	for (int round = 13; round >= 1; round--) {
 		// InvShiftRows + InvSubBytes
 		uint8_t t[16];
 		for (int i = 0; i < 16; i++) {
 			t[i] = INV_SBOX[s[INV_SR[i]]];
 		}
-		// InvMixColumns (skipped on the last round)
-		if (round > 1) {
-			for (int c = 0; c < 4; c++) {
-				uint8_t a0 = t[c * 4], a1 = t[c * 4 + 1], a2 = t[c * 4 + 2], a3 = t[c * 4 + 3];
-				t[c * 4] = (uint8_t)(gmul(a0, 14) ^ gmul(a1, 11) ^ gmul(a2, 13) ^ gmul(a3, 9));
-				t[c * 4 + 1] = (uint8_t)(gmul(a0, 9) ^ gmul(a1, 14) ^ gmul(a2, 11) ^ gmul(a3, 13));
-				t[c * 4 + 2] = (uint8_t)(gmul(a0, 13) ^ gmul(a1, 9) ^ gmul(a2, 14) ^ gmul(a3, 11));
-				t[c * 4 + 3] = (uint8_t)(gmul(a0, 11) ^ gmul(a1, 13) ^ gmul(a2, 9) ^ gmul(a3, 14));
-			}
+		// AddRoundKey(round)
+		for (int i = 0; i < 16; i++) {
+			uint32_t rk = ctx->rk[round * 4 + i / 4];
+			t[i] ^= (uint8_t)(rk >> (24 - 8 * (i % 4)));
 		}
 		memcpy(s, t, 16);
+		// InvMixColumns
+		for (int c = 0; c < 4; c++) {
+			uint8_t a0 = s[c * 4], a1 = s[c * 4 + 1], a2 = s[c * 4 + 2], a3 = s[c * 4 + 3];
+			s[c * 4] = (uint8_t)(gmul(a0, 14) ^ gmul(a1, 11) ^ gmul(a2, 13) ^ gmul(a3, 9));
+			s[c * 4 + 1] = (uint8_t)(gmul(a0, 9) ^ gmul(a1, 14) ^ gmul(a2, 11) ^ gmul(a3, 13));
+			s[c * 4 + 2] = (uint8_t)(gmul(a0, 13) ^ gmul(a1, 9) ^ gmul(a2, 14) ^ gmul(a3, 11));
+			s[c * 4 + 3] = (uint8_t)(gmul(a0, 11) ^ gmul(a1, 13) ^ gmul(a2, 9) ^ gmul(a3, 14));
+		}
+	}
+	// closing InvShiftRows + InvSubBytes + AddRoundKey(0)
+	uint8_t t[16];
+	for (int i = 0; i < 16; i++) {
+		t[i] = INV_SBOX[s[INV_SR[i]]];
 	}
 	for (int i = 0; i < 16; i++) {
 		uint32_t rk = ctx->rk[i / 4];
-		s[i] ^= (uint8_t)(rk >> (24 - 8 * (i % 4)));
+		t[i] ^= (uint8_t)(rk >> (24 - 8 * (i % 4)));
 	}
-	memcpy(block, s, 16);
+	memcpy(block, t, 16);
 }
 
 static void aes256_cbc_decrypt(const aes256_t *ctx, const uint8_t iv[16], const uint8_t *in,
