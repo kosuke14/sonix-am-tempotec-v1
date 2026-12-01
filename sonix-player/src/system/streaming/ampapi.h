@@ -20,6 +20,25 @@ typedef struct {
 	int duration_ms;
 } ampapi_song_t;
 
+// The four kinds MusicKit's search takes in types= and the library lists
+// under /v1/me/library/. One ampapi_song_t carries every kind: for albums
+// and playlists the title is the collection's name, the artist field the
+// artistName (curatorName for playlists), and the id the drill-down handle
+// the collection endpoints below take.
+#define AMPAPI_SONGS "songs"
+#define AMPAPI_ALBUMS "albums"
+#define AMPAPI_ARTISTS "artists"
+#define AMPAPI_PLAYLISTS "playlists"
+
+// The drill-downs one level below a list: a collection's tracks, or an
+// artist's albums. `library` picks the account's own (/v1/me/library/...)
+// over the catalog (/v1/catalog/{storefront}/...).
+typedef enum {
+	AMPAPI_COLLECTION_ALBUM = 0,
+	AMPAPI_COLLECTION_PLAYLIST,
+	AMPAPI_COLLECTION_ARTIST,
+} ampapi_collection_t;
+
 // The storefront the catalog defaults to when the user has not set one: the
 // player's language mapped onto Apple's storefront codes ("Japanese" ->
 // "jp", English -> "us", ...).
@@ -43,5 +62,32 @@ int ampapi_album_tracks(const char *dev_token, const char *music_user_token,
 // The artwork URL at a concrete size, written into out: the template's {w}
 // and {h} are replaced. 300x300 reads well at the player's size.
 void ampapi_artwork_url(const char *template, int side, char *out, size_t size);
+
+// The catalog base, overridable for the tests, which serve the answers from
+// a local socket. NULL or empty keeps the default.
+void ampapi_set_api(const char *base);
+
+// Searches the catalog for one kind. Same contract as ampapi_search_songs;
+// `kind` is one of the four AMPAPI_ strings above (anything else is
+// ampapi_bad_args before any request is made).
+int ampapi_search_kind(const char *dev_token, const char *music_user_token,
+					   const char *storefront, const char *kind, const char *term,
+					   ampapi_song_t *out, int max, char *error, size_t error_size);
+
+// One page of the signed-in account's library: /v1/me/library/{kind}. Needs
+// the media-user-token; the storefront plays no part here.
+int ampapi_library_kind(const char *dev_token, const char *music_user_token,
+						const char *kind, ampapi_song_t *out, int max, char *error,
+						size_t error_size);
+
+// The drill-downs: an album's or playlist's tracks, an artist's albums --
+// from the catalog when `library` is false (storefront matters), from the
+// account's own library when it is true. `id` is the resource's own id as
+// the list above carried it; only letters and digits pass, so the path
+// stays a path.
+int ampapi_collection(const char *dev_token, const char *music_user_token,
+					  const char *storefront, bool library, ampapi_collection_t what,
+					  const char *id, ampapi_song_t *out, int max, char *error,
+					  size_t error_size);
 
 #endif // AMPAPI_H

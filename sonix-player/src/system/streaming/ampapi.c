@@ -10,11 +10,21 @@
 
 // The catalog is Apple's public MusicKit API: the developer token in the
 // Authorization header, the account token in a Cookie -- exactly the pair the
-// wrapper's /me exposes. One GET per call, one JSON answer, nothing cached
-// here beyond what the caller keeps.
+// native session mints. One GET per call, one JSON answer, nothing cached
+// here beyond what the caller keeps. The search, the library's own lists and
+// the drill-downs (an album's tracks, an artist's albums, a playlist's
+// tracks) are all the same shape: a URL, the two tokens, a data[] array of
+// resources -- so the transport and the parse live once in fetch_items() and
+// every public function is a URL and a couple of guards.
 
 #define AMP_API_LIMIT (512 * 1024)
 #define AMP_API_TIMEOUT 20
+
+static char api_base[160] = "https://amp-api.music.apple.com";
+
+void ampapi_set_api(const char *base) {
+	snprintf(api_base, sizeof(api_base), "%s", base && base[0] ? base : api_base);
+}
 
 // With no storefront configured the catalog follows the player's language:
 // the mapping is the device's eleven languages onto Apple's storefront codes.
@@ -72,6 +82,17 @@ static void fill_song(const json_doc_t *doc, int obj, ampapi_song_t *out) {
 	}
 	json_obj_str(doc, attrs, "name", out->title, sizeof(out->title));
 	json_obj_str(doc, attrs, "artistName", out->artist, sizeof(out->artist));
+	// Playlists name a curator instead of an artist, artists carry genres:
+	// the list rows read the artist field, so both land there.
+	if (!out->artist[0]) {
+		json_obj_str(doc, attrs, "curatorName", out->artist, sizeof(out->artist));
+	}
+	if (!out->artist[0]) {
+		int genre = json_path(doc, attrs, "genreNames.0");
+		if (genre >= 0) {
+			json_str_exact(doc, genre, out->artist, sizeof(out->artist));
+		}
+	}
 	json_obj_str(doc, attrs, "albumName", out->album, sizeof(out->album));
 	out->duration_ms = (int)json_obj_long(doc, attrs, "durationInMillis", 0);
 	int art = json_get(doc, attrs, "artwork");
@@ -80,9 +101,11 @@ static void fill_song(const json_doc_t *doc, int obj, ampapi_song_t *out) {
 	}
 	// The DRM-free thirty-second preview: the native playback's audio source
 	// (the full tracks are FairPlay-walled; the previews play as plain m4a).
-	int previews = json_path(doc, attrs, "previews.0.url");
-	if (previews >= 0) {
-		json_obj_str(doc, previews, "url", out->preview, sizeof(out->preview));
+	// The library's own songs carry none -- their rows fall back to the
+	// iTunes lookup by name. The path walk lands on the url's own value.
+	int preview_url = json_path(doc, attrs, "previews.0.url");
+	if (preview_url >= 0) {
+		json_str_exact(doc, preview_url, out->preview, sizeof(out->preview));
 	}
 	// The album the track sits in: MusicKit carries it as the albums
 	// relationship; a top-level collectionId appears on some resources and
@@ -101,33 +124,49 @@ static void fill_song(const json_doc_t *doc, int obj, ampapi_song_t *out) {
 	}
 }
 
-int ampapi_search_songs(const char *dev_token, const char *music_user_token,
-						const char *storefront, const char *term, ampapi_song_t *out, int max,
-						char *error, size_t error_size) {
-	if (error && error_size) {
-		error[0] = '\0';
-	}
-	if (!dev_token || !dev_token[0] || !music_user_token || !music_user_token[0] || !term ||
-		!term[0] || !out || max <= 0) {
-		snprintf(error, error_size, "ampapi_bad_args");
-		return -1;
-	}
-	char headers[2812];
-	snprintf(headers, sizeof(headers), "Authorization: Bearer %s\r\n"
-									   "Cookie: media-user-token=%s\r\n"
-									   "Origin: https://music.apple.com\r\n",
+static void auth_headers(const char *dev_token, const char *music_user_token, char *out,
+						 size_t size) {
+	snprintf(out, size, "Authorization: Bearer %s\r\n"
+						"Cookie: media-user-token=%s\r\n"
+						"Origin: https://music.apple.com\r\n",
 			 dev_token, music_user_token);
+}
 
-	char term_enc[512];
-	http_url_encode(term, term_enc, sizeof(term_enc));
-	char store[32];
-	snprintf(store, sizeof(store), "%.20s",
+static void store_code(const char *storefront, char *out, size_t size) {
+	snprintf(out, size, "%.20s",
 			 storefront && storefront[0] ? storefront : ampapi_default_storefront());
-	char url[640];
-	snprintf(url, sizeof(url),
-			 "https://amp-api.music.apple.com/v1/catalog/%s/search?term=%s&types=songs&limit=%d",
-			 store, term_enc, max > 50 ? 50 : max);
+}
 
+// The four kinds MusicKit's search takes in types= and the library lists.
+static bool valid_kind(const char *kind) {
+	return kind && (strcmp(kind, AMPAPI_SONGS) == 0 || strcmp(kind, AMPAPI_ALBUMS) == 0 ||
+					strcmp(kind, AMPAPI_ARTISTS) == 0 || strcmp(kind, AMPAPI_PLAYLISTS) == 0);
+}
+
+// The ids ride the URL path: catalog album and artist ids are digits,
+// library ids letters and digits, catalog playlist ids carry a dot
+// ("pl.f59a..."). Letters, digits, dots and dashes pass; anything that
+// could bend the path -- slashes, question marks, a ".." climb -- is
+// refused before a request exists.
+static bool safe_id(const char *id) {
+	if (!id || !id[0] || strstr(id, "..")) {
+		return false;
+	}
+	for (const char *c = id; *c; c++) {
+		if ((*c < '0' || *c > '9') && (*c < 'a' || *c > 'z') && (*c < 'A' || *c > 'Z') &&
+			*c != '.' && *c != '-') {
+			return false;
+		}
+	}
+	return true;
+}
+
+// One GET whose answer carries a data[] array of resources at `data_path`
+// (a dotted path from the root), filled through fill_song. The count of
+// rows is returned, -1 on transport failure and -2 on an API error body or
+// a body that is not the JSON it promised.
+static int fetch_items(const char *url, const char *headers, const char *data_path,
+					   ampapi_song_t *out, int max, char *error, size_t error_size) {
 	char *body = NULL;
 	size_t len = 0;
 	int status = 0;
@@ -151,9 +190,7 @@ int ampapi_search_songs(const char *dev_token, const char *music_user_token,
 	}
 	free(body);
 	int root = json_root(&doc);
-	int results = json_get(&doc, root, "results");
-	int songs = json_path(&doc, results >= 0 ? results : root, "songs");
-	int data = json_get(&doc, songs >= 0 ? songs : root, "data");
+	int data = json_path(&doc, root, data_path);
 	int count = 0;
 	if (data >= 0) {
 		int total = json_len(&doc, data);
@@ -161,6 +198,8 @@ int ampapi_search_songs(const char *dev_token, const char *music_user_token,
 			int item = json_at(&doc, data, i);
 			if (item >= 0) {
 				fill_song(&doc, item, &out[count]);
+				// A row without an id has no playback and no drill-down:
+				// dead weight either way.
 				if (out[count].id[0]) {
 					count++;
 				}
@@ -171,81 +210,96 @@ int ampapi_search_songs(const char *dev_token, const char *music_user_token,
 	return count;
 }
 
+int ampapi_search_kind(const char *dev_token, const char *music_user_token,
+					   const char *storefront, const char *kind, const char *term,
+					   ampapi_song_t *out, int max, char *error, size_t error_size) {
+	if (error && error_size) {
+		error[0] = '\0';
+	}
+	if (!dev_token || !dev_token[0] || !music_user_token || !music_user_token[0] || !term ||
+		!term[0] || !out || max <= 0 || !valid_kind(kind)) {
+		snprintf(error, error_size, "ampapi_bad_args");
+		return -1;
+	}
+	char term_enc[512];
+	http_url_encode(term, term_enc, sizeof(term_enc));
+	char store[32];
+	store_code(storefront, store, sizeof(store));
+	char headers[2812];
+	auth_headers(dev_token, music_user_token, headers, sizeof(headers));
+	char url[900];
+	snprintf(url, sizeof(url), "%s/v1/catalog/%s/search?term=%s&types=%.20s&limit=%d",
+			 api_base, store, term_enc, kind, max > 50 ? 50 : max);
+	char path[64];
+	snprintf(path, sizeof(path), "results.%.20s.data", kind);
+	return fetch_items(url, headers, path, out, max, error, error_size);
+}
+
+int ampapi_search_songs(const char *dev_token, const char *music_user_token,
+						const char *storefront, const char *term, ampapi_song_t *out, int max,
+						char *error, size_t error_size) {
+	return ampapi_search_kind(dev_token, music_user_token, storefront, AMPAPI_SONGS, term, out,
+							  max, error, error_size);
+}
+
+int ampapi_library_kind(const char *dev_token, const char *music_user_token,
+						const char *kind, ampapi_song_t *out, int max, char *error,
+						size_t error_size) {
+	if (error && error_size) {
+		error[0] = '\0';
+	}
+	if (!dev_token || !dev_token[0] || !music_user_token || !music_user_token[0] || !out ||
+		max <= 0 || !valid_kind(kind)) {
+		snprintf(error, error_size, "ampapi_bad_args");
+		return -1;
+	}
+	// The library follows the account, not the storefront: one URL per kind.
+	char headers[2812];
+	auth_headers(dev_token, music_user_token, headers, sizeof(headers));
+	char url[512];
+	snprintf(url, sizeof(url), "%s/v1/me/library/%.20s?limit=%d", api_base, kind,
+			 max > 100 ? 100 : max);
+	return fetch_items(url, headers, "data", out, max, error, error_size);
+}
+
+int ampapi_collection(const char *dev_token, const char *music_user_token,
+					  const char *storefront, bool library, ampapi_collection_t what,
+					  const char *id, ampapi_song_t *out, int max, char *error,
+					  size_t error_size) {
+	if (error && error_size) {
+		error[0] = '\0';
+	}
+	if (!dev_token || !dev_token[0] || !music_user_token || !music_user_token[0] || !out ||
+		max <= 0 || !safe_id(id) ||
+		(what != AMPAPI_COLLECTION_ALBUM && what != AMPAPI_COLLECTION_PLAYLIST &&
+		 what != AMPAPI_COLLECTION_ARTIST)) {
+		snprintf(error, error_size, "ampapi_bad_args");
+		return -1;
+	}
+	char headers[2812];
+	auth_headers(dev_token, music_user_token, headers, sizeof(headers));
+	// Albums and playlists answer with their tracks, artists with their
+	// albums -- the last path piece.
+	static const char *const section[] = {"albums", "playlists", "artists"};
+	const char *leaf = what == AMPAPI_COLLECTION_ARTIST ? "albums" : "tracks";
+	char url[768];
+	if (library) {
+		snprintf(url, sizeof(url), "%s/v1/me/library/%s/%s/%s?limit=%d", api_base,
+				 section[what], id, leaf, max > 100 ? 100 : max);
+	} else {
+		char store[32];
+		store_code(storefront, store, sizeof(store));
+		snprintf(url, sizeof(url), "%s/v1/catalog/%s/%s/%s/%s?limit=%d", api_base, store,
+				 section[what], id, leaf, max > 100 ? 100 : max);
+	}
+	return fetch_items(url, headers, "data", out, max, error, error_size);
+}
+
 // The tracks of one catalog album, in the album's own order. The response
 // root carries the songs directly (no results.songs nesting like search).
 int ampapi_album_tracks(const char *dev_token, const char *music_user_token,
 						const char *storefront, const char *album_id, ampapi_song_t *out,
 						int max, char *error, size_t error_size) {
-	if (error && error_size) {
-		error[0] = '\0';
-	}
-	if (!dev_token || !dev_token[0] || !music_user_token || !music_user_token[0] ||
-		!album_id || !album_id[0] || !out || max <= 0) {
-		snprintf(error, error_size, "ampapi_bad_args");
-		return -1;
-	}
-	// The id is digits-only by construction (it came from the catalog);
-	// refusing anything else keeps the path a path.
-	for (const char *c = album_id; *c; c++) {
-		if (*c < '0' || *c > '9') {
-			snprintf(error, error_size, "ampapi_bad_args");
-			return -1;
-		}
-	}
-	char headers[2812];
-	snprintf(headers, sizeof(headers), "Authorization: Bearer %s\r\n"
-									   "Cookie: media-user-token=%s\r\n"
-									   "Origin: https://music.apple.com\r\n",
-			 dev_token, music_user_token);
-
-	char store[32];
-	snprintf(store, sizeof(store), "%.20s",
-			 storefront && storefront[0] ? storefront : ampapi_default_storefront());
-	char url[640];
-	snprintf(url, sizeof(url),
-			 "https://amp-api.music.apple.com/v1/catalog/%s/albums/%s/tracks?limit=%d", store,
-			 album_id, max > 100 ? 100 : max);
-
-	char *body = NULL;
-	size_t len = 0;
-	int status = 0;
-	http_req_t req = {
-		.extra_headers = headers, .want_error_body = true, .allow_empty_body = true};
-	if (!http_request(url, &req, &body, &len, AMP_API_LIMIT, AMP_API_TIMEOUT, &status)) {
-		snprintf(error, error_size, "%s", http_last_error() ? http_last_error() : "ampapi_failed");
-		return -1;
-	}
-	if (status != 200) {
-		snprintf(error, error_size, "ampapi_http_%d", status);
-		free(body);
-		return -2;
-	}
-
-	json_doc_t doc;
-	if (!json_parse(body, &doc)) {
-		free(body);
-		snprintf(error, error_size, "ampapi_bad_json");
-		return -2;
-	}
-	free(body);
-	int root = json_root(&doc);
-	int data = json_get(&doc, root, "data");
-	int count = 0;
-	if (data >= 0) {
-		int total = json_len(&doc, data);
-		for (int i = 0; i < total && count < max; i++) {
-			int item = json_at(&doc, data, i);
-			if (item >= 0) {
-				fill_song(&doc, item, &out[count]);
-				// An album page's rows play by adam id, so a row without one
-				// is dead weight -- but keep the album's own title rows out
-				// of the way entirely.
-				if (out[count].id[0]) {
-					count++;
-				}
-			}
-		}
-	}
-	json_free(&doc);
-	return count;
+	return ampapi_collection(dev_token, music_user_token, storefront, false,
+							 AMPAPI_COLLECTION_ALBUM, album_id, out, max, error, error_size);
 }
