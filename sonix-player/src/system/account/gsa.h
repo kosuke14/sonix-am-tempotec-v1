@@ -98,6 +98,13 @@ bool gsa_login_complete(const gsa_anisette_t *anisette, const char *username,
 bool gsa_2fa_totp(const gsa_anisette_t *anisette, const gsa_login_t *login, const char *code,
 				  char *error, size_t error_size);
 
+// Triggers the second-factor code push to the account's trusted devices:
+// the /auth/verify/trusteddevice hop the real clients call once the SRP
+// login answers with the second-factor ask. `adsid` + `idms` are the
+// identity the pending sign-in issued.
+bool gsa_2fa_request_code(const gsa_anisette_t *anisette, const char *adsid,
+						  const char *idms, char *error, size_t error_size);
+
 // The app token an Apple service rides on, the "apptokens" operation: asked
 // with the session's identity (adsid + GsIdmsToken) and signed with the
 // session key, it returns the token `app_name` recognises. The music app's
