@@ -78,6 +78,15 @@ static void fill_song(const json_doc_t *doc, int obj, ampapi_song_t *out) {
 	if (art >= 0) {
 		json_obj_str(doc, art, "url", out->artwork, sizeof(out->artwork));
 	}
+	// The DRM-free thirty-second preview: the native playback's audio source
+	// (the full tracks are FairPlay-walled; the previews play as plain m4a).
+	int previews = json_get(doc, attrs, "previews");
+	if (previews >= 0) {
+		int first = json_len(&doc, previews) > 0 ? json_at(&doc, previews, 0) : -1;
+		if (first >= 0) {
+			json_obj_str(doc, first, "url", out->preview, sizeof(out->preview));
+		}
+	}
 	// The album the track sits in: MusicKit carries it as the albums
 	// relationship; a top-level collectionId appears on some resources and
 	// is the fallback.
