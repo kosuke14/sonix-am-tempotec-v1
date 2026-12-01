@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #define GSA_ENDPOINT "https://gsa.apple.com/grandslam/GsService2"
@@ -1131,4 +1132,122 @@ static void plist_dump_log(const plist_t *p, int node, int depth) {
 			break;
 		}
 	}
+}
+
+// The second-factor code push: the /auth/verify/trusteddevice hop the real
+// clients call once the SRP login answers with the second-factor ask.
+// Without it Apple never pushes the code -- the login just sits pending.
+bool gsa_2fa_request_code(const gsa_anisette_t *anisette, const char *adsid,
+						  const char *idms, char *error, size_t error_size) {
+	if (error && error_size) {
+		error[0] = '\0';
+	}
+	if (!anisette || !adsid[0] || !idms[0]) {
+		snprintf(error, error_size, "gsa_2fa_req_bad_args");
+		return false;
+	}
+	char anisette_h[2048] = "";
+	for (int i = 0; i < anisette->count; i++) {
+		size_t len = strlen(anisette_h);
+		snprintf(anisette_h + len, sizeof(anisette_h) - len, "%s: %s\r\n",
+				 anisette->kv[i].key, anisette->kv[i].value);
+	}
+	// the identity token: base64(dsid ":" idms) -- the adsid plays the dsid
+	char ident_pair[1280];
+	snprintf(ident_pair, sizeof(ident_pair), "%s:%s", adsid, idms);
+	char ident_b64[1792];
+	{
+		static const char alphabet[] =
+			"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+		size_t plen = strlen(ident_pair), o = 0;
+		for (size_t i = 0; i + 2 < plen && o + 4 < sizeof(ident_b64); i += 3) {
+			uint32_t v = ((uint32_t)(uint8_t)ident_pair[i] << 16) |
+						 ((uint32_t)(uint8_t)ident_pair[i + 1] << 8) | (uint8_t)ident_pair[i + 2];
+			ident_b64[o++] = alphabet[(v >> 18) & 63];
+			ident_b64[o++] = alphabet[(v >> 12) & 63];
+			ident_b64[o++] = alphabet[(v >> 6) & 63];
+			ident_b64[o++] = alphabet[v & 63];
+		}
+		if (plen % 3 == 1 && o + 4 < sizeof(ident_b64)) {
+			uint32_t v = (uint32_t)(uint8_t)ident_pair[plen - 1] << 16;
+			ident_b64[o++] = alphabet[(v >> 18) & 63];
+			ident_b64[o++] = alphabet[(v >> 12) & 63];
+			ident_b64[o++] = '=';
+			ident_b64[o++] = '=';
+		} else if (plen % 3 == 2 && o + 4 < sizeof(ident_b64)) {
+			uint32_t v = ((uint32_t)(uint8_t)ident_pair[plen - 2] << 16) |
+						 ((uint32_t)(uint8_t)ident_pair[plen - 1] << 8);
+			ident_b64[o++] = alphabet[(v >> 18) & 63];
+			ident_b64[o++] = alphabet[(v >> 6) & 63];
+			ident_b64[o++] = '=';
+			ident_b64[o] = '\0';
+		}
+		ident_b64[o] = '\0';
+	}
+	// the device-date header the hop carries: local time with the zone offset
+	char date_header[96] = "";
+	{
+		time_t t = time(NULL);
+		struct tm tm;
+		localtime_r(&t, &tm);
+		char ds[64];
+		strftime(ds, sizeof(ds), "%FT%T%z", &tm);
+		snprintf(date_header, sizeof(date_header), "X-Apple-I-Client-Time: %s\r\n", ds);
+	}
+	char headers[6144];
+	snprintf(headers, sizeof(headers),
+			 "Content-Type: text/x-xml-plist\r\n"
+			 "User-Agent: Xcode\r\n"
+			 "Accept: text/x-xml-plist\r\n"
+			 "Accept-Language: en-us\r\n"
+			 "X-Apple-App-Info: com.apple.gs.xcode.auth\r\n"
+			 "X-Xcode-Version: 11.2 (11B41)\r\n"
+			 "X-Apple-Identity-Token: %s\r\n"
+			 "%s" // anisette (MD, MD-M, MD-LU, MD-RINFO, Device-Id, Client-Info, Locale, TimeZone)
+			 "%s",
+			 ident_b64, anisette_h, date_header);
+
+	http_req_t req;
+	memset(&req, 0, sizeof(req));
+	req.http_11 = true;
+	req.user_agent = "Xcode";
+	req.extra_headers = headers;
+	req.allow_empty_body = true;
+	req.want_error_body = true;
+	char *body = NULL;
+	size_t len = 0;
+	int status = 0;
+	gsa_tls_guard_t tls_guard;
+	gsa_tls_begin(&tls_guard);
+	bool sent = http_request("https://gsa.apple.com/auth/verify/trusteddevice", &req, &body,
+							 &len, 256 * 1024, 30, &status);
+	gsa_tls_end(&tls_guard);
+	if (!sent) {
+		const char *why = http_last_error();
+		snprintf(error, error_size, "gsa_2fa_req_%d%s%s", status, why ? " " : "", why ? why : "");
+		free(body);
+		return false;
+	}
+	// The answer's own Status names the outcome: a 200 with ec 0 means the
+	// code is on its way to the trusted devices.
+	plist_t reply;
+	memset(&reply, 0, sizeof(reply));
+	bool ok = plist_parse(body, len, &reply);
+	if (ok) {
+		fprintf(stderr, "gsa< --- code-push response ---\n");
+		plist_dump_log(&reply, 0, 0);
+		ok = check_error(&reply, error, error_size);
+		plist_free(&reply);
+	} else {
+		// a non-plist answer (an HTML interstitial, a bare 401) -- the log
+		// keeps the head for diagnosis
+		fprintf(stderr, "gsa< code-push non-plist (status %d): %.80s\n", status,
+				body ? body : "");
+		snprintf(error, error_size, "gsa_2fa_req_%d", status);
+	}
+	free(body);
+	if (ok) {
+		fprintf(stderr, "gsa: the second-factor code was pushed to the trusted devices\n");
+	}
+	return ok;
 }

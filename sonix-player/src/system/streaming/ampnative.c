@@ -228,6 +228,12 @@ static ampnative_result_t run_login(const char *apple_id, const char *password, 
 		native_session_t s;
 		login_to_session(&login, &s);
 		session_save(&s);
+		// the code push does not fire by itself: the trusted-device hop
+		// asks Apple to send it, and the answer lands while the user types
+		gsa_anisette_t an;
+		if (anisette_ready(&an, error, error_size)) {
+			gsa_2fa_request_code(&an, login.adsid, login.idms_token, error, error_size);
+		}
 		memset(&login, 0, sizeof(login));
 		return AMPNATIVE_2FA;
 	}
