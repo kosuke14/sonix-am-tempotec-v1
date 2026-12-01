@@ -360,6 +360,7 @@ bool ampnative_me(ampnative_me_t *out, char *error, size_t error_size) {
 	}
 	gsa_anisette_t anisette;
 	if (!anisette_ready(&anisette, error, error_size)) {
+		fprintf(stderr, "ampnative: me: the anisette refused: %s\n", error);
 		return false;
 	}
 	// the guid the token service keys the device by: the same device id the
@@ -374,6 +375,7 @@ bool ampnative_me(ampnative_me_t *out, char *error, size_t error_size) {
 	if (!gsa_media_tokens(&anisette, s.cookies, guid, out->dev_token, sizeof(out->dev_token),
 						  out->music_user_token, sizeof(out->music_user_token), error,
 						  error_size)) {
+		fprintf(stderr, "ampnative: me: the tokens would not mint: %s\n", error);
 		return false;
 	}
 	snprintf(out->dsid, sizeof(out->dsid), "%s", s.adsid);

@@ -276,18 +276,24 @@ if (job.kind == JOB_SEARCH) {
 				} else if (view_is_library((list_view_t)job.view)) {
 					// The account's own lists: the media token is the
 					// whole ticket, the storefront plays no part.
-					if (have_me && me.authenticated) {
+					if (have_me) {
 						result->count =
 							ampapi_library_kind(me.dev_token, me.music_user_token,
 												view_kind_api((list_view_t)job.view),
 												result->songs, AMP_PAGE, result->error,
 												sizeof(result->error));
-					} else {
+					} else if (!result->error[0] ||
+							   strcmp(result->error, "ampnative_no_session") == 0) {
+						// no session on the card: the friendly message
 						result->count = -1;
 						snprintf(result->error, sizeof(result->error),
 								 "amp_not_authenticated");
+					} else {
+						// a session, but the tokens would not mint: the
+						// anisette or the token service has the word
+						result->count = -1;
 					}
-				} else if (have_me && me.authenticated) {
+				} else if (have_me) {
 					result->count =
 						ampapi_search_kind(me.dev_token, me.music_user_token, storefront,
 										   view_kind_api((list_view_t)job.view), job.term,
@@ -298,9 +304,12 @@ if (job.kind == JOB_SEARCH) {
 					// songs; the other kinds have no free stand-in.
 					result->count = ampitunes_search(job.term, result->songs, AMP_PAGE,
 													 result->error, sizeof(result->error));
-				} else {
+				} else if (!result->error[0] ||
+						   strcmp(result->error, "ampnative_no_session") == 0) {
 					result->count = -1;
 					snprintf(result->error, sizeof(result->error), "amp_not_authenticated");
+				} else {
+					result->count = -1; // the mint failure is already the message
 				}
 			} else if (!have_me) {
 				if (job.kind == JOB_ME) {
@@ -1228,9 +1237,10 @@ static void open_library_kind_cb(lv_event_t *e) {
 		return;
 	}
 	// The library endpoints are the media token's alone: without a session
-	// there is nothing to list.
-	if (!session_signed_in) {
-		toast_error("amp_not_signed_in");
+	// there is nothing to list. The card, not the last job's snapshot -- a
+	// fresh start has run no job yet, and a sign-out lands between jobs.
+	if (!ampnative_signed_in()) {
+		toast_error("amp_not_authenticated");
 		return;
 	}
 	int idx = (int)(intptr_t)lv_event_get_user_data(e);
@@ -1409,13 +1419,12 @@ static void open_settings_cb(lv_event_t *e) {
 	settings_refresh();
 	switch_screen(settings_screen);
 	// The account row reads a fresh snapshot rather than remembering last
-	// time: the daemon's session can lapse, or be restored, behind our back,
-	// and the native session lives on the card. The same job doubles as the
-	// connection test.
-	if (session_signed_in) {
-		job_t job = {.kind = JOB_ME};
-		submit(&job);
-	}
+	// time: the session can lapse, or be restored, behind our back, and the
+	// native session lives on the card. The same job doubles as the
+	// connection test -- and on a fresh start it is the first reader of the
+	// card, so the cached flag does not stand in for the file.
+	job_t job = {.kind = JOB_ME};
+	submit(&job);
 }
 
 void amppage_init(gui_config_t *cfg) {
