@@ -670,6 +670,10 @@ bool gsa_login_complete(const gsa_anisette_t *anisette, const char *username,
 		plist_t spd_plist;
 		memset(&spd_plist, 0, sizeof(spd_plist));
 		if (plist_parse((const char *)plain, spd_len, &spd_plist)) {
+			// What the session actually carries, for the log: the identity
+			// and the keys are the whole point of this blob.
+			fprintf(stderr, "gsa< --- spd decrypted ---\n");
+			plist_dump_log(&spd_plist, 0, 0);
 			int ad = plist_get(&spd_plist, "adsid");
 			int gt = plist_get(&spd_plist, "GsIdmsToken");
 			if (ad >= 0 && plist_str(&spd_plist, ad)) {
