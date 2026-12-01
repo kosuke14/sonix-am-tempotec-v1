@@ -42,7 +42,6 @@ static lv_obj_t *list_container, *list_title, *store_value;
 static lv_obj_t *account_value, *anisette_value;
 static lv_obj_t *login_row, *signout_row, *test_row, *store_row, *anisette_row,
 			  *account_row;
-static lv_obj_t *guest_row, *guest_value;
 static lv_obj_t *quality_card, *lyrics_card, *lyrics_switch, *note_quality, *note_2fa,
 	*note_settings;
 static lv_obj_t *quality_pill[2], *quality_pills_parent;
@@ -546,11 +545,10 @@ static bool configured(void) {
 // and the refresh decides who is on the page.
 static void settings_refresh(void) {
 	bool signed_in = session_signed_in;
-	bool tree_ready = ampguest_present();
 	lv_obj_t *const login_only[] = {login_row, note_2fa};
 	lv_obj_t *const always[] = {store_row, anisette_row, quality_card,
 								lyrics_card, test_row, note_settings,
-								note_quality, guest_row};
+								note_quality};
 	lv_obj_t *const signed_rows[] = {account_row, signout_row};
 	for (size_t i = 0; i < sizeof(login_only) / sizeof(*login_only); i++) {
 		if (login_only[i]) {
@@ -566,10 +564,6 @@ static void settings_refresh(void) {
 		if (signed_rows[i]) {
 			lv_obj_set_hidden(signed_rows[i], !signed_in);
 		}
-	}
-	if (guest_value) {
-		lv_label_set_text(guest_value, tree_ready ? tr("amp_guest_installed")
-												  : tr("amp_guest_tree_missing"));
 	}
 	lv_label_set_text(store_value, draft_store[0] ? draft_store : tr("amp_not_set"));
 	lv_label_set_text(anisette_value,
@@ -755,14 +749,6 @@ static void servers_rebuild(void) {
 	}
 	settingsrow_add(servers_container, "amp_anisette_custom", NULL,
 					pick_server_custom_cb, NULL);
-}
-
-static void guest_fetch_cb(lv_event_t *e) {
-	(void)e;
-	if (busy || switcher_back_drag_active() || ampguest_busy()) {
-		return;
-	}
-	ampguest_fetch_start();
 }
 
 static void open_servers_cb(lv_event_t *e) {
@@ -1114,11 +1100,12 @@ static void row_cb(lv_event_t *e) {
 	if (index < 0 || index >= shown_count) {
 		return;
 	}
-	// The guest rows have no stream behind them: what plays is the
-	// thirty-second preview, fetched to the card first and then handed to
-	// the queue like any local file. One track per tap -- the whole page
-	// would mean downloading twenty files to hear one.
-	if (!session_signed_in) {
+	// The native playback: the rows carry the DRM-free thirty-second
+	// preview, fetched to the card first and then handed to the queue like
+	// any local file. One track per tap -- the whole page would mean
+	// downloading twenty files to hear one. The full-track FairPlay decrypt
+	// stays behind the ampstream path where a runtime exists.
+	if (!configured() || !shown[index].preview[0]) {
 		job_t job = {.kind = JOB_PREVIEW};
 		job.song = shown[index];
 		submit(&job);
@@ -1138,7 +1125,10 @@ static void row_cb(lv_event_t *e) {
 		player_refresh_now_playing();
 		player_sheet_open(true);
 	} else {
-		toast_error(error[0] ? error : "amp_out_of_memory");
+		// The decrypt runtime is not on the card: the preview plays instead.
+		job_t job = {.kind = JOB_PREVIEW};
+		job.song = shown[index];
+		submit(&job);
 	}
 	free(pointers);
 	free(paths);
@@ -1255,9 +1245,6 @@ void amppage_init(gui_config_t *cfg) {
 	settingsrow_add_icon(signout_row, &icon_close, THEME_SEMANTIC_RED);
 	test_row = settingsrow_action(container, "amp_connect_save", test_cb, NULL);
 	settingsrow_add_icon(test_row, &icon_wifi_high, THEME_SEMANTIC_GREEN);
-	guest_row = settingsrow_add(container, "amp_guest_download", &guest_value,
-								guest_fetch_cb, NULL);
-	settingsrow_add_icon(guest_row, &icon_download, THEME_SEMANTIC_CYAN);
 	note_settings = add_note(container, "amp_settings_note");
 	note_2fa = add_note(container, "amp_2fa_note");
 	player_sheet_attach_drag(container, true);
@@ -1328,26 +1315,6 @@ static void poll_cb(lv_timer_t *timer) {
 	if (amp_servers_done != servers_seen) {
 		servers_seen = amp_servers_done;
 		servers_rebuild();
-	}
-	// The guest tree fetch: the progress rides the row's value while it
-	// runs; the finish flips the row to "on the card".
-	static bool guest_was_busy;
-	bool guest_busy = ampguest_busy();
-	if (guest_busy != guest_was_busy || guest_busy) {
-		guest_was_busy = guest_busy;
-		if (guest_value) {
-			char text[96];
-			if (guest_busy) {
-				int p = ampguest_progress();
-				snprintf(text, sizeof(text), "%s %d%%", tr("amp_guest_running"),
-						 p < 0 ? 0 : p);
-			} else {
-				snprintf(text, sizeof(text), "%s",
-						 ampguest_present() ? tr("amp_guest_installed")
-											: tr("amp_guest_tree_missing"));
-			}
-			lv_label_set_text(guest_value, text);
-		}
 	}
 	pthread_mutex_lock(&job_lock);
 	result_t *result = mail;
