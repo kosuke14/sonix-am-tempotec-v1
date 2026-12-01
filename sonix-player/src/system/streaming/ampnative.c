@@ -281,12 +281,24 @@ ampnative_result_t ampnative_2fa(const char *apple_id, const char *password, con
 	if (!anisette_ready(&anisette, error, error_size)) {
 		return AMPNATIVE_FAILED;
 	}
-	// The validate that marks the second factor carries the security code
-	// and the machine data alone -- no identity exists before it. The
-	// sign-in then runs again, and this time the server lets it through.
-	if (!gsa_2fa_totp(&anisette, NULL, code, error, error_size)) {
+	// The validate carries the security code AND the identity the pending
+	// sign-in issued (the spd's adsid + GsIdmsToken -- the AES fix made
+	// them readable). Apple ties the code to that identity.
+	gsa_login_t login;
+	memset(&login, 0, sizeof(login));
+	native_session_t pending;
+	if (session_load(&pending)) {
+		// the identity the pending sign-in was issued
+		snprintf(login.adsid, sizeof(login.adsid), "%s", pending.adsid);
+		snprintf(login.idms_token, sizeof(login.idms_token), "%s", pending.idms);
+	}
+	if (!gsa_2fa_totp(&anisette, &login, code, error, error_size)) {
+		memset(&login, 0, sizeof(login));
 		return AMPNATIVE_FAILED;
 	}
+	memset(&login, 0, sizeof(login));
+	// The second factor is accepted; the sign-in runs again, and this time
+	// the server lets it through.
 	return run_login(apple_id, password, error, error_size);
 }
 
