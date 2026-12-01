@@ -175,6 +175,8 @@ static void *worker_main(void *arg) {
 				// the same credentials, which are still in the pending pair.
 				ampnative_result_t nr = ampnative_2fa(pending_user, pending_pass, job.code,
 													  result->error, sizeof(result->error));
+				memset(pending_user, 0, sizeof(pending_user));
+				memset(pending_pass, 0, sizeof(pending_pass));
 				if (nr == AMPNATIVE_OK) {
 					result->count = 0;
 				} else if (configured()) {
@@ -942,8 +944,9 @@ static void remember_maybe_save(void) {
 	if (pending_user[0] && pending_pass[0]) {
 		creds_save(pending_user, pending_pass);
 	}
-	memset(pending_user, 0, sizeof(pending_user));
-	memset(pending_pass, 0, sizeof(pending_pass));
+	// The pending pair STAYS: the second-factor hop re-runs the login with
+	// it, and wiping it here would send that hop an empty username
+	// ("Username is invalid"). The worker wipes the pair once the flow ends.
 }
 
 static void remember_cb(lv_event_t *e) {
