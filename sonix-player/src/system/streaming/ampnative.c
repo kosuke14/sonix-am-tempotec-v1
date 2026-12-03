@@ -224,10 +224,17 @@ static ampnative_result_t run_login(const char *apple_id, const char *password, 
 	}
 	memset(a, 0, sizeof(a));
 	if (login.result == GSA_NEEDS_2FA_TOTP || login.result == GSA_NEEDS_2FA_SMS) {
-		// the identity half of the session is kept: the validate hop needs it
-		native_session_t s;
-		login_to_session(&login, &s);
-		session_save(&s);
+		// The 2FA-pending answer carries no spd, so adsid/idms_token are
+		// empty here. Saving an empty session would make session_load()
+		// fail on the next run and leave the library stuck on
+		// "not authenticated". Only save when the server actually handed
+		// over an identity; the validate hop works without it anyway
+		// (gsa_2fa_totp sends the security code alone when there is none).
+		if (login.adsid[0] && login.idms_token[0]) {
+			native_session_t s;
+			login_to_session(&login, &s);
+			session_save(&s);
+		}
 		// the code push does not fire by itself: the trusted-device hop
 		// asks Apple to send it, and the answer lands while the user types
 		gsa_anisette_t an;
@@ -235,7 +242,7 @@ static ampnative_result_t run_login(const char *apple_id, const char *password, 
 			// A failed push is worth seeing: the code can never arrive if
 			// the push hop itself was refused (a flaky server, a 403 gate).
 			if (!gsa_2fa_request_code(&an, login.adsid, login.idms_token, error,
-									  error_size)) {
+					error_size)) {
 				fprintf(stderr, "ampnative: the code push failed: %s\n", error);
 			} else {
 				error[0] = '\0';
