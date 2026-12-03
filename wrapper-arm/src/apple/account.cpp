@@ -5,6 +5,8 @@
 
 #include "apple/account.hpp"
 
+#include "apple/provision.hpp"
+
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -376,6 +378,23 @@ bool AuthRuntime::initialize(Loader& loader, const std::string& libs_dir) {
     static const char* nameservers[2] = {"8.8.8.8", "8.8.4.4"};
     if (g_auth.resolv_set_nameservers_for_net) {
         g_auth.resolv_set_nameservers_for_net(0, nameservers, 2, ".");
+    }
+
+    // The machine's ADI provisioning: without it the login's own anisette
+    // calls fail, and the credentials callback loops on the refusal. The
+    // walk is the URL bag and the two dispatch posts, on the guest's own
+    // curl, against the identity the base dir keeps.
+    {
+        auto parts = device_info_parts();
+        std::string android_id = parts.size() >= 9 ? parts[8] : std::string();
+        std::string model = parts.size() >= 5 ? parts[4] : std::string("Samsung S9");
+        std::string os_ver = parts.size() >= 4 ? parts[3] : std::string("10");
+        std::string build = parts.size() >= 6 ? parts[5] : std::string("7663313");
+        std::string client_info = "<" + model + "> <" +
+                                  (parts.size() >= 3 ? parts[2] : std::string("Android")) + ";" +
+                                  os_ver + ";" + build +
+                                  "> <com.apple.AuthKit/1 (com.apple.akd/1.0)>";
+        wrapper::apple::adi_ensure_provisioned(base_dir_, libs_dir, android_id, client_info);
     }
 
     if (!init_foothill()) {

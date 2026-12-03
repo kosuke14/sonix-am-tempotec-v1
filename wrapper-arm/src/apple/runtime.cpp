@@ -156,6 +156,8 @@ jint fake_AttachCurrentThread(JavaVM*, void** env, void*) {
 
 JavaVM* g_fake_vm = nullptr;
 
+}  // namespace
+
 void init_fake_jvm() {
     static void* table[8];
     table[4] = (void*)fake_AttachCurrentThread;  // AttachCurrentThread
@@ -167,7 +169,9 @@ void init_fake_jvm() {
     g_fake_vm = (JavaVM*)&fake_vm_struct;
 }
 
-}  // namespace
+void* init_fake_vm() {
+    return (void*)g_fake_vm;
+}
 
 bool Runtime::initialize(const Loader& loader) {
     if (initialized_) {

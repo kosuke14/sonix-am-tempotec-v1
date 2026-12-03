@@ -41,4 +41,12 @@ private:
     std::mutex decrypt_mutex_;
 };
 
+// The fake JNI VM the obfuscated layers' JNI_OnLoad needs before anything
+// in them answers. The loader's own init runs it for the decrypt path; the
+// auth path's ADI provisioning calls it before the ADI layer.
+void init_fake_jvm();
+
+// The VM init_fake_jvm() installed, for the JNI_OnLoad calls that follow.
+void* init_fake_vm();
+
 }  // namespace wrapper::apple
