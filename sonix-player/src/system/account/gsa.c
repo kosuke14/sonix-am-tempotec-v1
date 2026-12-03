@@ -639,6 +639,8 @@ bool gsa_login_complete(const gsa_anisette_t *anisette, const char *username,
 		return false;
 	}
 
+	fprintf(stderr, "gsa: complete collected %zu bytes of cookies\n",
+			strlen(out->cookies));
 	// M2 verifies the server
 	size_t m2_len = 0;
 	const uint8_t *m2 = plist_data(&reply, resp_get(&reply, "M2"), &m2_len);
@@ -694,9 +696,13 @@ bool gsa_login_complete(const gsa_anisette_t *anisette, const char *username,
 				out->sk_len = (int)kl;
 			}
 			const uint8_t *cv = plist_data(&spd_plist, plist_get(&spd_plist, "c"), &kl);
-			if (cv && kl && kl <= sizeof(out->c)) {
-				memcpy(out->c, cv, kl);
-				out->c_len = (int)kl;
+			if (cv && kl) {
+				fprintf(stderr, "gsa: spd carries c of %zu bytes (buffer %zu)\n", kl,
+						sizeof(out->c));
+				if (kl <= sizeof(out->c)) {
+					memcpy(out->c, cv, kl);
+					out->c_len = (int)kl;
+				}
 			}
 			plist_free(&spd_plist);
 		}

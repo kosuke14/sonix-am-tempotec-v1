@@ -37,7 +37,7 @@ typedef struct {
 	char music[2048];
 	uint8_t sk[64];
 	int sk_len;
-	uint8_t c[64];
+	uint8_t c[256]; // Apple's c runs 168 bytes; 64 clipped it to nothing
 	int c_len;
 	char cookies[3072];
 } native_session_t;
@@ -98,7 +98,7 @@ static bool session_save(const native_session_t *s) {
 	if (!f) {
 		return false;
 	}
-	char sk_hex[129], c_hex[129];
+	char sk_hex[129], c_hex[2 * sizeof(((native_session_t *)0)->c) + 1];
 	hex_encode(s->sk, (size_t)s->sk_len, sk_hex, sizeof(sk_hex));
 	hex_encode(s->c, (size_t)s->c_len, c_hex, sizeof(c_hex));
 	fprintf(f, "adsid=%s\nidms=%s\npt=%s\nmusic=%s\nsk=%s\nc=%s\n", s->adsid, s->idms, s->pt,

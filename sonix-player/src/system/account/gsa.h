@@ -80,7 +80,7 @@ typedef struct {
 	// with. Zeroed after use by the caller that is done with them.
 	uint8_t sk[64];
 	int sk_len;
-	uint8_t c[64];
+	uint8_t c[256]; // Apple's c runs 168 bytes; 64 clipped it to nothing
 	int c_len;
 } gsa_login_t;
 
