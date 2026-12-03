@@ -756,7 +756,8 @@ bool gsa_login_complete(const gsa_anisette_t *anisette, const char *username,
 
 
 bool gsa_2fa_totp(const gsa_anisette_t *anisette, const gsa_login_t *login, const char *code,
-				  char *error, size_t error_size) {
+				  char *error, size_t error_size, char *collect_cookies,
+				  size_t collect_cookies_size) {
 	(void)login;
 	// GET GsService2/validate with the security-code and identity-token
 	// headers, plus the anisette set the other GrandSlam calls carry: the
@@ -832,6 +833,8 @@ bool gsa_2fa_totp(const gsa_anisette_t *anisette, const gsa_login_t *login, cons
 	req.want_error_body = true;
 	req.http_11 = true;
 	req.user_agent = GSA_USER_AGENT;
+	req.collect_cookies = collect_cookies;
+	req.collect_cookies_size = collect_cookies_size;
 	char *out = NULL;
 	size_t out_len = 0;
 	int status = 0;
@@ -846,6 +849,8 @@ bool gsa_2fa_totp(const gsa_anisette_t *anisette, const gsa_login_t *login, cons
 				 why ? why : "");
 		return false;
 	}
+	fprintf(stderr, "gsa: validate collected %zu bytes of cookies\n",
+			collect_cookies && collect_cookies[0] ? strlen(collect_cookies) : 0);
 	bool ok = status == 200;
 	plist_t reply;
 	memset(&reply, 0, sizeof(reply));

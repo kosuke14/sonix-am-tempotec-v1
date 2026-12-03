@@ -96,7 +96,8 @@ bool gsa_login_complete(const gsa_anisette_t *anisette, const char *username,
 
 // The second factor: the six-digit code from a trusted device.
 bool gsa_2fa_totp(const gsa_anisette_t *anisette, const gsa_login_t *login, const char *code,
-				  char *error, size_t error_size);
+				  char *error, size_t error_size, char *collect_cookies,
+				  size_t collect_cookies_size);
 
 // Triggers the second-factor code push to the account's trusted devices:
 // the /auth/verify/trusteddevice hop the real clients call once the SRP

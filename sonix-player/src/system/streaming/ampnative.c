@@ -159,10 +159,12 @@ static bool session_load(native_session_t *s) {
 }
 
 // A file alone is not a session: the second-factor-pending state saves one
-// too, and calling that signed in would gate the page on nothing.
+// too (identity, no cookies), and calling that signed in would gate the
+// page on nothing -- the account row said signed in while every call
+// answered "no session", and the sign-in row hid behind the lie.
 bool ampnative_signed_in(void) {
 	native_session_t s;
-	return session_load(&s) && s.adsid[0] && s.idms[0];
+	return session_load(&s) && s.adsid[0] && s.idms[0] && s.cookies[0];
 }
 
 // The login struct the session came in on, kept only as long as the save.
@@ -251,12 +253,31 @@ static ampnative_result_t run_login(const char *apple_id, const char *password, 
 	// warm, and everything is written to the card together.
 	native_session_t s;
 	login_to_session(&login, &s);
+	// A re-login after a validated second factor can come back without the
+	// cookie jar: whatever the validate hop set still counts.
+	if (!s.cookies[0]) {
+		native_session_t prev;
+		if (session_load(&prev) && prev.cookies[0]) {
+			snprintf(s.cookies, sizeof(s.cookies), "%s", prev.cookies);
+			fprintf(stderr, "ampnative: the re-login brought no cookies; "
+							"keeping the validate hop's %zu bytes\n",
+					strlen(prev.cookies));
+		}
+	}
 	char token[2048] = "";
 	if (gsa_app_token(&anisette, &login, MUSIC_APP_NAME, token, sizeof(token), error,
 					  error_size)) {
 		snprintf(s.music, sizeof(s.music), "%s", token);
 	}
 	memset(&login, 0, sizeof(login)); // the keys and tokens never linger
+	// A session without its cookie jar is the pending state wearing a
+	// success: every media call would answer "no session" while the page
+	// called it signed in. Saying so now is the whole diagnosis.
+	if (!s.cookies[0]) {
+		session_save(&s); // the identity stays, a later 2FA can finish it
+		snprintf(error, error_size, "amp_no_cookies");
+		return AMPNATIVE_FAILED;
+	}
 	bool saved = session_save(&s);
 	memset(&s, 0, sizeof(s));
 	if (!saved) {
@@ -305,11 +326,22 @@ ampnative_result_t ampnative_2fa(const char *apple_id, const char *password, con
 		snprintf(login.adsid, sizeof(login.adsid), "%s", pending.adsid);
 		snprintf(login.idms_token, sizeof(login.idms_token), "%s", pending.idms);
 	}
-	if (!gsa_2fa_totp(&anisette, &login, code, error, error_size)) {
+	char validate_cookies[3072] = "";
+	if (!gsa_2fa_totp(&anisette, &login, code, error, error_size, validate_cookies,
+					  sizeof(validate_cookies))) {
 		memset(&login, 0, sizeof(login));
 		return AMPNATIVE_FAILED;
 	}
 	memset(&login, 0, sizeof(login));
+	// Whatever the validate earned rides the pending session forward: the
+	// re-login below keeps the jar when its own answer brings none.
+	if (validate_cookies[0]) {
+		native_session_t carry;
+		if (session_load(&carry) && !carry.cookies[0]) {
+			snprintf(carry.cookies, sizeof(carry.cookies), "%s", validate_cookies);
+			session_save(&carry);
+		}
+	}
 	// The second factor is accepted; the sign-in runs again, and this time
 	// the server lets it through.
 	return run_login(apple_id, password, error, error_size);
