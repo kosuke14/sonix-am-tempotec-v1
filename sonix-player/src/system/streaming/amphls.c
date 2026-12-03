@@ -335,16 +335,40 @@ const char *amphls_key_for(const amphls_playlist_t *list, int index) {
 // ---------------------------------------------------------------------------
 
 // [applemusic] quality: 0 = AAC 256 (the master's default pick), 1 = the
-// data-saver HE-AAC 64. The lossless and Dolby Atmos variants the master
-// also offers have no decoder on this device, so they are not choices here.
+// data-saver HE-AAC 64, 2 = the lossless ALAC variant. The device's decoder
+// only accepts ADTS AAC, so ALAC lands in the ring as-is and the decoder
+// refuses it -- but the pick is recorded here so a future decoder can take
+// it, and nothing breaks trying. Dolby Atmos exists in the master too and is
+// not a choice.
 amphls_codec_t amphls_preferred_codec(void) {
-	return config_get_int("applemusic", "quality", 0) == 1 ? AMPHLS_CODEC_HE_AAC : AMPHLS_CODEC_AAC;
+	int q = config_get_int("applemusic", "quality", 0);
+	if (q == 1) {
+		return AMPHLS_CODEC_HE_AAC;
+	}
+	if (q == 2) {
+		return AMPHLS_CODEC_ALAC;
+	}
+	return AMPHLS_CODEC_AAC;
 }
 
 bool amphls_pick_preferred(const char *master_text, const char *master_url, char *variant_url,
-						   size_t variant_size) {
+		size_t variant_size) {
 	amphls_codec_t first = amphls_preferred_codec();
-	amphls_codec_t second = first == AMPHLS_CODEC_AAC ? AMPHLS_CODEC_HE_AAC : AMPHLS_CODEC_AAC;
-	return amphls_pick_variant(master_text, master_url, first, variant_url, variant_size) ||
-		   amphls_pick_variant(master_text, master_url, second, variant_url, variant_size);
+	amphls_codec_t seconds[2] = {AMPHLS_CODEC_COUNT, AMPHLS_CODEC_COUNT};
+	int n = 0;
+	if (first != AMPHLS_CODEC_AAC) {
+		seconds[n++] = AMPHLS_CODEC_AAC;
+	}
+	if (first != AMPHLS_CODEC_HE_AAC) {
+		seconds[n++] = AMPHLS_CODEC_HE_AAC;
+	}
+	if (amphls_pick_variant(master_text, master_url, first, variant_url, variant_size)) {
+		return true;
+	}
+	for (int i = 0; i < n; i++) {
+		if (amphls_pick_variant(master_text, master_url, seconds[i], variant_url, variant_size)) {
+			return true;
+		}
+	}
+	return false;
 }
