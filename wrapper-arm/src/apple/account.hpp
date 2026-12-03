@@ -116,6 +116,7 @@ private:
 // The bootstrap entry the IPC layer calls once after the loader is up:
 // initializes AuthRuntime and probes the cached session. Safe to re-call.
 bool auth_bootstrap(Loader& loader, const std::string& libs_dir);
+bool auth_ensure_initialized(Loader& loader, const std::string& libs_dir);
 
 // The playback dispatch: runs the subscriber PurchaseRequest for `adam_id`
 // and serializes its MZ-protocol plist into {"songList":[...]} JSON (each

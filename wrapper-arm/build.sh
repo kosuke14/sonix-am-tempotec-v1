@@ -31,7 +31,7 @@ fi
 FLAGS="--target=$TRIPLE --sysroot=$SYSROOT -march=$ARCH -O2 -Wall -Wextra -Werror -std=c++17 -Isrc"
 mkdir -p build
 OBJS=""
-for f in main ipc apple/loader apple/decrypt apple/runtime apple/guestelf apple/cxa_type_match apple/account apple/provision; do
+for f in main ipc apple/loader apple/decrypt apple/runtime apple/guestelf apple/cxa_type_match apple/account apple/provision apple/tlshook; do
     obj="build/$(basename "$f").o"
     clang++ $FLAGS -c "src/$f.cpp" -o "$obj"
     OBJS="$OBJS $obj"
@@ -74,7 +74,7 @@ UNWIND_DIR="$NDK/toolchains/llvm/prebuilt/linux-x86_64/lib/clang/18/lib/linux"
 UNWIND_PATH="$UNWIND_DIR/$([ "$TARGET" = i386 ] && echo i386 || echo arm)/libunwind.a"
 mkdir -p build/static-objs
 STATIC_OBJS=""
-for f in main ipc apple/loader apple/decrypt apple/runtime apple/guestelf apple/cxa_type_match apple/account apple/provision; do
+for f in main ipc apple/loader apple/decrypt apple/runtime apple/guestelf apple/cxa_type_match apple/account apple/provision apple/tlshook; do
     obj="build/static-objs/$(basename "$f").o"
     clang++ --target="$STATIC_TRIPLE" --sysroot="$SYSROOT" -march="$ARCH" -O2 -std=c++17 -Isrc \
         -c "src/$f.cpp" -o "$obj"

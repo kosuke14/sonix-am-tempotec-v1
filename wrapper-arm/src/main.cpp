@@ -20,6 +20,8 @@
 // talk to anyway: the three entry points the Apple libs import become
 // no-ops here.
 #include <cstdarg>
+#include <dlfcn.h>
+
 extern "C" int __android_log_print(int prio, const char* tag, const char* fmt, ...) {
     if (std::getenv("AMP_APPLE_LOG")) {
         char buf[512];
@@ -37,6 +39,66 @@ extern "C" int __android_log_write(int prio, const char* tag, const char* text) 
     }
     return 0;
 }
+// The system property reads, logged and answered: the Android libs build
+// their device config out of these, and under qemu-user there is no
+// property area behind bionic's /dev/__properties__ (the reads came back
+// ENOENT twice before the first socket went out). The executable's symbols
+// win over the libc's at load, so this is the one place to answer them.
+// The libc's own answers come through first -- this logs and fills the
+// gaps, so nothing the real bionic would have said is lost.
+extern "C" int __system_property_get(const char* name, char* value) {
+    static const struct { const char* name; const char* value; } props[] = {
+        {"ro.build.version.sdk", "30"},
+        {"ro.build.version.release", "10"},
+        {"ro.build.version.security_patch", "2023-01-01"},
+        {"ro.build.type", "user"},
+        {"ro.build.tags", "release-keys"},
+        {"ro.build.fingerprint",
+         "samsung/starltexx/starlte:10/QQG1.190730.0/G960FXXS9DTJA:user/release-keys"},
+        {"ro.product.model", "SM-G960F"},
+        {"ro.product.brand", "samsung"},
+        {"ro.product.manufacturer", "samsung"},
+        {"ro.product.device", "starlte"},
+        {"ro.product.name", "starltexx"},
+        {"ro.hardware", "exynos9810"},
+        {"ro.arch", "exynos9810"},
+        {"ro.board.platform", "exynos5"},
+        {"ro.debuggable", "0"},
+        {"ro.secure", "1"},
+        {"ro.zygote", "zygote32"},
+        {"sys.boot_completed", "1"},
+        {"persist.sys.timezone", "Asia/Tokyo"},
+        {"persist.sys.locale", "en-US"},
+        {"net.dns1", "8.8.8.8"},
+    };
+    if (!name || !value) {
+        return 0;
+    }
+    // the real bionic's answer first: RTLD_NEXT, never a dlopen -- the
+    // loader itself reads properties and a dlopen here would recurse into
+    // this function until the stack is gone
+    using get_fn = int (*)(const char*, char*);
+    static get_fn real = (get_fn)dlsym(RTLD_NEXT, "__system_property_get");
+    int real_len = real ? real(name, value) : 0;
+    if (real_len > 0) {
+        return real_len;
+    }
+    for (const auto& p : props) {
+        if (std::strcmp(name, p.name) == 0) {
+            std::strcpy(value, p.value);
+            if (std::getenv("AMP_PROP_LOG")) {
+                std::fprintf(stderr, "prop[%s] -> %s\n", name, p.value);
+            }
+            return (int)strlen(p.value);
+        }
+    }
+    if (std::getenv("AMP_PROP_LOG")) {
+        std::fprintf(stderr, "prop[%s] -> (empty)\n", name);
+    }
+    value[0] = '\0';
+    return 0;
+}
+
 extern "C" int __android_log_vprint(int prio, const char* tag, const char* fmt, void* ap) {
     if (std::getenv("AMP_APPLE_LOG") && fmt && ap) {
         char buf[512];

@@ -940,7 +940,11 @@ bool harvest_tokens(const abi::shared_ptr& req_ctx, const std::string& guid, Tok
     dev_msg.init(nullptr);
     g_auth.HTTPMessage_ctor_c1(dev_msg.sp.obj, std::string("https://sf-api-token-service.itunes.apple.com/apiToken"),
                                std::string("GET"));
-    UrlResult dev = run_request(req_ctx, dev_msg, {{"guid", guid}});
+    // The token service wants its client named: the lite wrapper passes
+    // clientId=musicAndroid&version=1 and the bare call answers 429
+    // "Missing clientId parameter".
+    UrlResult dev = run_request(req_ctx, dev_msg,
+                                {{"guid", guid}, {"clientId", "musicAndroid"}, {"version", "1"}});
     if (!dev.ok || dev.error_code) {
         std::fprintf(stderr, "auth: dev token failed code=%d what=%s\n", dev.error_code,
                      dev.error_what.c_str());
@@ -1238,11 +1242,25 @@ bool playback_dispatch(const std::string& adam_id, std::string* body, std::strin
     return true;
 }
 
+// The loader and the libs dir, kept for the worker's deferred init.
+static Loader* g_deferred_loader = nullptr;
+static std::string g_deferred_libs_dir;
+
 void Account::worker_main() {
     AuthRuntime& rt = AuthRuntime::instance();
     if (!rt.initialized() || !rt.request_ctx().obj) {
-        finish_failed("auth runtime not initialized", -1);
-        return;
+        // the deferred init runs HERE, on the flow's own thread: the ctx
+        // and everything the 3.6.0 stack keeps per-thread land together
+        extern bool auth_ensure_initialized(Loader&, const std::string&);
+        if (!auth_ensure_initialized(*g_deferred_loader, g_deferred_libs_dir)) {
+            finish_failed("auth runtime not initialized", -1);
+            return;
+        }
+        rt = AuthRuntime::instance();
+        if (!rt.initialized() || !rt.request_ctx().obj) {
+            finish_failed("auth runtime not initialized", -1);
+            return;
+        }
     }
     const abi::shared_ptr req_ctx = rt.request_ctx();
     if (!req_ctx.obj) { return; }
@@ -1366,6 +1384,16 @@ bool auth_current_tokens(Tokens* out) {
 }
 
 bool auth_bootstrap(Loader& loader, const std::string& libs_dir) {
+    // The runtime's initialize is DEFERRED to the first login: the 3.6.0
+    // stack keeps thread-local state (the Mescal session the anisette
+    // calls ride), and the ctx built on the ipc thread left the flow's
+    // thread with an empty one -- the flow failed before its first socket.
+    g_deferred_loader = &loader;
+    g_deferred_libs_dir = libs_dir;
+    return true;
+}
+
+bool auth_ensure_initialized(Loader& loader, const std::string& libs_dir) {
     if (!AuthRuntime::instance().initialize(loader, libs_dir)) {
         return false;
     }
