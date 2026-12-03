@@ -41,6 +41,9 @@ int curl_easy_setopt(void* curl, int option, ...) {
     if (!real_setopt) {
         return -1;
     }
+    if (getenv("AMP_CURL_LOG")) {
+        std::fprintf(stderr, "curl< setopt %d\n", option);
+    }
     va_list args;
     va_start(args, option);
     void* param = va_arg(args, void*);
@@ -67,7 +70,13 @@ int curl_easy_perform(void* curl) {
     if (!real_perform) {
         return -1;
     }
+    if (getenv("AMP_CURL_LOG")) {
+        std::fprintf(stderr, "curl< perform\n");
+    }
     int rc = real_perform(curl);
+    if (getenv("AMP_CURL_LOG")) {
+        std::fprintf(stderr, "curl> perform -> %d\n", rc);
+    }
     // the handshake reset happens before any request bytes are written, so
     // repeating the transfer once with the library default is safe
     if (rc != 35 /* SSL_CONNECT_ERROR */ || !tls_mode) {
