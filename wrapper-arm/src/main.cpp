@@ -31,8 +31,21 @@ extern "C" int __android_log_print(int prio, const char* tag, const char* fmt, .
     }
     return 0;
 }
-extern "C" int __android_log_write(int, const char*, const char*) { return 0; }
-extern "C" int __android_log_vprint(int, const char*, const char*, void*) { return 0; }
+extern "C" int __android_log_write(int prio, const char* tag, const char* text) {
+    if (std::getenv("AMP_APPLE_LOG") && text) {
+        std::fprintf(stderr, "apple[%d/%s]: %s\n", prio, tag ? tag : "", text);
+    }
+    return 0;
+}
+extern "C" int __android_log_vprint(int prio, const char* tag, const char* fmt, void* ap) {
+    if (std::getenv("AMP_APPLE_LOG") && fmt && ap) {
+        char buf[512];
+        va_list list = *reinterpret_cast<va_list*>(ap);
+        vsnprintf(buf, sizeof(buf), fmt, list);
+        std::fprintf(stderr, "apple[%d/%s]: %s\n", prio, tag ? tag : "", buf);
+    }
+    return 0;
+}
 
 #include <csignal>
 #include <ucontext.h>

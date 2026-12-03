@@ -54,7 +54,7 @@ clang++ --target="$TRIPLE" --sysroot="$SYSROOT" -march="$ARCH" -O2 -std=c++17 -I
     -nodefaultlibs $OBJS $FORCE_SYMBOLS -o build/ampdaemon \
     -L"$SYSROOT/usr/lib/${TRIPLE%%-*}-linux-android/30" \
     -L"$SYSROOT/usr/lib/${TRIPLE%%-*}-linux-android" \
-    -llog -lc++_shared -lc++abi -lm -lc -ldl "$BUILTINS"
+    -lc++_shared -lc++abi -lm -lc -ldl "$BUILTINS"
 
 echo "built: build/ampdaemon ($(stat -c%s build/ampdaemon) bytes)"
 
