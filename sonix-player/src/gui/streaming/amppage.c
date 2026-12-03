@@ -44,7 +44,7 @@ static lv_obj_t *login_row, *signout_row, *test_row, *store_row, *anisette_row,
 			  *account_row;
 static lv_obj_t *quality_card, *lyrics_card, *lyrics_switch, *note_quality, *note_2fa,
 	*note_settings;
-static lv_obj_t *quality_pill[2], *quality_pills_parent;
+static lv_obj_t *quality_pill[3], *quality_pills_parent;
 static lv_obj_t *login_user_field, *login_pass_field, *login_eye_icon, *remember_switch;
 static lv_obj_t *edit_field, *edit_title;
 static keyboard_t *keyboard, *login_keyboard;
@@ -665,9 +665,10 @@ static void settings_refresh(void) {
 															  : "amp_not_signed_in"));
 	}
 	// The quality pills: the current setting is the lit one.
-	bool heaac = config_get_int("applemusic", "quality", 0) == 1;
-	settingsrow_pill_active(quality_pill[0], !heaac);
-	settingsrow_pill_active(quality_pill[1], heaac);
+	int quality = config_get_int("applemusic", "quality", 0);
+	for (int i = 0; i < 3; i++) {
+		settingsrow_pill_active(quality_pill[i], i == quality);
+	}
 	// The lyrics toggle follows the card, the switch follows the setting.
 	if (lyrics_switch) {
 		if (config_get_int("applemusic", "lyrics", 1) != 0) {
@@ -957,12 +958,13 @@ static lv_obj_t *login_field(lv_obj_t *parent, gui_config_t *cfg, const char *pl
 	return field;
 }
 
-// The two codecs this device decodes. The master playlist also carries
-// lossless and Dolby Atmos variants; the note under the pills says so rather
-// than offering choices that would refuse to play.
+// The codecs the device decodes: AAC-LC and HE-AAC. The master playlist also
+// carries lossless (ALAC) and Dolby Atmos variants; the note under the pills
+// says so rather than offering choices that would refuse to play. The lossless
+// pick is recorded so a future decoder can take it.
 static void quality_pill_cb(lv_event_t *e) {
 	int value = (int)(intptr_t)lv_event_get_user_data(e);
-	config_set_int("applemusic", "quality", value == 1 ? 1 : 0);
+	config_set_int("applemusic", "quality", value);
 	config_save();
 	settings_refresh();
 }
@@ -1470,9 +1472,11 @@ void amppage_init(gui_config_t *cfg) {
 	// plainly that this device cannot play them.
 	quality_card = settingsrow_pills(container, "amp_quality", &quality_pills_parent);
 	quality_pill[0] = settingsrow_pill_text(quality_pills_parent, tr("amp_quality_aac"), 0,
-											quality_pill_cb);
+		quality_pill_cb);
 	quality_pill[1] = settingsrow_pill_text(quality_pills_parent, tr("amp_quality_heaac"), 1,
-											quality_pill_cb);
+		quality_pill_cb);
+	quality_pill[2] = settingsrow_pill_text(quality_pills_parent, tr("amp_quality_lossless"), 2,
+		quality_pill_cb);
 	note_quality = add_note(container, "amp_quality_note");
 
 	lyrics_card = settingsrow_toggle(container, "amp_lyrics", &lyrics_switch, lyrics_cb);

@@ -107,6 +107,13 @@ static void fill_song(const json_doc_t *doc, int obj, ampapi_song_t *out) {
 	if (preview_url >= 0) {
 		json_str_exact(doc, preview_url, out->preview, sizeof(out->preview));
 	}
+	// The full-track playback URL MusicKit carries on the song itself.
+	// FairPlay-walled: the native decrypt path takes it when the guest
+	// tree is up, and nothing here plays it bare.
+	int full_url = json_path(doc, attrs, "url");
+	if (full_url >= 0) {
+		json_str_exact(doc, full_url, out->url, sizeof(out->url));
+	}
 	// The album the track sits in: MusicKit carries it as the albums
 	// relationship; a top-level collectionId appears on some resources and
 	// is the fallback.
