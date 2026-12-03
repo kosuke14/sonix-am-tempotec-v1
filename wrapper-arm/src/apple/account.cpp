@@ -7,6 +7,8 @@
 
 #include "apple/provision.hpp"
 
+#include <sys/mman.h>
+
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -136,7 +138,7 @@ struct AuthSymbols {
     void (*CredentialsResponse_ctor)(void*);
     void (*CredentialsResponse_setUserName)(void*, const abi::std_string*);
     void (*CredentialsResponse_setPassword)(void*, const abi::std_string*);
-    void (*CredentialsResponse_setResponseType)(void*, const int*);
+    void (*CredentialsResponse_setResponseType)(void*, int);
     int (*CR_requiresHSA2VerificationCode)(void*);
     void (*make_shared_AuthenticateFlow)(abi::shared_ptr*, const abi::shared_ptr*);
     void (*AuthenticateFlow_run)(void*);
@@ -359,6 +361,34 @@ bool AuthRuntime::initialize(Loader& loader, const std::string& libs_dir) {
                 base + abi::mangled::auth36::vtable_ProtocolDialogResponse_addr;
             std::fprintf(stderr, "authrt: storeservicescore base=%p vtables pinned\n",
                          info.dli_fbase);
+        }
+    }
+
+    // The lib's own debug-log gate, patched in place to always true: the
+    // flow's failures are logged behind it, and the same-library calls
+    // never see a preload's symbols. The gate is tiny -- r0=1, return --
+    // so an eight-byte patch covers both the ARM and the Thumb shape.
+    {
+        void* gate = dlsym(RTLD_DEFAULT,
+                           "_ZN13mediaplatform26DebugLogEnabledForPriorityENS_11LogPriorityE");
+        if (gate) {
+            uintptr_t addr = (uintptr_t)gate;
+            bool thumb = (addr & 1) != 0;
+            addr &= ~(uintptr_t)1;
+            uintptr_t page = addr & ~(uintptr_t)4095;
+            if (mprotect((void*)page, 8192, PROT_READ | PROT_WRITE | PROT_EXEC) == 0) {
+                if (thumb) {
+                    *(std::uint16_t*)addr = 0x2001;        // mov r0, #1
+                    *(std::uint16_t*)(addr + 2) = 0x4770;  // bx lr
+                } else {
+                    *(std::uint32_t*)addr = 0xE3A00001;        // mov r0, #1
+                    *(std::uint32_t*)(addr + 4) = 0xE12FFF1E;  // bx lr
+                }
+                std::fprintf(stderr, "authrt: the debug log gate patched (%s)\n",
+                             thumb ? "thumb" : "arm");
+            } else {
+                std::fprintf(stderr, "authrt: the gate page refused the write\n");
+            }
         }
     }
 
@@ -631,8 +661,7 @@ void credentials_callback(const abi::shared_ptr* cred_request) {
     g_auth.CredentialsResponse_setUserName(cred_resp.obj, &user_view);
     auto pass_view = abi::make_string_view(password.c_str());
     g_auth.CredentialsResponse_setPassword(cred_resp.obj, &pass_view);
-    static const int kSubmit = 2;
-    g_auth.CredentialsResponse_setResponseType(cred_resp.obj, &kSubmit);
+    g_auth.CredentialsResponse_setResponseType(cred_resp.obj, 2 /* kSubmit */);
 
     g_auth.API_handleCredentialsResponse(rt.presentation().obj, &cred_resp);
 }
@@ -1246,6 +1275,14 @@ bool playback_dispatch(const std::string& adam_id, std::string* body, std::strin
 static Loader* g_deferred_loader = nullptr;
 static std::string g_deferred_libs_dir;
 
+static void adi_dispose_buffer(void* ptr) {
+    using fn_dispose = int (*)(void*);
+    fn_dispose dispose = (fn_dispose)dlsym(RTLD_DEFAULT, "jk24uiwqrg");
+    if (dispose && ptr) {
+        dispose(ptr);
+    }
+}
+
 void Account::worker_main() {
     AuthRuntime& rt = AuthRuntime::instance();
     if (!rt.initialized() || !rt.request_ctx().obj) {
@@ -1287,6 +1324,105 @@ void Account::worker_main() {
     }
 
     int resp_type = s.AR_responseType(resp->obj);
+    if (resp_type == 4) {
+        // The second-factor ask: the flow answered the SRP and now wants
+        // the trusted-device code. The AuthKit shape is the code appended
+        // to the password on a fresh flow -- the same dance the lite
+        // wrapper walks. The anisette for the code-push hop comes from the
+        // machine's own ADI: the app never uses an anisette server.
+        {
+            using fn_otp = int (*)(unsigned long long, unsigned char**, unsigned*,
+                                   unsigned char**, unsigned*);
+            fn_otp otp_request = (fn_otp)dlsym(RTLD_DEFAULT, "qi864985u0");
+            if (otp_request) {
+                unsigned char* otp = nullptr;
+                unsigned otp_len = 0;
+                unsigned char* mid = nullptr;
+                unsigned mid_len = 0;
+                int orc = otp_request((unsigned long long)-2, &mid, &mid_len, &otp, &otp_len);
+                std::fprintf(stderr, "auth: the 2FA anisette from the ADI -> %d (otp %u, mid %u)\n",
+                             orc, otp_len, mid_len);
+                if (orc == 0 && otp && mid) {
+                    static const char alphabet[] =
+                        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+                    std::string otp_b64, mid_b64;
+                    for (unsigned i = 0; i < otp_len; i += 3) {
+                        unsigned v = (unsigned)otp[i] << 16;
+                        if (i + 1 < otp_len) v |= (unsigned)otp[i + 1] << 8;
+                        if (i + 2 < otp_len) v |= (unsigned)otp[i + 2];
+                        otp_b64 += alphabet[(v >> 18) & 63];
+                        otp_b64 += alphabet[(v >> 12) & 63];
+                        otp_b64 += i + 1 < otp_len ? alphabet[(v >> 6) & 63] : '=';
+                        otp_b64 += i + 2 < otp_len ? alphabet[v & 63] : '=';
+                    }
+                    for (unsigned i = 0; i < mid_len; i += 3) {
+                        unsigned v = (unsigned)mid[i] << 16;
+                        if (i + 1 < mid_len) v |= (unsigned)mid[i + 1] << 8;
+                        if (i + 2 < mid_len) v |= (unsigned)mid[i + 2];
+                        mid_b64 += alphabet[(v >> 18) & 63];
+                        mid_b64 += alphabet[(v >> 12) & 63];
+                        mid_b64 += i + 1 < mid_len ? alphabet[(v >> 6) & 63] : '=';
+                        mid_b64 += i + 2 < mid_len ? alphabet[v & 63] : '=';
+                    }
+                    FILE* af = fopen("/tmp/daemon-anisette.txt", "w");
+                    if (af) {
+                        fprintf(af, "OTP=%s\nMACHINE=%s\n", otp_b64.c_str(), mid_b64.c_str());
+                        fclose(af);
+                        std::fprintf(stderr, "auth: the anisette written for the code push\n");
+                    }
+                    adi_dispose_buffer(otp);
+                    adi_dispose_buffer(mid);
+                }
+            }
+        }
+        g_state = LoginState::Awaiting2FA;
+        g_acct_cv.notify_all();
+        const auto timeout = std::chrono::minutes(5);
+        {
+            std::unique_lock<std::mutex> g(g_acct_mu);
+            g_2fa_cv.wait_for(g, timeout, [] { return g_2fa_submitted || g_aborted; });
+        }
+        if (!g_2fa_submitted || g_aborted) {
+            finish_failed("the second factor was not entered in time", -6);
+            return;
+        }
+        std::string pass2 = g_password + g_2fa_code;
+        g_2fa_submitted = false;
+        g_state = LoginState::InProgress;
+        g_acct_cv.notify_all();
+
+        // the fresh flow with the code appended to the password
+        abi::shared_ptr flow2;
+        s.make_shared_AuthenticateFlow(&flow2, &req_ctx);
+        if (!flow2.obj) {
+            finish_failed("make_shared<AuthenticateFlow> returned null", -3);
+            return;
+        }
+        s.AuthenticateFlow_run(flow2.obj);
+        abi::shared_ptr* resp2 = s.AuthenticateFlow_response(flow2.obj);
+        if (!resp2 || !resp2->obj) {
+            finish_failed("AuthenticateFlow::response() returned null", -4);
+            return;
+        }
+        resp_type = s.AR_responseType(resp2->obj);
+        if (resp_type != 6) {
+            std::string msg;
+            int code = 0;
+            abi::shared_ptr* err = s.AR_error(resp2->obj);
+            if (err && err->obj) {
+                code = s.SEC_errorCode(err->obj);
+                const char* what = s.SEC_what(err->obj);
+                if (what) msg = what;
+            }
+            if (msg.empty()) {
+                msg = "Apple returned response type " + std::to_string(resp_type) +
+                      " after the second factor";
+            }
+            finish_failed(std::move(msg), code);
+            return;
+        }
+        resp = resp2; // the success response of the second run
+    }
     if (resp_type != 6) {
         std::string msg;
         int code = 0;
