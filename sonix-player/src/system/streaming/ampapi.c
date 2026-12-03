@@ -295,6 +295,89 @@ int ampapi_collection(const char *dev_token, const char *music_user_token,
 	return fetch_items(url, headers, "data", out, max, error, error_size);
 }
 
+int ampapi_playback(const char *dev_token, const char *music_user_token,
+					const char *adam_id, char *playlist_url, size_t playlist_size,
+					char *key_server, size_t key_server_size, char *error,
+					size_t error_size) {
+	if (error && error_size) {
+		error[0] = '\0';
+	}
+	if (playlist_url && playlist_size) {
+		playlist_url[0] = '\0';
+	}
+	if (key_server && key_server_size) {
+		key_server[0] = '\0';
+	}
+	if (!dev_token || !dev_token[0] || !music_user_token || !music_user_token[0] ||
+		!adam_id || !safe_id(adam_id)) {
+		snprintf(error, error_size, "ampapi_bad_args");
+		return -1;
+	}
+	char headers[2812];
+	snprintf(headers, sizeof(headers),
+			 "Authorization: Bearer %s\r\n"
+			 "X-Apple-Music-User-Token: %s\r\n"
+			 "Content-Type: application/json\r\n"
+			 "Origin: https://music.apple.com\r\n"
+			 "Referer: https://music.apple.com/\r\n",
+			 dev_token, music_user_token);
+	char body[96];
+	snprintf(body, sizeof(body), "{\"salableAdamId\":\"%s\"}", adam_id);
+
+	char url[256];
+	snprintf(url, sizeof(url), "%s/WebObjects/MZPlay.woa/wa/webPlayback",
+			 "https://play.music.apple.com");
+	http_req_t req = {.extra_headers = headers,
+					  .body = body,
+					  .body_len = strlen(body),
+					  .method = "POST",
+					  .want_error_body = true,
+					  .allow_empty_body = true,
+					  .http_11 = true};
+	char *resp = NULL;
+	size_t len = 0;
+	int status = 0;
+	if (!http_request(url, &req, &resp, &len, AMP_API_LIMIT, AMP_API_TIMEOUT, &status)) {
+		snprintf(error, error_size, "%s",
+				 http_last_error() ? http_last_error() : "ampapi_failed");
+		return -1;
+	}
+	if (status != 200) {
+		snprintf(error, error_size, "ampapi_http_%d", status);
+		free(resp);
+		return -2;
+	}
+	json_doc_t doc;
+	if (!json_parse(resp, &doc)) {
+		free(resp);
+		snprintf(error, error_size, "ampapi_bad_json");
+		return -2;
+	}
+	free(resp);
+	int root = json_root(&doc);
+	int songs = json_get(&doc, root, "songList");
+	int first = songs >= 0 ? json_at(&doc, songs, 0) : -1;
+	if (first < 0) {
+		json_free(&doc);
+		snprintf(error, error_size, "ampapi_no_song");
+		return -2;
+	}
+	int got = 0;
+	if (playlist_url && playlist_size) {
+		int hls = json_obj_str(&doc, first, "hls-playlist-url", playlist_url, playlist_size);
+		got = hls && playlist_url[0];
+	}
+	if (key_server && key_server_size) {
+		json_obj_str(&doc, first, "hls-key-server-url", key_server, key_server_size);
+	}
+	json_free(&doc);
+	if (!got) {
+		snprintf(error, error_size, "ampapi_no_playlist");
+		return -2;
+	}
+	return 0;
+}
+
 // The tracks of one catalog album, in the album's own order. The response
 // root carries the songs directly (no results.songs nesting like search).
 int ampapi_album_tracks(const char *dev_token, const char *music_user_token,

@@ -7,7 +7,10 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+
 #include <stdint.h>
+
+#include "srp.h"
 
 // The anisette headers every GrandSlam request carries. They come from the
 // anisette module, which assembles the full ten the protocol wants: the
@@ -82,6 +85,11 @@ typedef struct {
 	int sk_len;
 	uint8_t c[256]; // Apple's c runs 168 bytes; 64 clipped it to nothing
 	int c_len;
+	// The SRP session the complete established. The second factor does not
+	// open a new one: the validate marks THIS session, and the re-complete
+	// replays its M1 to bring the cookies home.
+	srp_session_t srp;
+	bool has_srp;
 } gsa_login_t;
 
 // The two sign-in steps. `a` is the caller's 32 random bytes. Init keeps
@@ -93,6 +101,13 @@ bool gsa_login_init(const gsa_anisette_t *anisette, const char *username, const 
 bool gsa_login_complete(const gsa_anisette_t *anisette, const char *username,
 						const char *password, const uint8_t *a, size_t a_len,
 						gsa_login_t *out, char *error, size_t error_size);
+
+// The complete again, over the SAME SRP session the first one opened: the
+// validate marks that session as second-factor-passed, and this replay is
+// what Apple answers with the full payload -- the cookies included. The
+// login struct must carry has_srp from a complete that asked for the code.
+bool gsa_login_recomplete(const gsa_anisette_t *anisette, const char *username,
+						  gsa_login_t *out, char *error, size_t error_size);
 
 // The second factor: the six-digit code from a trusted device.
 bool gsa_2fa_totp(const gsa_anisette_t *anisette, const gsa_login_t *login, const char *code,

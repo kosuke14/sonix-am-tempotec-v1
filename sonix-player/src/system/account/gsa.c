@@ -442,7 +442,16 @@ static bool check_error(plist_t *reply, char *error, size_t error_size) {
 		status = r >= 0 ? plist_get_in(reply, r, "Status") : -1;
 	}
 	if (status < 0) {
-		return true; // some answers carry the fields at the root
+		// The validate hop answers with ec/em at the root, no Status dict
+		// -- a rejected code looks like success unless the root is read.
+		int ec = resp_get(reply, "ec");
+		if (ec >= 0 && plist_int(reply, ec) != 0) {
+			int em = resp_get(reply, "em");
+			snprintf(error, error_size, "gsa_ec_%lld: %s", plist_int(reply, ec),
+					 plist_str(reply, em) ? plist_str(reply, em) : "?");
+			return false;
+		}
+		return true;
 	}
 	int ec = plist_get_in(reply, status, "ec");
 	if (ec >= 0 && plist_int(reply, ec) != 0) {
@@ -606,6 +615,8 @@ bool gsa_login_complete(const gsa_anisette_t *anisette, const char *username,
 		out->result = GSA_FAILED;
 		return false;
 	}
+	out->srp = srp;
+	out->has_srp = true;
 
 	plistw_t w;
 	plistw_init(&w);
@@ -754,6 +765,140 @@ bool gsa_login_complete(const gsa_anisette_t *anisette, const char *username,
 	return true;
 }
 
+
+bool gsa_login_recomplete(const gsa_anisette_t *anisette, const char *username,
+						  gsa_login_t *out, char *error, size_t error_size) {
+	if (error && error_size) {
+		error[0] = '\0';
+	}
+	if (!out->has_srp || !out->session[0]) {
+		snprintf(error, error_size, "gsa_recomplete_without_complete");
+		out->result = GSA_FAILED;
+		return false;
+	}
+	gsa_anisette_t gsa = gsa_anisette(anisette);
+	anisette = &gsa;
+
+	plistw_t w;
+	plistw_init(&w);
+	plistw_dict_begin(&w, NULL);
+	plistw_dict_begin(&w, "Header");
+	plistw_string(&w, "Version", "1.0.1");
+	plistw_dict_end(&w);
+	plistw_dict_begin(&w, "Request");
+	plistw_data(&w, "M1", out->srp.m1, 32);
+	plistw_string(&w, "c", out->session);
+	anisette_to_plist(&w, anisette);
+	plistw_string(&w, "o", "complete");
+	plistw_string(&w, "u", username);
+	plistw_dict_end(&w);
+	plistw_dict_end(&w);
+
+	plist_t reply;
+	memset(&reply, 0, sizeof(reply));
+	bool ok = gsa_post(anisette, GSA_ENDPOINT, w.buf, &reply, error, error_size,
+					   out->cookies, sizeof(out->cookies));
+	plistw_free(&w);
+	if (!ok) {
+		snprintf(out->error, sizeof(out->error), "%s", error);
+		out->result = GSA_FAILED;
+		return false;
+	}
+
+	// M2 verifies the server; the session is the one the first complete
+	// opened, so its own M2 expectation answers here.
+	size_t m2_len = 0;
+	const uint8_t *m2 = plist_data(&reply, resp_get(&reply, "M2"), &m2_len);
+	if (!m2 || m2_len != 32 || memcmp(m2, out->srp.m2, 32) != 0) {
+		snprintf(error, error_size, "gsa_bad_m2");
+		snprintf(out->error, sizeof(out->error), "%s", error);
+		out->result = GSA_FAILED;
+		plist_free(&reply);
+		return false;
+	}
+
+	// the session's keys ride home in the spd, decoded under the extra-data
+	// keys derived from the same session key
+	size_t spd_len = 0;
+	const uint8_t *spd = plist_data(&reply, resp_get(&reply, "spd"), &spd_len);
+	uint8_t ek[32], eiv[32], *plain = NULL;
+	if (spd && spd_len >= 32) {
+		hmac_sha256(out->srp.key, 32, "extra data key:", ek);
+		hmac_sha256(out->srp.key, 32, "extra data iv:", eiv);
+		aes256_t aes;
+		aes256_init(&aes, ek);
+		plain = malloc(spd_len);
+		if (plain) {
+			aes256_cbc_decrypt(&aes, eiv, spd, spd_len, plain);
+		}
+	}
+
+	char adsid[128] = "", idms[1024] = "";
+	if (plain) {
+		plist_t spd_plist;
+		memset(&spd_plist, 0, sizeof(spd_plist));
+		if (plist_parse((const char *)plain, spd_len, &spd_plist)) {
+			fprintf(stderr, "gsa< --- recomplete spd decrypted ---\n");
+			plist_dump_log(&spd_plist, 0, 0);
+			int ad = plist_get(&spd_plist, "adsid");
+			int gt = plist_get(&spd_plist, "GsIdmsToken");
+			if (ad >= 0 && plist_str(&spd_plist, ad)) {
+				snprintf(adsid, sizeof(adsid), "%s", plist_str(&spd_plist, ad));
+			}
+			if (gt >= 0 && plist_str(&spd_plist, gt)) {
+				snprintf(idms, sizeof(idms), "%s", plist_str(&spd_plist, gt));
+			}
+			int pt = plist_get(&spd_plist, "PasswordToken");
+			if (pt >= 0 && plist_str(&spd_plist, pt)) {
+				snprintf(out->pt_token, sizeof(out->pt_token), "%s", plist_str(&spd_plist, pt));
+			}
+			size_t kl = 0;
+			const uint8_t *sk = plist_data(&spd_plist, plist_get(&spd_plist, "sk"), &kl);
+			if (sk && kl && kl <= sizeof(out->sk)) {
+				memcpy(out->sk, sk, kl);
+				out->sk_len = (int)kl;
+			}
+			const uint8_t *cv = plist_data(&spd_plist, plist_get(&spd_plist, "c"), &kl);
+			if (cv && kl) {
+				if (kl <= sizeof(out->c)) {
+					memcpy(out->c, cv, kl);
+					out->c_len = (int)kl;
+				}
+			}
+			plist_free(&spd_plist);
+		}
+		memset(plain, 0, spd_len);
+		free(plain);
+	}
+	snprintf(out->adsid, sizeof(out->adsid), "%s", adsid);
+	snprintf(out->idms_token, sizeof(out->idms_token), "%s", idms);
+
+	fprintf(stderr, "gsa: recomplete collected %zu bytes of cookies\n",
+			strlen(out->cookies));
+
+	// the second-factor ask can come again only if the validate never landed
+	int au = resp_get(&reply, "au");
+	if (au < 0) {
+		int status = resp_get(&reply, "Status");
+		au = status >= 0 ? plist_get_in(&reply, status, "au") : -1;
+	}
+	const char *au_str = au >= 0 ? plist_str(&reply, au) : NULL;
+	if (au_str && strcmp(au_str, "trustedDeviceSecondaryAuth") == 0) {
+		out->result = GSA_NEEDS_2FA_TOTP;
+		plist_free(&reply);
+		return true;
+	}
+	if (!out->adsid[0] || !out->idms_token[0]) {
+		fprintf(stderr, "gsa: recomplete answered without an identity\n");
+		out->result = GSA_FAILED;
+		snprintf(error, error_size, "gsa_no_identity");
+		plist_free(&reply);
+		return false;
+	}
+	out->result = GSA_OK;
+	plist_free(&reply);
+	return true;
+}
 
 bool gsa_2fa_totp(const gsa_anisette_t *anisette, const gsa_login_t *login, const char *code,
 				  char *error, size_t error_size, char *collect_cookies,
@@ -1002,7 +1147,7 @@ bool gsa_media_tokens(const gsa_anisette_t *anisette, const char *cookies,
 	if (error && error_size) {
 		error[0] = '\0';
 	}
-	if (!cookies || !cookies[0] || !guid || !guid[0] || !dev || !mus) {
+	if (!cookies || !guid || !guid[0] || !dev || !mus) {
 		snprintf(error, error_size, "gsa_media_bad_args");
 		return false;
 	}
@@ -1035,9 +1180,10 @@ bool gsa_media_tokens(const gsa_anisette_t *anisette, const char *cookies,
 	req.allow_empty_body = true;
 	req.http_11 = true;
 	req.user_agent = anisette && anisette->user_agent[0] ? anisette->user_agent : GSA_USER_AGENT;
-	if (!http_request("https://sf-api-token-service.itunes.apple.com/apiToken", &req, &body,
-					  &len, 256 * 1024, 20, &status) ||
+	if (!http_request("https://sf-api-token-service.itunes.apple.com/apiToken?clientId=musicAndroid&version=1",
+					  &req, &body, &len, 256 * 1024, 20, &status) ||
 		status != 200) {
+		fprintf(stderr, "gsa< apiToken said %d: %.300s\n", status, body ? body : "");
 		snprintf(error, error_size, "gsa_media_dev_%d", status);
 		free(body);
 		return false;

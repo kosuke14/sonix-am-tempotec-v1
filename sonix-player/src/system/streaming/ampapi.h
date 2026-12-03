@@ -80,6 +80,15 @@ int ampapi_library_kind(const char *dev_token, const char *music_user_token,
 						const char *kind, ampapi_song_t *out, int max, char *error,
 						size_t error_size);
 
+// The playback dispatch: one POST to the web playback API with the two
+// tokens the session mints. The answer carries the master playlist URL the
+// player walks and the key server the FairPlay client posts its SPC to.
+// `playlist_url` and `key_server` may be NULL.
+int ampapi_playback(const char *dev_token, const char *music_user_token,
+					const char *adam_id, char *playlist_url, size_t playlist_size,
+					char *key_server, size_t key_server_size, char *error,
+					size_t error_size);
+
 // The drill-downs: an album's or playlist's tracks, an artist's albums --
 // from the catalog when `library` is false (storefront matters), from the
 // account's own library when it is true. `id` is the resource's own id as

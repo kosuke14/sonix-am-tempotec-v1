@@ -199,6 +199,13 @@ static bool anisette_ready(gsa_anisette_t *out, char *error, size_t error_size) 
 	return anisette_headers(out, error, error_size);
 }
 
+// The pending sign-in's own session: the second factor completes THIS one
+// (the validate marks it and the re-complete replays its M1), so the state
+// rides memory between the two hops. A restart forgets it and the code
+// starts a fresh flow.
+static gsa_login_t s_pending;
+static bool s_pending_live;
+
 static ampnative_result_t run_login(const char *apple_id, const char *password, char *error,
 									size_t error_size) {
 	gsa_anisette_t anisette;
@@ -340,14 +347,45 @@ ampnative_result_t ampnative_2fa(const char *apple_id, const char *password, con
 		return AMPNATIVE_FAILED;
 	}
 	memset(&login, 0, sizeof(login));
-	// Whatever the validate earned rides the pending session forward: the
-	// re-login below keeps the jar when its own answer brings none.
-	if (validate_cookies[0]) {
-		native_session_t carry;
-		if (session_load(&carry) && !carry.cookies[0]) {
-			snprintf(carry.cookies, sizeof(carry.cookies), "%s", validate_cookies);
-			session_save(&carry);
+
+	// The validate marked the ORIGINAL session: replaying its complete is
+	// what Apple answers with the full payload, cookies included. A fresh
+	// SRP here would just ask for the code again.
+	if (s_pending_live) {
+		char re_err[512] = "";
+		if (gsa_login_recomplete(&anisette, apple_id, &s_pending, re_err, sizeof(re_err)) &&
+			s_pending.result == GSA_OK) {
+			native_session_t s;
+			login_to_session(&s_pending, &s);
+			if (!s.cookies[0] && validate_cookies[0]) {
+				snprintf(s.cookies, sizeof(s.cookies), "%s", validate_cookies);
+			}
+			char token[2048] = "";
+			if (gsa_app_token(&anisette, &s_pending, MUSIC_APP_NAME, token, sizeof(token),
+							  re_err, sizeof(re_err))) {
+				snprintf(s.music, sizeof(s.music), "%s", token);
+			}
+			memset(&s_pending, 0, sizeof(s_pending));
+			s_pending_live = false;
+			if (!s.cookies[0]) {
+				session_save(&s);
+				memset(&s, 0, sizeof(s));
+				snprintf(error, error_size, "amp_no_cookies");
+				return AMPNATIVE_FAILED;
+			}
+			bool saved = session_save(&s);
+			memset(&s, 0, sizeof(s));
+			if (!saved) {
+				snprintf(error, error_size, "ampnative_no_card");
+				return AMPNATIVE_FAILED;
+			}
+			return AMPNATIVE_OK;
 		}
+		// the replay refused: fall through to the fresh login, which asks
+		// for its own second factor and surfaces whatever Apple says
+		fprintf(stderr, "ampnative: the re-complete refused: %s\n", re_err);
+		memset(&s_pending, 0, sizeof(s_pending));
+		s_pending_live = false;
 	}
 	// The second factor is accepted; the sign-in runs again, and this time
 	// the server lets it through.

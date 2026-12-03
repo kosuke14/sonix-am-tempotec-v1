@@ -1030,6 +1030,16 @@ static bool get_once(const url_t *u, const http_req_t *req, char **out, size_t *
 	// The session cookies a login flow is building its jar from: every
 	// Set-Cookie's name=value pair, joined so the next request can say
 	// "Cookie: ..." with the whole thing.
+	if (getenv("AMP_WIRE_DUMP") && req->collect_cookies) {
+		for (const char *l = headers; l && *l;) {
+			size_t ll = strcspn(l, "\n");
+			fprintf(stderr, "wire< %.*s\n", (int)(ll > 1 && l[ll-1] == '\r' ? ll - 1 : ll), l);
+			l += ll;
+			while (*l == '\n') {
+				l++;
+			}
+		}
+	}
 	if (req->collect_cookies && req->collect_cookies_size > 0) {
 		const char *line = headers;
 		while (line && *line) {
