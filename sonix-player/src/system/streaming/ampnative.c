@@ -226,12 +226,12 @@ static ampnative_result_t run_login(const char *apple_id, const char *password, 
 	}
 	memset(a, 0, sizeof(a));
 	if (login.result == GSA_NEEDS_2FA_TOTP || login.result == GSA_NEEDS_2FA_SMS) {
-		// The 2FA-pending answer carries no spd, so adsid/idms_token are
-		// empty here. Saving an empty session would make session_load()
-		// fail on the next run and leave the library stuck on
-		// "not authenticated". Only save when the server actually handed
-		// over an identity; the validate hop works without it anyway
-		// (gsa_2fa_totp sends the security code alone when there is none).
+		// The 2FA-pending answer normally carries the identity in its spd
+		// (adsid + GsIdmsToken, the pair the validate hop needs). A server
+		// variant that answers without one would save a junk file the next
+		// session_load() reads as broken -- so the save waits for an
+		// identity, and the validate hop works without one regardless
+		// (gsa_2fa_totp sends the security code alone then).
 		if (login.adsid[0] && login.idms_token[0]) {
 			native_session_t s;
 			login_to_session(&login, &s);
