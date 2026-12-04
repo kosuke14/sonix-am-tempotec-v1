@@ -48,6 +48,12 @@ typedef enum {
 // is where amplocal looks for it.
 bool ampguest_present(void);
 
+// Whether the guest daemon should be used at all. The tree's presence is the
+// switch -- a downloaded tree turns full-track playback on by itself.
+// [applemusic] translate=1 forces it on where the tree cannot be seen (the
+// host tests), translate=-1 turns it off for good.
+bool ampguest_enabled(void);
+
 // The firmware's own auth daemon replaces the tree's copy when they differ.
 // Cheap when the two already agree (size, then sha256); false only when the
 // tree ends up without a working daemon. Never runs during a fetch.

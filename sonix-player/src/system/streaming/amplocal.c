@@ -922,7 +922,7 @@ bool amplocal_init(void) {
 		pthread_mutex_unlock(&s_local.lock);
 		return true;
 	}
-	if (config_get_int("applemusic", "translate", 0) == 0) {
+	if (!ampguest_enabled()) {
 		pthread_mutex_unlock(&s_local.lock);
 		return false;
 	}

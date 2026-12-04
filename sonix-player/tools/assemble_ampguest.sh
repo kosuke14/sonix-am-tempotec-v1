@@ -144,4 +144,4 @@ else
     echo "note: qemu-arm not built yet -- run tools/build_qemu.sh <qemu-7.2-src> and copy" >&2
     echo "  build/ampguest/qemu-arm into $DEST/" >&2
 fi
-echo "then: cp -r $(dirname "$DEST")/.ampguest <card-root>/ && set [applemusic] translate=1"
+echo "then: cp -r $(dirname "$DEST")/.ampguest <card-root>/ -- the player picks the tree up by itself"

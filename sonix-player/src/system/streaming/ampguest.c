@@ -130,6 +130,17 @@ bool ampguest_present(void) {
 // the daemon the firmware ships
 // ---------------------------------------------------------------------------
 
+bool ampguest_enabled(void) {
+	int mode = config_get_int("applemusic", "translate", 0);
+	if (mode == -1) {
+		return false; // an explicit opt-out is the only off switch
+	}
+	if (mode == 1) {
+		return true; // forced on where the tree cannot be seen (host tests)
+	}
+	return ampguest_present();
+}
+
 // sha256 of a file, hex out; false when the file cannot be read whole.
 static bool file_sha256(const char *path, char *hex, size_t hex_size) {
 	FILE *f = fopen(path, "rb");

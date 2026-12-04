@@ -1,5 +1,6 @@
 #include "ampstream.h"
 
+#include "ampguest.h"
 #include "amplocal.h"
 
 #include "amphls.h"
@@ -471,8 +472,8 @@ static bool amp_source_open(streambridge_source_t *src, char *error, size_t erro
 		return false;
 	}
 	st->decrypt_port = (int)config_get_int("applemusic", "decrypt_port", 10020);
-	if (config_get_int("applemusic", "translate", 0) == 0) {
-		// No guest tree configured: nothing on this device can run the Apple
+	if (!ampguest_enabled()) {
+		// No guest tree on the card: nothing on this device can run the Apple
 		// libraries, so there is no playback dispatch and no decrypt door.
 		snprintf(error, error_size, "amp_not_configured");
 		return false;
