@@ -234,6 +234,8 @@ bool ampguest_sync_daemon(void) {
 		unlink(tmp);
 		return false;
 	}
+	fprintf(stderr, "ampguest: the firmware's daemon (%ld bytes) replaced the tree's copy\n",
+			(long)src_st.st_size);
 	return true;
 }
 
@@ -629,6 +631,7 @@ static fetch_outcome_t do_fetch(void) {
 	}
 
 	uint64_t archive = stream.content_length64 > 0 ? stream.content_length64 : AMPGUEST_ARCHIVE_BYTES;
+	fprintf(stderr, "ampguest: fetching the guest tree (%.1f MB)\n", (double)archive / 1048576.0);
 
 	// The space question, before a single byte is written: the archive in
 	// transit plus the tree it expands to, with room to spare.
@@ -697,6 +700,7 @@ static fetch_outcome_t do_fetch(void) {
 	}
 
 	set_state(AMPGUEST_UNPACKING, NULL);
+	fprintf(stderr, "ampguest: archive verified, unpacking\n");
 
 	// The old tree goes only now that the replacement has proven itself, and
 	// a fresh unpack must not mix generations. The .part sits beside the
@@ -757,8 +761,11 @@ static fetch_outcome_t do_fetch(void) {
 	unlink(part);
 	sync();
 	if (!ok) {
+		fprintf(stderr, "ampguest: unpack failed\n");
 		return out;
 	}
+	fprintf(stderr, "ampguest: tree installed, the account's data %s\n",
+			kept ? "came home" : "was absent");
 	// The firmware's own daemon outranks the archive's copy: sync it in while
 	// the tree is already fresh, so the first spawn cannot run a stale build.
 	ampguest_sync_daemon();
@@ -771,6 +778,11 @@ static void *fetch_thread(void *unused) {
 	(void)unused;
 	thread_be_low_priority("ampguest fetch");
 	fetch_outcome_t out = do_fetch();
+	if (out.result == AMPGUEST_FAILED) {
+		// The GUI toasts the same key; the card log keeps the reason beside
+		// everything else the session printed.
+		fprintf(stderr, "ampguest: fetch failed (%s)\n", out.error);
+	}
 	set_state(out.result, out.error);
 	pthread_mutex_lock(&s_lock);
 	s_thread_running = false; // the result stays readable until take_result()

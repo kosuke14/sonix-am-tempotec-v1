@@ -546,6 +546,13 @@ static bool amp_source_open(streambridge_source_t *src, char *error, size_t erro
 		snprintf(error, error_size, "amp_bad_asc");
 		return false;
 	}
+	// What actually settled, for the card log: a lossless pick that landed on
+	// AAC, or a 24-bit ALAC that reports itself as one, is visible here.
+	fprintf(stderr, "ampstream: %s %d Hz, %d ch, %d bit, %d segments, adam %s\n",
+			st->init.is_alac ? "ALAC" : "AAC", st->init.is_alac ? st->init.sample_rate
+																 : st->init.base_rate,
+			st->init.channels, st->init.is_alac ? st->init.bit_depth : 16, st->list.count,
+			st->adam_id);
 	// Publish the codec before any sample is emitted: the decoder asks for it
 	// once the ring has primed.
 	if (st->slot_index >= 0 && st->slot_index < 2) {
