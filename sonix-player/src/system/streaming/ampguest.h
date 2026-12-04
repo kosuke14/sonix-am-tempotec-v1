@@ -16,8 +16,12 @@
 //   2. the archive streams to a .part file on the card, sha256'd on the way;
 //   3. a hash match unpacks it -- gzip inflate through miniz's tinfl, a
 //      512-byte-block tar walk -- over a fresh tree, the old one removed
-//      only once the download has proven intact;
-//   4. the marker binary's presence says the tree is complete.
+//      only once the download has proven intact. The account's data/ (the
+//      ADI provisioning and the cached session) moves aside for the swap and
+//      returns after, so an update never costs a sign-in;
+//   4. the marker binary's presence says the tree is complete, and the
+//      daemon the firmware itself ships (respath.h's ampguest/) is synced
+//      over the archive's copy, so every release upgrades the guest with it.
 //
 // Everything blocks, so all of it runs on a worker thread; the GUI polls.
 
@@ -27,9 +31,9 @@
 // host test can point the fetcher at a tiny fixture of its own.
 #ifndef AMPGUEST_URL
 #define AMPGUEST_URL "https://github.com/kosuke14/sonix-player-tempotec-v1/releases/download/guest-tree/ampguest-diag.tar.gz"
-#define AMPGUEST_SHA256 "d02ebf2f96239bf3931b3c1063060ba08145e369940227b801e1508dd161e5e2"
-#define AMPGUEST_ARCHIVE_BYTES 97131762ULL
-#define AMPGUEST_UNPACKED_BYTES 210825328ULL
+#define AMPGUEST_SHA256 "f9b14f44b5df834e87d625e51eb48fe8a68ceef199924fb106f1dbab3707b891"
+#define AMPGUEST_ARCHIVE_BYTES 90197331ULL
+#define AMPGUEST_UNPACKED_BYTES 190332811ULL
 #endif
 
 typedef enum {
@@ -41,8 +45,13 @@ typedef enum {
 } ampguest_state_t;
 
 // The tree is complete on the card: the loader binary the guest spawn needs
-// is where ampmocal looks for it.
+// is where amplocal looks for it.
 bool ampguest_present(void);
+
+// The firmware's own auth daemon replaces the tree's copy when they differ.
+// Cheap when the two already agree (size, then sha256); false only when the
+// tree ends up without a working daemon. Never runs during a fetch.
+bool ampguest_sync_daemon(void);
 
 bool ampguest_busy(void);
 

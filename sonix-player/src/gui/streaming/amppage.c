@@ -42,6 +42,7 @@ static lv_obj_t *list_container, *list_title, *store_value;
 static lv_obj_t *account_value, *anisette_value;
 static lv_obj_t *login_row, *signout_row, *test_row, *store_row, *anisette_row,
 			  *account_row;
+static lv_obj_t *guest_row, *guest_value, *note_guest;
 static lv_obj_t *quality_card, *lyrics_card, *lyrics_switch, *note_quality, *note_2fa,
 	*note_settings;
 static lv_obj_t *quality_pill[3], *quality_pills_parent;
@@ -626,6 +627,40 @@ static bool configured(void) {
 	return ampguest_present();
 }
 
+// The row's value label mirrors the fetch: percentage while it runs, the
+// ready note or the invitation otherwise.
+static void guest_refresh(void) {
+	if (!guest_value) {
+		return;
+	}
+	if (ampguest_busy()) {
+		int p = ampguest_progress();
+		if (p >= 0) {
+			lv_label_set_text_fmt(guest_value, "%d%%", p);
+		} else {
+			lv_label_set_text(guest_value, tr("amp_guest_busy"));
+		}
+		return;
+	}
+	lv_label_set_text(guest_value,
+					  tr(ampguest_present() ? "amp_guest_ready" : "amp_guest_missing"));
+}
+
+// The guest tree row: when the card has none, the tap downloads it -- the
+// archive, its hash gate, the unpack and the daemon sync all run unattended,
+// and the account's session survives the swap. While it runs the row is the
+// progress bar.
+static void guest_download_cb(lv_event_t *e) {
+	(void)e;
+	if (ampguest_present() || ampguest_busy()) {
+		return;
+	}
+	if (!ampguest_fetch_start()) {
+		toast_error("amp_guest_failed");
+	}
+	guest_refresh();
+}
+
 // The page shows only what the state can use: before the guest tree exists,
 // nothing but the setup row; with the tree but no session, nothing but the
 // sign-in; signed in, the settings themselves. The rows are all built once
@@ -635,7 +670,7 @@ static void settings_refresh(void) {
 	lv_obj_t *const login_only[] = {login_row, note_2fa};
 	lv_obj_t *const always[] = {store_row, anisette_row, quality_card,
 								lyrics_card, test_row, note_settings,
-								note_quality};
+								note_quality, guest_row, note_guest};
 	lv_obj_t *const signed_rows[] = {account_row, signout_row};
 	for (size_t i = 0; i < sizeof(login_only) / sizeof(*login_only); i++) {
 		if (login_only[i]) {
@@ -684,6 +719,7 @@ static void settings_refresh(void) {
 			lv_obj_remove_state(remember_switch, LV_STATE_CHECKED);
 		}
 	}
+	guest_refresh();
 }
 
 static void apply_state(result_t *result) {
@@ -1466,6 +1502,13 @@ void amppage_init(gui_config_t *cfg) {
 	account_row = settingsrow_add(container, "amp_account", &account_value, NULL, NULL);
 	settingsrow_add_icon(account_row, &icon_artist, THEME_SEMANTIC_GREEN);
 
+	// The guest environment: the card's playback engine, fetched by the
+	// player itself when the row is tapped and kept current by every release
+	// after -- the row reads Ready once the tree is whole.
+	guest_row = settingsrow_add(container, "amp_guest", &guest_value, guest_download_cb, NULL);
+	settingsrow_add_icon(guest_row, &icon_download, THEME_SEMANTIC_CYAN);
+	note_guest = add_note(container, "amp_guest_note");
+
 	// Sound quality: AAC 256, the data-saver HE-AAC, or the lossless ALAC
 	// rendition. Dolby Atmos exists in the master too and is not offered.
 	quality_card = settingsrow_pills(container, "amp_quality", &quality_pills_parent);
@@ -1644,6 +1687,18 @@ static void poll_cb(lv_timer_t *timer) {
 	if (ampstream_take_error(error, sizeof(error))) {
 		toast_error(error);
 	}
+
+	// The guest tree's fetch reports here: the row is its progress bar, and
+	// a finished run toasts either way.
+	char guest_error[96];
+	if (ampguest_take_result(guest_error, sizeof(guest_error))) {
+		if (guest_error[0]) {
+			toast_error(guest_error);
+		} else {
+			toast_success("amp_guest_ready");
+		}
+	}
+	guest_refresh();
 	if (audio_get_status() == AUDIO_STATUS_PLAYING) {
 		char current[512], next[512];
 		audio_get_current_file(current, sizeof(current));

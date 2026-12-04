@@ -1,5 +1,6 @@
 #include "amplocal.h"
 
+#include "ampguest.h"
 #include "src/system/core/config.h"
 #include "src/system/core/lang.h"
 #include "src/system/net/http.h"
@@ -221,6 +222,11 @@ static bool daemon_spawn_locked(amp_channel_t *ch, bool auth_mode) {
 	const char *daemon_name = auth_mode ? "ampdaemon-auth" : "ampdaemon-static";
 	snprintf(daemon_path, sizeof(daemon_path), "%.280s/system/bin/%.24s", s_local.guest_root,
 			 daemon_name);
+	if (auth_mode) {
+		// The firmware outranks the tree: a release that ships a newer auth
+		// daemon upgrades the card's copy here, without a tree refetch.
+		ampguest_sync_daemon();
+	}
 	if (access(daemon_path, X_OK) != 0) {
 		snprintf(s_local.last_error, sizeof(s_local.last_error), "amp_guest_tree_missing");
 		return false;

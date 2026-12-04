@@ -529,12 +529,14 @@ $(BUILD)/test_ampapi: $(AMPI_SRC) $(ROOT)/src/system/streaming/ampapi.h
 
 AMPS_SRC = test_ampstream.c support.c $(ROOT)/src/system/streaming/ampstream.c \
            $(ROOT)/src/system/streaming/amplocal.c \
+           $(ROOT)/src/system/streaming/ampguest.c \
            $(ROOT)/src/system/streaming/ampwrapper.c $(ROOT)/src/system/streaming/ampapi.c \
            $(ROOT)/src/system/streaming/amphls.c $(ROOT)/src/system/streaming/ampfp4.c \
            $(ROOT)/src/system/streaming/streambridge.c \
            $(ROOT)/src/system/image/tinfl.c \
            $(ROOT)/src/system/net/http.c $(ROOT)/src/system/net/tls.c \
-           $(ROOT)/src/system/core/json.c $(ROOT)/src/system/core/config.c
+           $(ROOT)/src/system/core/json.c $(ROOT)/src/system/core/config.c \
+           $(ROOT)/src/system/core/sha256.c
 .PHONY: ampstream
 ampstream: $(BUILD)/test_ampstream
 	$(BUILD)/test_ampstream
@@ -556,10 +558,10 @@ ampguest: $(BUILD)/test_ampguest
 
 $(BUILD)/test_ampguest: $(AG_SRC) $(ROOT)/src/system/streaming/ampguest.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CPPFLAGS) $(CFLAGS) \
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DHOST_BUILD \
 		-DAMPGUEST_URL='"fixture://ampguest.tar.gz"' \
-		-DAMPGUEST_SHA256='"588a6cf87db24f5e8c8e45e70d117287e5e49051b6e7702c42a105b35efaf783"' \
-		-DAMPGUEST_ARCHIVE_BYTES=245ULL -DAMPGUEST_UNPACKED_BYTES=8192ULL \
+		-DAMPGUEST_SHA256='"31cb33ccfb2a33a22bea3a7a262a239e5e4098cf30b51d526df91fc973e94cd1"' \
+		-DAMPGUEST_ARCHIVE_BYTES=304ULL -DAMPGUEST_UNPACKED_BYTES=8192ULL \
 		-o $@ $(AG_SRC) $(LDFLAGS) $(LDLIBS)
 
 # Native transfer session against real TCP sockets and a temporary card. Use
@@ -1098,10 +1100,12 @@ CODEC = $(filter-out %/wavpackdec.c %/opusdec.c,$(wildcard $(ROOT)/src/system/de
 # --gc-sections pruning that hid these references no longer applies).
 AMPDECODE_SRC = $(ROOT)/src/system/streaming/ampstream.c \
                 $(ROOT)/src/system/streaming/amplocal.c \
+                $(ROOT)/src/system/streaming/ampguest.c \
                 $(ROOT)/src/system/streaming/ampfp4.c \
                 $(ROOT)/src/system/streaming/amphls.c \
                 $(ROOT)/src/system/streaming/ampwrapper.c \
-                $(ROOT)/src/system/streaming/ampapi.c
+                $(ROOT)/src/system/streaming/ampapi.c \
+                $(ROOT)/src/system/core/sha256.c
 .PHONY: codecs sanitize-codecs
 codecs: $(BUILD)/test_codecs
 	python3 run_subsonic_tests.py $(BUILD)/test_codecs

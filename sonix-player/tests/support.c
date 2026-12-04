@@ -15,6 +15,10 @@ void thread_be_low_priority(const char *name) { (void)name; }
 void thread_be_background(const char *name) { (void)name; }
 void thread_signal_stack(void) {}
 
+// ampguest.c's card address: the tests never touch a real card, and the
+// guest spawn's daemon sync only asks where the tree would live.
+const char *storage_sd_root(void) { return "/tmp"; }
+
 bool has_extension(const char *path, const char *ext) {
 	size_t p = strlen(path), e = strlen(ext);
 	return p >= e && strcasecmp(path + p - e, ext) == 0;

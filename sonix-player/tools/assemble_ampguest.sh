@@ -1,6 +1,6 @@
 #!/bin/sh
 # Assembles the FairPlay guest tree for the V1 card: a plain directory the
-# player's ampmocal spawns qemu-arm from, carrying BOTH Apple generations
+# player's amplocal spawns qemu-arm from, carrying BOTH Apple generations
 # split by process (their ICU singletons fight if resident together):
 #
 #   .ampguest/

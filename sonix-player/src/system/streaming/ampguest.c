@@ -11,6 +11,7 @@
 #include <unistd.h>
 
 #include "src/system/core/config.h"
+#include "src/system/core/respath.h"
 #include "src/system/core/sha256.h"
 #include "src/system/core/utils.h"
 #include "src/system/device/system.h"
@@ -23,6 +24,10 @@
 
 #define SPACE_MARGIN (32ULL * 1024 * 1024) // slack for the FS's own bookkeeping
 #define CHUNK (32 * 1024)					// the download read and the inflate feed
+
+// The download read, the inflate feed and the daemon sync's copy buffer. The
+// fetch is one worker at a time and the sync refuses to run while it does.
+static char s_chunk[CHUNK];
 
 // ---------------------------------------------------------------------------
 // state, for the GUI to poll
@@ -117,6 +122,106 @@ bool ampguest_present(void) {
 		if (stat(marker, &st) != 0 || !S_ISREG(st.st_mode)) {
 			return false;
 		}
+	}
+	return true;
+}
+
+// ---------------------------------------------------------------------------
+// the daemon the firmware ships
+// ---------------------------------------------------------------------------
+
+// sha256 of a file, hex out; false when the file cannot be read whole.
+static bool file_sha256(const char *path, char *hex, size_t hex_size) {
+	FILE *f = fopen(path, "rb");
+	if (!f) {
+		return false;
+	}
+	sha256_ctx sha;
+	sha256_init(&sha);
+	size_t n;
+	bool ok = true;
+	while (ok && (n = fread(s_chunk, 1, sizeof(s_chunk), f)) > 0) {
+		sha256_update(&sha, s_chunk, n);
+	}
+	ok = ok && ferror(f) == 0;
+	fclose(f);
+	if (!ok) {
+		return false;
+	}
+	char full[SHA256_HEX_LEN];
+	sha256_final_hex(&sha, full);
+	snprintf(hex, hex_size, "%s", full);
+	return true;
+}
+
+// Copies src to dst (dst must not exist yet) and stamps the mode on. fsync'd:
+// the copy outlives the function or it does not happen.
+static bool copy_file_as(const char *src, const char *dst, unsigned mode) {
+	FILE *in = fopen(src, "rb");
+	if (!in) {
+		return false;
+	}
+	FILE *out = fopen(dst, "wb");
+	if (!out) {
+		fclose(in);
+		return false;
+	}
+	bool ok = true;
+	size_t n;
+	while (ok && (n = fread(s_chunk, 1, sizeof(s_chunk), in)) > 0) {
+		ok = fwrite(s_chunk, 1, n, out) == n;
+	}
+	ok = ok && ferror(in) == 0 && fflush(out) == 0 && fsync(fileno(out)) == 0;
+	fclose(out);
+	fclose(in);
+	if (!ok) {
+		unlink(dst);
+		return false;
+	}
+	chmod(dst, mode);
+	return true;
+}
+
+bool ampguest_sync_daemon(void) {
+	if (ampguest_busy()) {
+		// A fetch is rewriting this very directory; its archive carries a
+		// fresh daemon and do_fetch() runs this again once it lands.
+		return true;
+	}
+	char root[320];
+	if (!card_root(root, sizeof(root))) {
+		return false;
+	}
+	char bundled[512], tree[512], tmp[600];
+	snprintf(bundled, sizeof(bundled), "%s/ampguest/ampdaemon-auth", SONIX_RESOURCE_DIR);
+	snprintf(tree, sizeof(tree), "%s/.ampguest/system/bin/ampdaemon-auth", root);
+	struct stat src_st, dst_st;
+	bool have_src = stat(bundled, &src_st) == 0 && S_ISREG(src_st.st_mode);
+	bool have_dst = stat(tree, &dst_st) == 0 && S_ISREG(dst_st.st_mode);
+	if (!have_src) {
+		// No daemon shipped in this firmware: the tree's own, whatever its
+		// age, is all there is. A tree without one is a broken tree.
+		return have_dst;
+	}
+	if (have_dst && dst_st.st_size == src_st.st_size) {
+		// The same size is near-certainly the same build; the hash settles
+		// it. This is the every-spawn path, so it stays cheap.
+		char src_hex[SHA256_HEX_LEN], dst_hex[SHA256_HEX_LEN];
+		if (file_sha256(bundled, src_hex, sizeof(src_hex)) &&
+			file_sha256(tree, dst_hex, sizeof(dst_hex)) &&
+			strcasecmp(src_hex, dst_hex) == 0) {
+			return true;
+		}
+	}
+	// Onto a sibling and over with a rename: a daemon that is running keeps
+	// its own inode, and a half-written copy can never be the one that spawns.
+	snprintf(tmp, sizeof(tmp), "%s.new", tree);
+	if (!copy_file_as(bundled, tmp, 0755)) {
+		return false;
+	}
+	if (rename(tmp, tree) != 0) {
+		unlink(tmp);
+		return false;
 	}
 	return true;
 }
@@ -494,8 +599,7 @@ typedef struct {
 	char error[64];
 } fetch_outcome_t;
 
-static char s_chunk[CHUNK]; // the download read and the inflate feed; the
-static char s_packed[CHUNK]; // fetch is one worker at a time
+static char s_packed[CHUNK]; // the inflate feed
 
 static fetch_outcome_t do_fetch(void) {
 	fetch_outcome_t out = {.result = AMPGUEST_FAILED, .error = "amp_guest_failed"};
@@ -585,9 +689,22 @@ static fetch_outcome_t do_fetch(void) {
 
 	// The old tree goes only now that the replacement has proven itself, and
 	// a fresh unpack must not mix generations. The .part sits beside the
-	// tree, so it survives this.
-	char tree[512];
+	// tree, so it survives this. The account's data/ -- the ADI provisioning
+	// and the cached session -- moves aside first and returns after: a tree
+	// update must not cost a sign-in.
+	char tree[512], data_dir[560], data_keep[560];
 	snprintf(tree, sizeof(tree), "%s/.ampguest", root);
+	snprintf(data_dir, sizeof(data_dir), "%s/data", tree);
+	snprintf(data_keep, sizeof(data_keep), "%s/.ampguest-data.keep", root);
+	// A keep a previous run may have stranded beside the tree goes home
+	// first; one that cannot goes away, as the tree's own copy is the live one.
+	if (access(data_keep, F_OK) == 0 && access(data_dir, F_OK) != 0) {
+		(void)!rename(data_keep, data_dir);
+	}
+	if (access(data_keep, F_OK) == 0) {
+		remove_tree(data_keep);
+	}
+	bool kept = access(data_dir, F_OK) == 0 && rename(data_dir, data_keep) == 0;
 	remove_tree(tree);
 
 	FILE *in = fopen(part, "rb");
@@ -614,11 +731,26 @@ static fetch_outcome_t do_fetch(void) {
 	struct stat st;
 	ok = ok && stat(marker, &st) == 0 && S_ISREG(st.st_mode);
 
+	// The session moves home whether the unpack made it or not: on failure
+	// the old tree is gone but the account's data still is not.
+	if (kept) {
+		char home[560];
+		snprintf(home, sizeof(home), "%s/data", tree);
+		if (ok) {
+			remove_tree(home); // the archive brings no data/, but never gamble
+			kept = rename(data_keep, home) == 0;
+		} else {
+			(void)!rename(data_keep, data_dir); // best effort, recovered next run
+		}
+	}
 	unlink(part);
 	sync();
 	if (!ok) {
 		return out;
 	}
+	// The firmware's own daemon outranks the archive's copy: sync it in while
+	// the tree is already fresh, so the first spawn cannot run a stale build.
+	ampguest_sync_daemon();
 	out.result = AMPGUEST_DONE;
 	out.error[0] = '\0';
 	return out;

@@ -95,6 +95,7 @@ static lv_obj_t *song_title_label;
 static lv_obj_t *song_artist_label;
 static hiresbadge_view_t hires_badge;
 static hiresbadge_style_t hires_style = HIRESBADGE_TWO_LINE;
+static hiresbadge_tier_t hires_badge_tier = HIRESBADGE_TIER_HIRES; // the words now shown
 static player_hires_position_t hires_header_pos; // Off unless enabled and qualified; lyrics can temporarily hide it
 static lv_obj_t *format_label; // "16/44.1 FLAC", right of the artist line
 static lv_obj_t *fav_btn_obj;  // the button it sits on, hidden on a book
@@ -6155,17 +6156,30 @@ static void update_hires_badge(const device_state_t *state) {
 	if (!hires_badge.box) return;
 	player_layout_t layout = hires_current_layout();
 	player_hires_position_t pos = player_hires_position_get(layout);
-	bool hi = false;
+	bool hi = false, lossless = false;
 	if (state->live) {
 		radio_now_t now;
 		radio_get_now(&now);
-		hi = hiresbadge_qualifies(now.playing && (strcmp(now.codec, "FLAC") == 0 || strcmp(now.codec, "Ogg FLAC") == 0),
-			false, now.bits, now.sample_rate, false);
+		bool flac = now.playing && (strcmp(now.codec, "FLAC") == 0 || strcmp(now.codec, "Ogg FLAC") == 0);
+		hi = hiresbadge_qualifies(flac, false, now.bits, now.sample_rate, false);
+		lossless = hi || hiresbadge_lossless(flac, false, now.bits, now.sample_rate);
 	} else if (state->current_file[0] && !podcastcache_is_episode(state->current_file)) {
 		airplay_state_t air;
 		airplay_get_state(&air);
-		hi = hiresbadge_qualifies(!air.playing && !btreceiver_is_active(), audio_stream_is_lossy(),
-			audio_get_stream_bits(), state->stream_sample_rate, audio_get_dsd_multiple() > 0);
+		bool playing = !air.playing && !btreceiver_is_active();
+		bool lossy = audio_stream_is_lossy();
+		int bits = audio_get_stream_bits();
+		hi = hiresbadge_qualifies(playing, lossy, bits, state->stream_sample_rate,
+								  audio_get_dsd_multiple() > 0);
+		// Apple Music's player marks every lossless stream, not only the
+		// hi-res one: 16-bit/44.1 kHz ALAC wears LOSSLESS, 24/96 wears HI-RES.
+		lossless = hi || hiresbadge_lossless(playing, lossy, bits, state->stream_sample_rate);
+	}
+	// The words change with the tier; the shape stays the user's choice.
+	hiresbadge_tier_t tier = hi ? HIRESBADGE_TIER_HIRES : HIRESBADGE_TIER_LOSSLESS;
+	if (lossless && tier != hires_badge_tier) {
+		hires_badge_tier = tier;
+		hiresbadge_apply_tier(&hires_badge, hires_style, tier);
 	}
 	bool source = state->live || current_qobuz_track() != 0 || current_tidal_track() != 0;
 	// The source mark can push a visible right-hand badge into the left corner.
@@ -7331,7 +7345,7 @@ void player_hires_style_set(hiresbadge_style_t style) {
 	config_set_int("screen", "player_hires_style", style);
 	config_save();
 	hires_style = style;
-	if (hires_badge.box) hiresbadge_apply(&hires_badge, style);
+	if (hires_badge.box) hiresbadge_apply_tier(&hires_badge, style, hires_badge_tier);
 	vinyl_hires_fit();
 	device_state_t state;
 	device_state_get(&state);
@@ -9460,7 +9474,7 @@ void player_init(gui_config_t *cfg) {
 	hiresbadge_build(&hires_badge, cover_art_group);
 	lv_obj_add_event_cb(hires_badge.box, hires_size_changed_cb, LV_EVENT_SIZE_CHANGED, NULL);
 	hires_style = player_hires_style_get();
-	hiresbadge_apply(&hires_badge, hires_style);
+	hiresbadge_apply_tier(&hires_badge, hires_style, hires_badge_tier);
 
 	lyrics_build();
 
