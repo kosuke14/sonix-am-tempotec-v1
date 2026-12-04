@@ -1116,6 +1116,23 @@ $(BUILD)/test_codecs: test_codecs.c support.c $(CORE) $(CODEC) $(AMPDECODE_SRC)
 sanitize-codecs:
 	$(MAKE) BUILD=.build/sanitize-codecs CFLAGS='-O1 -g -std=gnu11 -Wall -Wextra -Werror -Wno-error=format-truncation -D_FILE_OFFSET_BITS=64 -ffunction-sections -fdata-sections -fno-omit-frame-pointer -fsanitize=address,undefined' LDFLAGS='-Wl,--gc-sections -fsanitize=address,undefined' codecs
 
+# The Apple Music ALAC half of the pipeline, from the fake HTTP daemon that
+# hands over init + fragment to the real decoder reading the ring: the `alac`
+# box parse, the four-byte framing and alac_fill()'s buffered path, with the
+# decoded PCM compared sample for sample.
+.PHONY: ampalac
+ampalac: $(BUILD)/test_ampalac
+	$(BUILD)/test_ampalac
+
+$(BUILD)/test_ampalac: test_ampalac.c support.c $(CORE) $(CODEC) $(AMPDECODE_SRC)
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DTEST_REAL_CODECS=1 $(shell $(PKG_CONFIG) --cflags opusfile wavpack) \
+		-o $@ test_ampalac.c support.c $(CORE) $(CODEC) $(AMPDECODE_SRC) $(LDFLAGS) $(LDLIBS) \
+		$(shell $(PKG_CONFIG) --static --libs opusfile wavpack)
+
+sanitize-ampalac:
+	$(MAKE) BUILD=.build/sanitize-ampalac CFLAGS='-O1 -g -std=gnu11 -Wall -Wextra -Werror -Wno-error=format-truncation -D_FILE_OFFSET_BITS=64 -ffunction-sections -fdata-sections -fno-omit-frame-pointer -fsanitize=address,undefined' LDFLAGS='-Wl,--gc-sections -fsanitize=address,undefined' ampalac
+
 clean:
 	rm -rf $(BUILD)
 
@@ -2037,7 +2054,9 @@ SOUNDCLOUD_DECODE = $(ROOT)/src/system/decode/decode.c \
                     $(ROOT)/src/system/decode/aacdec.c \
                     $(ROOT)/src/system/decode/dsd.c \
                     $(ROOT)/src/system/decode/growfile.c \
-                    $(ROOT)/src/system/streaming/streambridge.c
+                    $(ROOT)/src/system/streaming/streambridge.c \
+                    $(ROOT)/src/system/image/tinfl.c \
+                    $(AMPDECODE_SRC)
 
 .PHONY: soundcloud soundcloud-ui
 soundcloud: $(BUILD)/test_soundcloud

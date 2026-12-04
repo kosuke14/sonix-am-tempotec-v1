@@ -80,8 +80,10 @@ for f in main ipc apple/loader apple/decrypt apple/runtime apple/guestelf apple/
         -c "src/$f.cpp" -o "$obj"
     STATIC_OBJS="$STATIC_OBJS $obj"
 done
+# Our main.cpp overrides __system_property_get (the property shim); in a
+# static link bionic's libc.a also provides it, so tell lld to keep ours.
 clang++ --target="$STATIC_TRIPLE" --sysroot="$SYSROOT" -march="$ARCH" -O2 -std=c++17 -Isrc \
-    -static -nodefaultlibs $STATIC_OBJS $FORCE_SYMBOLS -o build/ampdaemon-static \
+    -static -nodefaultlibs -Wl,--allow-multiple-definition $STATIC_OBJS $FORCE_SYMBOLS -o build/ampdaemon-static \
     -L"$SYSROOT/usr/lib/${STATIC_TRIPLE%%-*}-linux-android/30" \
     -lc++_static -lc++abi -lm -lc -ldl \
     "$SYSROOT/usr/lib/$([ "$TARGET" = i386 ] && echo i686-linux-android || echo arm-linux-androideabi)/libz.a" \

@@ -6,6 +6,7 @@
 #include "apple/account.hpp"
 
 #include "apple/provision.hpp"
+#include "apple/fps_cert.hpp"
 
 #include <sys/mman.h>
 
@@ -148,10 +149,30 @@ struct AuthSymbols {
     abi::std_string* (*AR_customerMessage)(void*);
     int (*SEC_errorCode)(void*);
     const char* (*SEC_what)(void*);
-    abi::std_string* (*RequestContext_storeFrontIdentifier)(void*);
+    // std::string return => hidden sret pointer first, then this, then the
+    // optional URLBag argument.
+    void (*RequestContext_storeFrontIdentifier)(abi::std_string*, void*, const abi::shared_ptr*);
+    // 3.6.0 FairPlay: getPersistentKey returns shared_ptr<string>, which
+    // decryptContext turns into an SVFootHillPContext; kdContext exposes the
+    // engine fp_sample_decrypt writes through.
+    void* (*SVFootHillSessionCtrl_instance)();
+    void (*SVFootHillSessionCtrl_getPersistentKey)(
+        abi::shared_ptr*, void*, const abi::std_string*, const abi::std_string*,
+        const abi::std_string*, const abi::std_string*, const abi::std_string*,
+        const abi::std_string*, const abi::std_string*);
+    void (*SVFootHillSessionCtrl_decryptContext)(abi::shared_ptr*, void*,
+                                                 const abi::std_string*, const int*,
+                                                 const std::uint8_t*);
+    int (*SVFootHillSessionCtrl_error)(void*);
+    void (*SVFootHillSessionCtrl_resetAllContexts)(void*);
+    void** (*SVFootHillPContext_kdContext)(void*);
+    long (*fp_sample_decrypt)(void*, std::uint32_t, void*, void*, std::size_t);
     // token harvest HTTP
     void (*HTTPMessage_ctor_c1)(void*, std::string, std::string);
     void (*HTTPMessage_setHeader)(void*, const abi::std_string*, const abi::std_string*);
+    void (*HTTPMessage_setBodyData)(void*, char*, unsigned int);
+    const void* (*Data_bytes)(const void*);
+    std::size_t (*Data_length)(const void*);
     void (*URLRequest_ctor)(void*, const abi::shared_ptr* msg, const abi::shared_ptr* ctx);
     void (*URLRequest_run)(void*);
     abi::shared_ptr* (*URLRequest_error)(void*);
@@ -255,6 +276,13 @@ bool AuthRuntime::initialize(Loader& loader, const std::string& libs_dir) {
     AMP_AUTHSYM(FootHillConfig_config);
     AMP_AUTHSYM(DeviceGUID_instance);
     AMP_AUTHSYM(DeviceGUID_configure);
+    AMP_AUTHSYM(SVFootHillSessionCtrl_instance);
+    AMP_AUTHSYM(SVFootHillSessionCtrl_getPersistentKey);
+    AMP_AUTHSYM(SVFootHillSessionCtrl_decryptContext);
+    AMP_AUTHSYM(SVFootHillSessionCtrl_error);
+    AMP_AUTHSYM(SVFootHillSessionCtrl_resetAllContexts);
+    AMP_AUTHSYM(SVFootHillPContext_kdContext);
+    AMP_AUTHSYM(fp_sample_decrypt);
     AMP_AUTHSYM(make_shared_RequestContext);
     resolve((void**)&g_auth.vtable_RequestContextConfig, abi::mangled::auth36::vtable_RequestContextConfig);
     AMP_AUTHSYM(RequestContextConfig_ctor);
@@ -291,6 +319,9 @@ bool AuthRuntime::initialize(Loader& loader, const std::string& libs_dir) {
     AMP_AUTHSYM(RequestContext_storeFrontIdentifier);
     AMP_AUTHSYM(HTTPMessage_ctor_c1);
     AMP_AUTHSYM(HTTPMessage_setHeader);
+    AMP_AUTHSYM(HTTPMessage_setBodyData);
+    resolve((void**)&g_auth.Data_bytes, abi::mangled::Data_bytes);
+    resolve((void**)&g_auth.Data_length, abi::mangled::Data_length);
     AMP_AUTHSYM(URLRequest_ctor);
     AMP_AUTHSYM(URLRequest_run);
     AMP_AUTHSYM(URLRequest_error);
@@ -779,15 +810,20 @@ void Account::fetch_credentials_blocking(std::string* username, std::string* pas
     // Park as Awaiting2FA; submit_2fa()/logout() wake us.
     g_state = LoginState::Awaiting2FA;
     g_acct_cv.notify_all();
-    const auto timeout = std::chrono::minutes(5);
+    std::fprintf(stderr, "auth: HSA2 challenge at %ld; waiting for the code (5 min)\n",
+                 static_cast<long>(std::time(nullptr)));
+    const auto timeout = std::chrono::minutes(30);
     g_2fa_cv.wait_for(g, timeout, [] { return g_2fa_submitted || g_aborted; });
     g_state = LoginState::InProgress;
     g_acct_cv.notify_all();
     *username = g_apple_id;
     if (g_aborted || !g_2fa_submitted) {
+        std::fprintf(stderr, "auth: HSA2 timeout/abort; sending the plain password\n");
         *password = g_password;
         return;
     }
+    std::fprintf(stderr, "auth: HSA2 code received (len=%zu); sending password+code at %ld\n",
+                 g_2fa_code.size(), static_cast<long>(std::time(nullptr)));
     // Upstream quirk: the Android AuthenticateFlow expects the 2FA code
     // appended to the password field.
     *password = g_password + g_2fa_code;
@@ -871,7 +907,7 @@ std::string extract_json_field(const std::string& body, const char* field) {
 std::string base64url_decode(const std::string& in) {
     static const int8_t T[256] = {
         -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1, -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
-        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1, 52,53,54,55,56,57,58,59,60,61,-1,-1,-1, 0,-1,-1,
+        -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1, 52,53,54,55,56,57,58,59,60,61,-1,-1,-1, 0,-1,-1,
         -1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9,10,11,12,13,14, 15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,63,
         -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40, 41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
     };
@@ -934,21 +970,39 @@ UrlResult run_request(const abi::shared_ptr& req_ctx, HTTPMessageHolder& msg,
         r.error_code = g_auth.SEC_errorCode(err->obj);
         const char* what = g_auth.SEC_what(err->obj);
         if (what) r.error_what = what;
+        std::fprintf(stderr, "auth: run_request error obj code=%d what=%s\n", r.error_code,
+                     r.error_what.c_str());
         return r;
     }
     abi::shared_ptr* resp = g_auth.URLRequest_response(url_req);
     if (!resp || !resp->obj) {
+        std::fprintf(stderr, "auth: run_request no response object\n");
         return r;
     }
     abi::shared_ptr* inner = g_auth.URLResponse_underlyingResponse(resp->obj);
     if (!inner || !inner->obj) {
+        std::fprintf(stderr, "auth: run_request no underlying response\n");
         return r;
     }
-    // The HTTPMessage body pointer sits at +48 in the 3.6.0 layout.
-    void** data_slot = reinterpret_cast<void**>(static_cast<std::uint8_t*>(inner->obj) + 48);
-    const char* body = data_slot ? reinterpret_cast<const char*>(*data_slot) : nullptr;
-    if (body) {
-        r.body = body;
+    // The body is a mediaplatform::Data* member of the HTTPMessage; on
+    // armv7 (32-bit) it sits at +24 -- bodyData() itself is literally
+    // `Data::bytes(*(Data**)(this+24))` in this library set. The aarch64
+    // wrapper's +48 is the same field in the 64-bit layout.
+    std::uint8_t* obj = static_cast<std::uint8_t*>(inner->obj);
+    void* data = nullptr;
+    std::memcpy(&data, obj + 24, sizeof(data));
+    std::size_t len = 0;
+    const char* body = nullptr;
+    const std::uintptr_t dv = reinterpret_cast<std::uintptr_t>(data);
+    if (dv >= 0x10000000u && dv < 0x80000000u && (dv & 3u) == 0 && g_auth.Data_bytes &&
+        g_auth.Data_length) {
+        body = static_cast<const char*>(g_auth.Data_bytes(data));
+        len = g_auth.Data_length(data);
+    }
+    if (body && len > 0 && len <= (1u << 20)) {
+        r.body.assign(body, len);
+        // Native Data may carry a trailing NUL; drop it, not real content.
+        while (!r.body.empty() && r.body.back() == '\0') r.body.pop_back();
         r.ok = true;
     }
     return r;
@@ -956,14 +1010,28 @@ UrlResult run_request(const abi::shared_ptr& req_ctx, HTTPMessageHolder& msg,
 
 std::string harvest_storefront(const abi::shared_ptr& req_ctx) {
     if (g_auth.RequestContext_storeFrontIdentifier) {
-        abi::std_string* sf = g_auth.RequestContext_storeFrontIdentifier(req_ctx.obj);
-        std::string s = read_std_string(sf);
+        // std::string is returned via sret; the context answers from its own
+        // URL bag when the passed bag is null.
+        abi::shared_ptr bag{};
+        alignas(8) std::uint8_t buf[48] = {};
+        g_auth.RequestContext_storeFrontIdentifier(
+            reinterpret_cast<abi::std_string*>(buf), req_ctx.obj, &bag);
+        std::string s = read_std_string(reinterpret_cast<abi::std_string*>(buf));
         if (!s.empty()) return s;
     }
     return "us";
 }
 
 bool harvest_tokens(const abi::shared_ptr& req_ctx, const std::string& guid, Tokens* out) {
+    // The store endpoints identify the calling app by these headers; the
+    // createMusicToken call rejects a request without them ("Application
+    // bundleId or bundleVersion not received").
+    auto set_header = [](void* msg, const char* key, const char* value) {
+        auto k = abi::make_string_view(key);
+        auto v = abi::make_string_view(value);
+        g_auth.HTTPMessage_setHeader(msg, &k, &v);
+    };
+
     // 1. the developer ("media API") token
     HTTPMessageHolder dev_msg;
     dev_msg.init(nullptr);
@@ -985,22 +1053,39 @@ bool harvest_tokens(const abi::shared_ptr& req_ctx, const std::string& guid, Tok
         return false;
     }
 
-    // 2. the per-account music user token, asserted against the dev token
+    // 2. the per-account music user token, asserted against the dev token.
+    // This endpoint takes a JSON POST body (the wrapper-v2 shape); the
+    // response names the token "music_token".
+    const long long now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 std::chrono::system_clock::now().time_since_epoch())
+                                 .count();
+    std::string payload = "{\"guid\":\"" + guid + "\",\"assertion\":\"" +
+                          out->dev_token + "\",\"tcc-acceptance-date\":\"" +
+                          std::to_string(now_ms) + "\"}";
     HTTPMessageHolder mus_msg;
     mus_msg.init(nullptr);
     g_auth.HTTPMessage_ctor_c1(mus_msg.sp.obj,
                                std::string("https://play.itunes.apple.com/WebObjects/MZPlay.woa/wa/createMusicToken"),
                                std::string("POST"));
-    UrlResult mus = run_request(req_ctx, mus_msg,
-                                {{"guid", guid}, {"assertion", out->dev_token}});
+    set_header(mus_msg.sp.obj, "Content-Type", "application/json; charset=UTF-8");
+    set_header(mus_msg.sp.obj, "Expect", "");
+    set_header(mus_msg.sp.obj, "X-Apple-Requesting-Bundle-Id", "com.apple.android.music");
+    set_header(mus_msg.sp.obj, "X-Apple-Requesting-Bundle-Version",
+               "Music/4.9 Android/10 model/Samsung S9 build/7663313 (dt:66)");
+    g_auth.HTTPMessage_setBodyData(mus_msg.sp.obj, payload.data(),
+                                   static_cast<unsigned int>(payload.size()));
+    UrlResult mus = run_request(req_ctx, mus_msg, {});
     if (!mus.ok || mus.error_code) {
         std::fprintf(stderr, "auth: music token failed code=%d what=%s\n", mus.error_code,
                      mus.error_what.c_str());
         return false;
     }
-    out->music_user_token = extract_json_field(mus.body, "musicToken");
+    out->music_user_token = extract_json_field(mus.body, "music_token");
     if (out->music_user_token.empty()) {
-        std::fprintf(stderr, "auth: music token missing in response (%.80s)\n", mus.body.c_str());
+        out->music_user_token = extract_json_field(mus.body, "musicToken");
+    }
+    if (out->music_user_token.empty()) {
+        std::fprintf(stderr, "auth: music token missing in response (%.160s)\n", mus.body.c_str());
         return false;
     }
 
@@ -1302,6 +1387,24 @@ void Account::worker_main() {
     const abi::shared_ptr req_ctx = rt.request_ctx();
     if (!req_ctx.obj) { return; }
 
+    // A warm session from an earlier successful sign-in lets us harvest the
+    // tokens without re-running the flow -- no new 2FA challenge. This is
+    // what makes token-harvest iteration cheap.
+    if (warm_session_present(rt.base_dir())) {
+        Tokens t;
+        std::string guid;
+        auto parts = device_info_parts();
+        guid = parts.size() >= 9 ? parts[8] : "0";
+        if (harvest_tokens(req_ctx, guid, &t)) {
+            t.apple_id = g_apple_id;
+            auth_store_tokens(t);
+            finish_authenticated(std::move(t));
+            std::fprintf(stderr, "auth: warm session harvested the tokens\n");
+            return;
+        }
+        std::fprintf(stderr, "auth: warm session present but harvest failed; running the flow\n");
+    }
+
     // Stale session files confuse the flow; Apple's own login removes them.
     if (!rt.base_dir().empty()) {
         (void)!unlink((rt.base_dir() + "/STOREFRONT_ID").c_str());
@@ -1377,7 +1480,7 @@ void Account::worker_main() {
         }
         g_state = LoginState::Awaiting2FA;
         g_acct_cv.notify_all();
-        const auto timeout = std::chrono::minutes(5);
+        const auto timeout = std::chrono::minutes(30);
         {
             std::unique_lock<std::mutex> g(g_acct_mu);
             g_2fa_cv.wait_for(g, timeout, [] { return g_2fa_submitted || g_aborted; });
@@ -1458,6 +1561,152 @@ void Account::worker_main() {
     }
     auth_store_tokens(t);
     finish_authenticated(std::move(t));
+}
+
+namespace {
+
+// The cached FairPlay engine, keyed by the adam/uri pair. Guest shared_ptrs
+// are released explicitly (the control blocks call Apple's own dtors).
+struct FairPlayState {
+    abi::shared_ptr key;
+    abi::shared_ptr context;
+    void* engine = nullptr;
+    std::string adam_id;
+    std::string uri;
+};
+FairPlayState g_fp;
+std::mutex g_fp_mu;
+
+void fp_reset_locked() {
+    g_fp.key = abi::shared_ptr{};
+    g_fp.context = abi::shared_ptr{};
+    g_fp.engine = nullptr;
+    g_fp.adam_id.clear();
+    g_fp.uri.clear();
+}
+
+}  // namespace
+
+bool fairplay_prepare(const std::string& adam_id, const std::string& uri,
+                      std::string* key_out, std::string* error) {
+    AuthRuntime& rt = AuthRuntime::instance();
+    if (!rt.initialized()) {
+        // The decrypt channel starts without a sign-in: bring the 3.6.0
+        // runtime up here and let the cached mpl_db session carry the
+        // account into getPersistentKey (the wrapper original's model).
+        if (!g_deferred_loader ||
+            !rt.initialize(*g_deferred_loader, g_deferred_libs_dir)) {
+            *error = "auth_not_initialized";
+            return false;
+        }
+        if (!rt.initialized()) {
+            *error = "auth_init_failed";
+            return false;
+        }
+    }
+    if (!g_auth.SVFootHillSessionCtrl_instance ||
+        !g_auth.SVFootHillSessionCtrl_getPersistentKey ||
+        !g_auth.SVFootHillSessionCtrl_decryptContext ||
+        !g_auth.SVFootHillPContext_kdContext || !g_auth.fp_sample_decrypt) {
+        *error = "fairplay_symbols_missing";
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_fp_mu);
+    if (g_fp.engine && g_fp.adam_id == adam_id && g_fp.uri == uri) {
+        if (key_out && g_fp.key.obj) {
+            *key_out = abi::read_std_string(*static_cast<abi::std_string*>(g_fp.key.obj));
+        }
+        return true;
+    }
+    fp_reset_locked();
+
+    void* foothill = g_auth.SVFootHillSessionCtrl_instance();
+    if (!foothill) {
+        *error = "foothill_null";
+        return false;
+    }
+    auto adam = abi::make_string_view(adam_id.c_str());
+    auto uri_v = abi::make_string_view(uri.c_str());
+    auto format = abi::make_string_view("com.apple.streamingkeydelivery");
+    auto version = abi::make_string_view("1");
+    auto server = abi::make_string_view(
+        "https://play.itunes.apple.com/WebObjects/MZPlay.woa/music/fps");
+    auto protocol = abi::make_string_view("simplified");
+    auto cert = abi::make_string_view(kFpsCert);
+
+    abi::shared_ptr key;
+    g_auth.SVFootHillSessionCtrl_getPersistentKey(
+        &key, foothill, &adam, &uri_v, &format, &version, &server, &protocol, &cert);
+    if (!key.obj) {
+        const int code =
+            g_auth.SVFootHillSessionCtrl_error ? g_auth.SVFootHillSessionCtrl_error(foothill) : 0;
+        *error = "get_persistent_key_failed(" + std::to_string(code) + ")";
+        return false;
+    }
+
+    // decryptContext(string const&, SVDecryptorType const&, bool const&):
+    // the pinned build ignores the type/flag, but the full ABI is supplied.
+    int type = 0;
+    std::uint8_t flag = 0;
+    abi::shared_ptr context;
+    g_auth.SVFootHillSessionCtrl_decryptContext(
+        &context, foothill, static_cast<abi::std_string*>(key.obj), &type, &flag);
+    if (!context.obj) {
+        *error = "decrypt_context_failed";
+        return false;
+    }
+    void** handle = g_auth.SVFootHillPContext_kdContext(context.obj);
+    if (!handle || !*handle) {
+        *error = "kd_context_failed";
+        return false;
+    }
+    void* engine = nullptr;
+    std::memcpy(&engine, *handle, sizeof engine);
+    if (!engine) {
+        *error = "kd_engine_null";
+        return false;
+    }
+
+    g_fp.key = key;
+    g_fp.context = context;
+    g_fp.engine = engine;
+    g_fp.adam_id = adam_id;
+    g_fp.uri = uri;
+    if (key_out) {
+        *key_out = abi::read_std_string(*static_cast<abi::std_string*>(key.obj));
+    }
+    std::fprintf(stderr, "fairplay: context ready for %s (%s)\n", adam_id.c_str(), uri.c_str());
+    return true;
+}
+
+bool fairplay_decrypt_batch(const std::string& adam_id, const std::string& uri,
+                            std::vector<std::vector<std::uint8_t>> samples,
+                            std::vector<std::vector<std::uint8_t>>* plaintexts,
+                            std::string* error) {
+    if (!fairplay_prepare(adam_id, uri, nullptr, error)) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_fp_mu);
+    plaintexts->clear();
+    plaintexts->reserve(samples.size());
+    for (auto& chunk : samples) {
+        if (chunk.empty()) {
+            *error = "empty_sample";
+            plaintexts->clear();
+            return false;
+        }
+        // The kd engine's sample index is fixed at 5 (the wrapper original's
+        // call): it selects the decoder slot, not the sample position.
+        const long status = g_auth.fp_sample_decrypt(g_fp.engine, 5u, chunk.data(),
+                                                     chunk.data(), chunk.size());
+        if (status < 0) {
+            *error = "fp_sample_decrypt_failed(" + std::to_string(status) + ")";
+            plaintexts->clear();
+            return false;
+        }
+        plaintexts->push_back(std::move(chunk));
+    }
+    return true;
 }
 
 bool Account::try_restore_cached_session() {

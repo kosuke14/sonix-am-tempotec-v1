@@ -98,6 +98,12 @@ typedef struct {
 	int pcm_read;
 
 	uint64_t skip_frames; // how much to drop after a seek
+
+	// Apple Music: access units arrive in the ring as [u32 length][AU]
+	// records, so there is no MP4 index and no seek.
+	bool buffered;
+	streambridge_t *source;
+	int duration;
 } alac_state_t;
 
 // ---------------------------------------------------------------------------
@@ -846,6 +852,55 @@ static void alac_state_free(alac_state_t *s) {
 // one before, so the first frame out is already good.
 static bool alac_fill(decoder_t *dec) {
 	alac_state_t *s = dec->impl.alac;
+
+	if (s->buffered) {
+		for (;;) {
+			unsigned char lb[4];
+			size_t got = 0;
+			while (got < 4) {
+				size_t n = streambridge_read(s->source, lb + got, 4 - got);
+				if (!n) {
+					return false;
+				}
+				got += n;
+			}
+			uint32_t len = ((uint32_t)lb[0] << 24) | ((uint32_t)lb[1] << 16) |
+						   ((uint32_t)lb[2] << 8) | (uint32_t)lb[3];
+			if (len == 0 || len > 1024u * 1024u) {
+				return false;
+			}
+			if ((uint32_t)s->au_capacity < len) {
+				unsigned char *grown = realloc(s->au, len);
+				if (!grown) {
+					return false;
+				}
+				s->au = grown;
+				s->au_capacity = len;
+			}
+			got = 0;
+			while (got < len) {
+				size_t n = streambridge_read(s->source, s->au + got, len - got);
+				if (!n) {
+					return false;
+				}
+				got += n;
+			}
+			int frames = alacdec_decode(s->alac, s->au, (int)len, s->pcm, s->pcm_capacity_frames);
+			if (frames <= 0) {
+				continue; // an unreadable record is skipped, not fatal
+			}
+			if (dec->channels <= 0) {
+				dec->channels = alacdec_channels(s->alac);
+				dec->sample_rate = alacdec_sample_rate(s->alac);
+			}
+			if (!dec->total_pcm_frames && s->duration > 0 && dec->sample_rate > 0) {
+				dec->total_pcm_frames = (uint64_t)s->duration * (uint64_t)dec->sample_rate;
+			}
+			s->pcm_frames = frames;
+			s->pcm_read = 0;
+			return true;
+		}
+	}
 
 	while (s->frame_index < s->frame_total) {
 		int len = mp4_read_audio_frame(s->mp4, s->frame_index, s->au, s->au_capacity);
@@ -1847,6 +1902,13 @@ static decoder_t *decoder_open_buffered(const char *path, decode_format_t format
 		release_buffered(source, path);
 		return NULL;
 	}
+	// The producer has parsed the init segment by now: Apple Music may have
+	// settled on ALAC, which the .aac pseudo-name cannot say.
+	ampstream_info_t amp_info = {0};
+	bool have_amp_info = ampstream_owns(path) && ampstream_info(path, &amp_info);
+	if (have_amp_info && amp_info.alac) {
+		format = DECODE_FORMAT_ALAC_MP4;
+	}
 	// Fail fast if a server ignored the requested codec, returned an API error
 	// under an unhelpful MIME type, or raw names a different original format.
 	// In particular, never scan megabytes of FLAC looking for an MP3 sync word.
@@ -1869,6 +1931,10 @@ static decoder_t *decoder_open_buffered(const char *path, decode_format_t format
 	} else if (format == DECODE_FORMAT_AAC_ADTS) {
 		// The sync word alone: the rate and channels sit in every frame.
 		signature = bytes >= 2 && head[0] == 0xff && (head[1] & 0xf0) == 0xf0;
+	} else if (format == DECODE_FORMAT_ALAC_MP4) {
+		// The producer's own records: a four-byte length then the access unit,
+		// with the cookie already in hand. Nothing to sniff.
+		signature = have_amp_info;
 	}
 	if (!signature) {
 		streambridge_fail(source, "subsonic_codec_mismatch");
@@ -1927,6 +1993,53 @@ static decoder_t *decoder_open_buffered(const char *path, decode_format_t format
 		dec->sample_rate = opusdec_sample_rate(dec->impl.opus);
 		dec->total_pcm_frames = opusdec_total_frames(dec->impl.opus);
 		break;
+	case DECODE_FORMAT_ALAC_MP4: {
+		// Apple Music's ALAC: the init segment supplied the cookie and the
+		// sample geometry, and the ring supplies length-prefixed access units.
+		if (!have_amp_info || amp_info.cookie_len < 24) {
+			free(dec);
+			streambridge_fail(source, "subsonic_codec_mismatch");
+			release_buffered(source, path);
+			return NULL;
+		}
+		alac_state_t *s = calloc(1, sizeof(*s));
+		if (!s) {
+			free(dec);
+			streambridge_fail(source, "subsonic_out_of_memory");
+			release_buffered(source, path);
+			return NULL;
+		}
+		s->buffered = true;
+		s->source = source;
+		s->duration = duration;
+		s->alac = alacdec_open(amp_info.cookie, amp_info.cookie_len);
+		if (!s->alac) {
+			alac_state_free(s);
+			free(dec);
+			streambridge_fail(source, "subsonic_codec_mismatch");
+			release_buffered(source, path);
+			return NULL;
+		}
+		dec->impl.alac = s;
+		dec->channels = alacdec_channels(s->alac);
+		dec->sample_rate = alacdec_sample_rate(s->alac);
+		s->pcm_capacity_frames = alacdec_frame_samples(s->alac);
+		s->au_capacity = 24576; // 24-bit stereo, one maximal ALAC frame
+		s->au = malloc(s->au_capacity);
+		s->pcm = malloc((size_t)s->pcm_capacity_frames * (size_t)dec->channels *
+						sizeof(int32_t));
+		if (!s->au || !s->pcm) {
+			alac_state_free(s);
+			free(dec);
+			streambridge_fail(source, "subsonic_out_of_memory");
+			release_buffered(source, path);
+			return NULL;
+		}
+		if (duration > 0 && dec->sample_rate > 0) {
+			dec->total_pcm_frames = (uint64_t)duration * (uint64_t)dec->sample_rate;
+		}
+		break;
+	}
 	case DECODE_FORMAT_AAC_ADTS:
 		// Apple Music: ADTS frames off the bridge. The same decoder as the
 		// file path, without an index and without seeks; the duration rides
@@ -2797,6 +2910,9 @@ int decoder_seek_to_frame(decoder_t *dec, uint64_t frame_index) {
 
 	case DECODE_FORMAT_ALAC_MP4: {
 		alac_state_t *s = dec->impl.alac;
+		if (s->buffered) {
+			return 0; // the ring has no index to seek by, and no rewind
+		}
 		if (dec->sample_rate <= 0)
 			return 0;
 

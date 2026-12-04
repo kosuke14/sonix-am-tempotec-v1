@@ -755,10 +755,24 @@ void *guest_dlsym(const char *name) {
 void *guest_dlsym_in(const char *soname, const char *name) {
     init_self_symbols();
     auto it = g_loaded.find(soname);
-    if (it == g_loaded.end()) {
+    Loaded *lib = it == g_loaded.end() ? nullptr : it->second;
+    if (!lib) {
+        // g_loaded is keyed by full path (the two Apple generations share
+        // sonames); callers name libraries by their bare soname.
+        const char* want = strrchr(soname, '/');
+        want = want ? want + 1 : soname;
+        for (const auto& kv : g_loaded) {
+            const char* have = strrchr(kv.first.c_str(), '/');
+            have = have ? have + 1 : kv.first.c_str();
+            if (strcmp(have, want) == 0) {
+                lib = kv.second;
+                break;
+            }
+        }
+    }
+    if (!lib) {
         return nullptr;
     }
-    Loaded *lib = it->second;
     if (!lib->dynsym || !lib->dynstr) {
         return nullptr;
     }

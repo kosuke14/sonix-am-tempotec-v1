@@ -24,19 +24,17 @@
 #include <time.h>
 #include <unistd.h>
 
-// The translated FairPlay decrypt side plus the 3.6.0 auth side. One listener
-// thread owns the decrypt port and the decrypt daemon's pipes; the player's
-// WV2D client (ampwrapper.c) points at 127.0.0.1 and nothing else changes.
-// The auth channel is a second, independent guest daemon: sign-in, tokens and
-// the playback dispatch go straight over its pipes.
+// The translated FairPlay decrypt side plus the 3.6.0 auth side, now one
+// guest process: the 3.6.0 FootHill runtime builds the persistent key and
+// decrypt context itself, then decrypts samples. One listener thread owns
+// the decrypt port and the daemon's pipes; the player's WV2D client
+// (ampwrapper.c) points at 127.0.0.1 and nothing else changes.
 //
 // The daemons run two processes deep: qemu-arm execs the guest binaries, and
 // the auth one re-execs the Android dynamic linker. Both live inside the
 // guest tree the user assembled; only qemu and the tree live on the card
 // root. Frames (both sides) are the 20-byte WV2I envelopes; batch payloads
-// are byte-identical, so the relay re-encodes only the header. The SPC/CKC
-// split is the one real translation: the decrypt daemon asks (OpGetSPC), we
-// POST to Apple, answer (OpApplyCKC), and the batch replays.
+// are byte-identical, so the relay re-encodes only the header.
 
 // ---------------------------------------------------------------------------
 // state
@@ -211,12 +209,13 @@ static void channel_kill_locked(amp_channel_t *ch) {
 //   qemu-arm             the statically linked user-mode emulator
 //   system/bin/linker    Android's dynamic linker (arm)
 //   system/bin/ampdaemon-auth     our auth daemon (3.6.0 set, dynamic)
-//   system/bin/ampdaemon-static   our decrypt daemon (6.5.3 set, static)
 //   system/lib lib36 lib65        the two Apple generations + API-24 closure
 //   data/                the daemons' writable base (created here)
 //
-// auth mode:  ampdaemon-auth /system/lib36 auth   (AMP_DYN_LINKER=1)
-// decrypt:    ampdaemon-static /system            (AMP_GUEST_LOADER=1)
+// The player starts only the auth daemon: sign-in, tokens, the playback
+// dispatch, getPersistentKey and the sample batch all live in its 3.6.0
+// runtime. The static guest-loader branch below is kept for standalone
+// diagnostics; no player path takes it.
 static bool daemon_spawn_locked(amp_channel_t *ch, bool auth_mode) {
 	char daemon_path[400], libs_arg[400], data_dir[340];
 	const char *daemon_name = auth_mode ? "ampdaemon-auth" : "ampdaemon-static";
@@ -380,7 +379,9 @@ static bool daemon_round_trip(amp_channel_t *ch, int opcode, const uint8_t *payl
 							  uint8_t **resp, size_t *resp_len, bool *ok, int timeout_ms,
 							  char *error, size_t error_size) {
 	if (ch->pid <= 0) {
-		if (!daemon_spawn_locked(ch, opcode != 7 && opcode != 9 && opcode != 10)) {
+		// Sign-in, tokens, playback and FairPlay decryption all live in the
+		// 3.6.0 auth daemon now; the 6.5.3 decrypt set is no longer built.
+		if (!daemon_spawn_locked(ch, true)) {
 			// The specific failure (tree missing, data dir, pipes, fork)
 			// reaches the settings page instead of a generic wrapper.
 			snprintf(error, error_size, "%s",
@@ -711,10 +712,13 @@ __attribute__((weak)) bool amplocal_playback(const char *adam_id, char **body, s
 // the Apple FPS key exchange (the one thing the guest cannot do alone)
 // ---------------------------------------------------------------------------
 
-// daemon payload: adam_len u16 + uri_len u16 + labels. Response payload
-// after the ok byte: the SPC bytes.
-static bool fps_spc(const char *adam_id, const char *key_uri, uint8_t **spc, size_t *spc_len,
-					char *error, size_t error_size) {
+// Asks the daemon's 3.6.0 FootHill runtime for the track's persistent key
+// and decrypt context. The daemon runs the whole SPC/CKC exchange against
+// Apple's FPS endpoint itself, then caches the context by adam/uri, so this
+// is a no-op round trip once the track is warm.
+// daemon payload: adam_len u16 + uri_len u16 + labels.
+static bool fairplay_prepare(const char *adam_id, const char *key_uri, char *error,
+							 size_t error_size) {
 	size_t adam_len = strlen(adam_id), uri_len = strlen(key_uri);
 	size_t len = 4 + adam_len + uri_len;
 	uint8_t *payload = malloc(len);
@@ -732,55 +736,10 @@ static bool fps_spc(const char *adam_id, const char *key_uri, uint8_t **spc, siz
 	uint8_t *resp = NULL;
 	size_t resp_len = 0;
 	bool ok = false;
-	if (!daemon_round_trip(&s_local.dec, 9 /* OpGetSPC */, payload, len, &resp, &resp_len, &ok,
-						   60000, error, error_size)) {
-		free(payload);
-		return false;
-	}
+	bool sent = daemon_round_trip(&s_local.auth, 16 /* OpFairPlay */, payload, len, &resp,
+								  &resp_len, &ok, 120000, error, error_size);
 	free(payload);
-	if (!ok || resp_len < 2) {
-		snprintf(error, error_size, "%.*s", (int)(resp_len > 1 ? resp_len - 1 : 0),
-				 resp ? (const char *)resp + 1 : "");
-		free(resp);
-		return false;
-	}
-	*spc = malloc(resp_len - 1);
-	if (!*spc) {
-		free(resp);
-		snprintf(error, error_size, "amp_out_of_memory");
-		return false;
-	}
-	memcpy(*spc, resp + 1, resp_len - 1);
-	*spc_len = resp_len - 1;
-	free(resp);
-	return true;
-}
-
-// daemon payload: adam_len u16 + uri_len u16 + ckc_len u32 + labels + ckc.
-static bool fps_apply_ckc(const char *adam_id, const char *key_uri, const uint8_t *ckc,
-						  size_t ckc_len, char *error, size_t error_size) {
-	size_t adam_len = strlen(adam_id), uri_len = strlen(key_uri);
-	size_t len = 8 + adam_len + uri_len + ckc_len;
-	uint8_t *payload = malloc(len);
-	if (!payload) {
-		snprintf(error, error_size, "amp_out_of_memory");
-		return false;
-	}
-	payload[0] = (uint8_t)(adam_len >> 8);
-	payload[1] = (uint8_t)adam_len;
-	payload[2] = (uint8_t)(uri_len >> 8);
-	payload[3] = (uint8_t)uri_len;
-	be32_put(payload + 4, (uint32_t)ckc_len);
-	memcpy(payload + 8, adam_id, adam_len);
-	memcpy(payload + 8 + adam_len, key_uri, uri_len);
-	memcpy(payload + 8 + adam_len + uri_len, ckc, ckc_len);
-
-	uint8_t *resp = NULL;
-	size_t resp_len = 0;
-	bool ok = false;
-	if (!daemon_round_trip(&s_local.dec, 10 /* OpApplyCKC */, payload, len, &resp, &resp_len,
-						   &ok, 60000, error, error_size)) {
-		free(payload);
+	if (!sent) {
 		return false;
 	}
 	if (!ok) {
@@ -788,48 +747,7 @@ static bool fps_apply_ckc(const char *adam_id, const char *key_uri, const uint8_
 				 resp ? (const char *)resp + 1 : "");
 	}
 	free(resp);
-	free(payload);
-	return !ok ? false : true;
-}
-
-// Posts the SPC to Apple's FPS key server and hands the CKC back. The 6.5.3
-// SPC request carries the key uri, format and protocol as caller arguments,
-// and the endpoint itself stays the same across generations.
-static bool fps_exchange(const char *adam_id, const char *key_uri, char *error,
-						 size_t error_size) {
-	uint8_t *spc = NULL;
-	size_t spc_len = 0;
-	if (!fps_spc(adam_id, key_uri, &spc, &spc_len, error, error_size)) {
-		return false;
-	}
-
-	// The FPS endpoint answers a POST of the SPC bytes with the CKC.
-	char url[320];
-	snprintf(url, sizeof(url), "https://play.itunes.apple.com/WebObjects/MZPlay.woa/music/fps");
-	http_req_t req = {.method = "POST",
-					  .body = (const char *)spc,
-					  .body_len = spc_len,
-					  .content_type = "application/octet-stream",
-					  .want_error_body = true,
-					  .allow_empty_body = false,
-					  .no_https_downgrade = true};
-	char *body = NULL;
-	size_t body_len = 0;
-	int status = 0;
-	bool sent = http_request(url, &req, &body, &body_len, 1024 * 1024, 30, &status);
-	memset(spc, 0, spc_len); // the SPC is session material: wipe before free
-	free(spc);
-	if (!sent || status != 200 || body_len == 0) {
-		free(body);
-		snprintf(error, error_size, "amp_fps_request_failed_%d", status);
-		return false;
-	}
-
-	bool applied = fps_apply_ckc(adam_id, key_uri, (const uint8_t *)body, body_len, error,
-								 error_size);
-	memset(body, 0, body_len);
-	free(body);
-	return applied;
+	return ok;
 }
 
 // ---------------------------------------------------------------------------
@@ -838,34 +756,10 @@ static bool fps_exchange(const char *adam_id, const char *key_uri, char *error,
 
 // daemon request payload: adam_len u16 + uri_len u16 + count u32 + table +
 // labels + concatenated ciphertext (identical to the WV2D batch).
-static bool relay_batch(const uint8_t *payload, size_t len, uint8_t **resp, size_t *resp_len,
-						char *error, size_t error_size) {
-	uint8_t *out = NULL;
-	size_t out_len = 0;
-	bool ok = false;
-	if (!daemon_round_trip(&s_local.dec, 7 /* OpDecryptBatch */, payload, len, &out, &out_len,
-						   &ok, 60000, error, error_size)) {
-		return false;
-	}
-	// A missing key is not a failure: negotiate, then replay the batch.
-	if (ok) {
-		*resp = out;
-		*resp_len = out_len;
-		return true;
-	}
-	char detail[160] = "";
-	if (out_len > 1) {
-		size_t n = out_len - 1 < sizeof(detail) - 1 ? out_len - 1 : sizeof(detail) - 1;
-		memcpy(detail, out + 1, n);
-		detail[n] = '\0';
-	}
-	free(out);
-	if (strstr(detail, "key not cached") == NULL) {
-		snprintf(error, error_size, "%s", detail[0] ? detail : "amp_decrypt_failed");
-		return false;
-	}
-
-	// Pull adam/uri back out of the batch payload to run the exchange.
+// The auth channel carries sign-in, playback and FairPlay on one guest
+// process; the caller serializes all of them through auth_io.
+static bool relay_batch_locked(const uint8_t *payload, size_t len, uint8_t **resp,
+							   size_t *resp_len, char *error, size_t error_size) {
 	if (len < 4) {
 		snprintf(error, error_size, "amp_invalid_batch");
 		return false;
@@ -886,12 +780,36 @@ static bool relay_batch(const uint8_t *payload, size_t len, uint8_t **resp, size
 	memcpy(key_uri, payload + 4 + adam_len, uri_len);
 	key_uri[uri_len] = '\0';
 
-	if (!fps_exchange(adam_id, key_uri, error, error_size)) {
+	// Key first, then the batch. On an ALAC stream the first segment also
+	// uses a published prefetch key and never reaches this path; later
+	// segments carry one skd URI, so this is once per track per daemon.
+	if (!fairplay_prepare(adam_id, key_uri, error, error_size)) {
 		return false;
 	}
-	return daemon_round_trip(&s_local.dec, 7, payload, len, resp, resp_len, &ok, 60000, error,
-							 error_size) &&
-		   ok;
+	uint8_t *out = NULL;
+	size_t out_len = 0;
+	bool ok = false;
+	if (!daemon_round_trip(&s_local.auth, 7 /* OpDecryptBatch */, payload, len, &out, &out_len,
+						   &ok, 60000, error, error_size)) {
+		return false;
+	}
+	if (!ok) {
+		snprintf(error, error_size, "%.*s", (int)(out_len > 1 ? out_len - 1 : 0),
+				 out ? (const char *)out + 1 : "amp_decrypt_failed");
+		free(out);
+		return false;
+	}
+	*resp = out;
+	*resp_len = out_len;
+	return true;
+}
+
+static bool relay_batch(const uint8_t *payload, size_t len, uint8_t **resp, size_t *resp_len,
+						char *error, size_t error_size) {
+	pthread_mutex_lock(&s_local.auth_io);
+	bool ok = relay_batch_locked(payload, len, resp, resp_len, error, error_size);
+	pthread_mutex_unlock(&s_local.auth_io);
+	return ok;
 }
 
 // One WV2D client connection (the player's ampwrapper opens one per stream).
@@ -976,13 +894,13 @@ static void *listener_main(void *arg) {
 			continue;
 		}
 		pthread_mutex_lock(&s_local.lock);
-		s_local.dec.used_ms = now_ms();
+		s_local.auth.used_ms = now_ms();
 		pthread_mutex_unlock(&s_local.lock);
 		serve_client(fd);
 		close(fd);
 		// The batch just finished: start the idle clock again.
 		pthread_mutex_lock(&s_local.lock);
-		s_local.dec.used_ms = now_ms();
+		s_local.auth.used_ms = now_ms();
 		pthread_mutex_unlock(&s_local.lock);
 	}
 	return NULL;
@@ -1084,7 +1002,7 @@ void amplocal_shutdown(void) {
 
 bool amplocal_running(void) {
 	pthread_mutex_lock(&s_local.lock);
-	bool running = s_local.listen_fd >= 0 && s_local.dec.pid > 0;
+	bool running = s_local.listen_fd >= 0 && s_local.auth.pid > 0;
 	pthread_mutex_unlock(&s_local.lock);
 	return running;
 }

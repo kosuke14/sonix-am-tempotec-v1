@@ -3,6 +3,7 @@
 #include "src/system/core/config.h"
 
 #include <ctype.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -199,6 +200,35 @@ bool amphls_pick_variant(const char *master_text, const char *master_url, amphls
 	return true;
 }
 
+// "length@offset", the shape EXT-X-BYTERANGE and EXT-X-MAP's BYTERANGE
+// attribute use. An omitted @offset continues where the previous sub-range
+// ended, which is how a segment tag without an explicit offset reads.
+static bool parse_byterange(const char *text, uint64_t fallback_offset, uint64_t *offset,
+							uint64_t *length) {
+	while (*text == ' ' || *text == '\t') {
+		text++;
+	}
+	char *end = NULL;
+	errno = 0;
+	unsigned long long len = strtoull(text, &end, 10);
+	if (errno || end == text || len == 0) {
+		return false;
+	}
+	uint64_t off = fallback_offset;
+	if (*end == '@') {
+		const char *p = end + 1;
+		errno = 0;
+		unsigned long long o = strtoull(p, &end, 10);
+		if (errno || end == p) {
+			return false;
+		}
+		off = o;
+	}
+	*offset = off;
+	*length = len;
+	return true;
+}
+
 // ---------------------------------------------------------------------------
 // variant playlist
 // ---------------------------------------------------------------------------
@@ -258,12 +288,38 @@ bool amphls_parse_variant(const char *variant_text, const char *variant_url,
 			if (uri[0]) {
 				resolve_url(variant_url, uri, out->init_url, sizeof(out->init_url));
 			}
+			char br[64] = "";
+			if (tag_attribute(tag, "BYTERANGE", br, sizeof(br))) {
+				out->init_has_range = parse_byterange(br, 0, &out->init_range_offset,
+													  &out->init_range_length);
+			}
 		} else if (strncmp(tag, "#EXTINF", 7) == 0) {
 			double duration = atof(tag + 8 > tag ? tag + 8 : tag);
-			// The segment URI is the next non-comment, non-empty line.
+			// The segment URI is the next non-comment, non-empty line. The
+			// byte range travels with it in an EXT-X-BYTERANGE tag in between.
+			uint64_t fallback = 0;
+			if (out->count > 0) {
+				const amphls_segment_t *prev = &out->segments[out->count - 1];
+				fallback = prev->has_range ? prev->range_offset + prev->range_length : 0;
+			}
+			int seg_has_range = 0;
+			uint64_t seg_offset = 0, seg_length = 0;
 			const char *uri_line = eol ? eol + 1 : NULL;
 			while (uri_line && *uri_line == '#') {
 				const char *next = strchr(uri_line, '\n');
+				size_t n = next ? (size_t)(next - uri_line) : strlen(uri_line);
+				while (n > 17 && (uri_line[n - 1] == '\r' || uri_line[n - 1] == ' ')) {
+					n--;
+				}
+				if (n > 17 && strncmp(uri_line, "#EXT-X-BYTERANGE:", 17) == 0) {
+					char value[64];
+					if (n - 17 < sizeof(value)) {
+						memcpy(value, uri_line + 17, n - 17);
+						value[n - 17] = '\0';
+						seg_has_range =
+							parse_byterange(value, fallback, &seg_offset, &seg_length);
+					}
+				}
 				uri_line = next ? next + 1 : NULL;
 			}
 			if (uri_line) {
@@ -295,6 +351,9 @@ bool amphls_parse_variant(const char *variant_text, const char *variant_url,
 				}
 				seg->duration = duration;
 				seg->key_index = current_key;
+				seg->has_range = seg_has_range;
+				seg->range_offset = seg_offset;
+				seg->range_length = seg_length;
 				out->total_duration += duration > 0 ? duration : 0;
 				out->count++;
 			}
@@ -335,11 +394,10 @@ const char *amphls_key_for(const amphls_playlist_t *list, int index) {
 // ---------------------------------------------------------------------------
 
 // [applemusic] quality: 0 = AAC 256 (the master's default pick), 1 = the
-// data-saver HE-AAC 64, 2 = the lossless ALAC variant. The device's decoder
-// only accepts ADTS AAC, so ALAC lands in the ring as-is and the decoder
-// refuses it -- but the pick is recorded here so a future decoder can take
-// it, and nothing breaks trying. Dolby Atmos exists in the master too and is
-// not a choice.
+// data-saver HE-AAC 64, 2 = the lossless ALAC variant. The pick only names
+// the rendition; whether the stream opens is the producer's business, which
+// falls back to AAC when lossless is not in the master or cannot be
+// decrypted. Dolby Atmos exists in the master too and is not a choice.
 amphls_codec_t amphls_preferred_codec(void) {
 	int q = config_get_int("applemusic", "quality", 0);
 	if (q == 1) {

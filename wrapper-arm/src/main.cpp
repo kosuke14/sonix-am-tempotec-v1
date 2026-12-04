@@ -180,10 +180,10 @@ int main(int argc, char** argv) {
         wrapper::apple::Runtime rt;
         rt.initialize(loader);
         fprintf(stderr, "boot: entering ipc loop\n");
-        return wrapper::run_ipc_worker(rt, loader);
+        return wrapper::run_ipc_worker(rt, loader, false);
     }
 
     fprintf(stderr, "boot: entering ipc loop (auth)\n");
     wrapper::apple::Runtime rt_stub;
-    return wrapper::run_ipc_worker(rt_stub, loader);
+    return wrapper::run_ipc_worker(rt_stub, loader, true);
 }

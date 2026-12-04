@@ -1,0 +1,498 @@
+// Apple Music ALAC end to end on the host: a canned HTTP daemon hands the
+// producer an init segment with an `alac` box and one media fragment whose
+// access units are real ALAC frames (uncompressed ones, which the decoder
+// implements), and the decoder reads the ring back as PCM. What is under test
+// is the ALAC half of the pipeline: the init parse and cookie, the four-byte
+// length framing instead of ADTS, the codec hand-off through ampstream_info(),
+// and alac_fill()'s buffered path. No Apple anything, no wrapper, no files.
+#include "src/system/streaming/ampstream.h"
+#include "src/system/decode/decode.h"
+#include "src/system/core/config.h"
+#include "src/system/net/http.h"
+
+#include <arpa/inet.h>
+#include <assert.h>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+// ---------------------------------------------------------------------------
+// a tiny big-endian box writer
+// ---------------------------------------------------------------------------
+
+typedef struct {
+	uint8_t buf[8192];
+	size_t len;
+} fbuf_t;
+
+static void fpush(fbuf_t *b, const void *data, size_t n) {
+	memcpy(b->buf + b->len, data, n);
+	b->len += n;
+}
+static void fu32(fbuf_t *b, uint32_t v) {
+	uint8_t x[4] = {(uint8_t)(v >> 24), (uint8_t)(v >> 16), (uint8_t)(v >> 8), (uint8_t)v};
+	fpush(b, x, 4);
+}
+static void fu16(fbuf_t *b, uint16_t v) {
+	uint8_t x[2] = {(uint8_t)(v >> 8), (uint8_t)v};
+	fpush(b, x, 2);
+}
+static void fu8(fbuf_t *b, uint8_t v) { fpush(b, &v, 1); }
+
+static size_t fbox(fbuf_t *b, const char *type) {
+	size_t at = b->len;
+	fu32(b, 0); // size, patched by fbox_end
+	fpush(b, type, 4);
+	return at;
+}
+static void fbox_end(fbuf_t *b, size_t at) {
+	uint32_t size = (uint32_t)(b->len - at);
+	b->buf[at] = (uint8_t)(size >> 24);
+	b->buf[at + 1] = (uint8_t)(size >> 16);
+	b->buf[at + 2] = (uint8_t)(size >> 8);
+	b->buf[at + 3] = (uint8_t)size;
+}
+
+// ---------------------------------------------------------------------------
+// the ALAC fixtures: an uncompressed access unit and the init that describes it
+// ---------------------------------------------------------------------------
+
+#define AU_COUNT 3
+#define AU_FRAMES 64
+
+// ALAC bit writer: MSB first, as alac.c's readbits() reads.
+typedef struct {
+	uint8_t *buf;
+	size_t len;
+	unsigned bits;
+} bw_t;
+
+static void bw_bits(bw_t *w, uint32_t v, int n) {
+	for (int i = n - 1; i >= 0; i--) {
+		if ((w->bits & 7u) == 0) {
+			w->buf[w->len++] = 0;
+		}
+		if ((v >> i) & 1u) {
+			w->buf[w->len - 1] |= (uint8_t)(0x80u >> (w->bits & 7u));
+		}
+		w->bits++;
+	}
+}
+
+static short expected_pcm[AU_COUNT * AU_FRAMES * 2];
+
+// A stereo 16-bit ALAC frame in the uncompressed form: the header bits, then
+// the samples verbatim. alac.c reads left/right pairs and deinterlaces with a
+// zero weight, so the decoded PCM is exactly these numbers.
+static size_t build_au(uint8_t *out, int au) {
+	bw_t w = {.buf = out, .len = 0, .bits = 0};
+	bw_bits(&w, 1, 3);	// two channels
+	bw_bits(&w, 0, 4);	// unused
+	bw_bits(&w, 0, 12); // unused
+	bw_bits(&w, 0, 1);	// no explicit sample count: frameLength applies
+	bw_bits(&w, 0, 2);	// no partially uncompressed bytes
+	bw_bits(&w, 1, 1);	// uncompressed
+	short *e = expected_pcm + au * AU_FRAMES * 2;
+	for (int i = 0; i < AU_FRAMES; i++) {
+		short left = (short)(au * 1000 + i * 37);
+		short right = (short)(-(au * 1000 + i * 37) - 7);
+		bw_bits(&w, (uint16_t)left, 16);
+		bw_bits(&w, (uint16_t)right, 16);
+		e[i * 2] = left;
+		e[i * 2 + 1] = right;
+	}
+	return w.len;
+}
+
+// moov/trak/tkhd/hdlr/mdia/minf/stbl/stsd/{enca + alac}. The ALACSpecificConfig
+// is copied verbatim by ampfp4_parse_init(), so its 24 bytes are the contract.
+static void build_init(fbuf_t *b) {
+	size_t ftyp = fbox(b, "ftyp");
+	fpush(b, "M4A ", 4);
+	fu32(b, 0);
+	fpush(b, "M4A mp42isom", 12);
+	fbox_end(b, ftyp);
+
+	size_t moov = fbox(b, "moov");
+	size_t trak = fbox(b, "trak");
+	size_t tkhd = fbox(b, "tkhd");
+	fu32(b, 0x00000007); // version 0, enabled | in movie | in preview
+	fu32(b, 0);			 // creation
+	fu32(b, 0);			 // modification
+	fu32(b, 1);			 // track id: tkhd payload +12
+	fu32(b, 0);			 // reserved
+	fu32(b, 1000);		 // duration
+	fbox_end(b, tkhd);
+
+	size_t hdlr = fbox(b, "hdlr");
+	fu32(b, 0);			  // version/flags
+	fu32(b, 0);			  // pre_defined
+	fpush(b, "soun", 4); // handler: hdlr type + 12
+	fu32(b, 0);
+	fu32(b, 0);
+	fu32(b, 0);
+	fbox_end(b, hdlr);
+
+	size_t mdia = fbox(b, "mdia");
+	size_t minf = fbox(b, "minf");
+	size_t stbl = fbox(b, "stbl");
+	size_t stsd = fbox(b, "stsd");
+	fu32(b, 0); // version/flags
+	fu32(b, 1); // one entry
+	size_t entry = fbox(b, "enca");
+	for (int i = 0; i < 6; i++) {
+		fu8(b, 0); // reserved
+	}
+	fu16(b, 1); // data reference index
+	fu32(b, 0); // version/revision
+	fu32(b, 0); // vendor
+	fu16(b, 2); // channel count
+	fu16(b, 16); // sample size
+	fu16(b, 0); // pre_defined
+	fu16(b, 0); // reserved
+	fu32(b, 44100u << 16); // sample rate 16.16
+
+	size_t alac = fbox(b, "alac");
+	fu32(b, 0); // version/flags
+	// ALACSpecificConfig
+	fu32(b, AU_FRAMES); // frameLength
+	fu8(b, 0);			// compatibleVersion
+	fu8(b, 16);			// bitDepth
+	fu8(b, 40);			// pb
+	fu8(b, 10);			// mb
+	fu8(b, 14);			// kb
+	fu8(b, 2);			// numChannels
+	fu16(b, 255);		// maxRun
+	fu32(b, 0);			// maxFrameBytes
+	fu32(b, 0);			// avgBitRate
+	fu32(b, 44100);		// sampleRate
+	fbox_end(b, alac);
+	fbox_end(b, entry);
+	fbox_end(b, stsd);
+	fbox_end(b, stbl);
+	fbox_end(b, minf);
+	fbox_end(b, mdia);
+	fbox_end(b, trak);
+	fbox_end(b, moov);
+}
+
+// moof{mfhd,traf{tfhd,trun}} followed by mdat. No senc: the samples are clear,
+// and the init's only description has a zero scheme, so the producer copies
+// them through instead of asking the wrapper.
+static void build_segment(fbuf_t *b, const uint8_t aus[AU_COUNT][512], const size_t *sizes) {
+	size_t moof = fbox(b, "moof");
+	size_t mfhd = fbox(b, "mfhd");
+	fu32(b, 0);
+	fu32(b, 1);
+	fbox_end(b, mfhd);
+
+	size_t traf = fbox(b, "traf");
+	size_t tfhd = fbox(b, "tfhd");
+	fu32(b, 0); // no optional fields
+	fu32(b, 1); // track id
+	fbox_end(b, tfhd);
+
+	size_t trun_at = b->len;
+	size_t trun = fbox(b, "trun");
+	fu32(b, 0x000201); // version 0, data-offset + sample-size present
+	fu32(b, AU_COUNT);
+	size_t data_offset_at = b->len;
+	fu32(b, 0); // patched below
+	for (int i = 0; i < AU_COUNT; i++) {
+		fu32(b, (uint32_t)sizes[i]);
+	}
+	fbox_end(b, trun);
+	(void)trun_at;
+	fbox_end(b, traf);
+	fbox_end(b, moof);
+
+	uint32_t data_offset = (uint32_t)(b->len + 8); // mdat payload, from moof start
+	b->buf[data_offset_at] = (uint8_t)(data_offset >> 24);
+	b->buf[data_offset_at + 1] = (uint8_t)(data_offset >> 16);
+	b->buf[data_offset_at + 2] = (uint8_t)(data_offset >> 8);
+	b->buf[data_offset_at + 3] = (uint8_t)data_offset;
+	(void)trun;
+
+	size_t mdat = fbox(b, "mdat");
+	(void)mdat;
+	for (int i = 0; i < AU_COUNT; i++) {
+		fpush(b, aus[i], sizes[i]);
+	}
+	fbox_end(b, mdat);
+}
+
+// ---------------------------------------------------------------------------
+// the fake HTTP daemon and the decrypt door
+// ---------------------------------------------------------------------------
+
+static fbuf_t g_init, g_seg, g_track;
+static char g_master[512], g_variant[512];
+static int g_http_port;
+
+// The variant names one resource and selects init and fragment with byte
+// ranges, exactly as Apple's renditions do. The server below answers the init
+// range with a 200 (the whole file, which the producer has to slice itself)
+// and the fragment range with the real 206, so both branches are exercised.
+static void build_playlists(void) {
+	snprintf(g_master, sizeof(g_master),
+			 "#EXTM3U\n"
+			 "#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=1000000,"
+			 "AUDIO=\"audio-alac-stereo-48000-24\"\n"
+			 "variant.m3u8\n");
+	snprintf(g_variant, sizeof(g_variant),
+			 "#EXTM3U\n"
+			 "#EXT-X-VERSION:7\n"
+			 "#EXT-X-MAP:URI=\"track.mp4\",BYTERANGE=\"%zu@0\"\n"
+			 "#EXT-X-KEY:METHOD=SAMPLE-AES,URI=\"skd://unit.test/k\","
+			 "KEYFORMAT=\"com.apple.streamingkeydelivery\"\n"
+			 "#EXTINF:1.0,\n"
+			 "#EXT-X-BYTERANGE:%zu@%zu\n"
+			 "track.mp4\n",
+			 g_init.len, g_seg.len, g_init.len);
+}
+
+// The real amplocal_playback drives the guest daemon; the test cannot have one.
+// This strong definition overrides the weak one and asks the mock daemon the
+// same question with the same JSON shape.
+bool amplocal_playback(const char *adam_id, char **body, size_t *body_len, char *error,
+					   size_t error_size) {
+	char url[160];
+	snprintf(url, sizeof(url), "http://127.0.0.1:%d/playback?adam_id=%s", g_http_port, adam_id);
+	http_req_t req = {.method = "GET", .no_https_downgrade = true};
+	int status = 0;
+	if (!http_request(url, &req, body, body_len, 1024 * 1024, 10, &status) || status != 200) {
+		snprintf(error, error_size, "amp_playback_failed");
+		return false;
+	}
+	return true;
+}
+
+static int listen_port(int *out) {
+	int fd = socket(AF_INET, SOCK_STREAM, 0);
+	if (fd < 0) {
+		return -1;
+	}
+	struct sockaddr_in addr = {.sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+	if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(fd, 4) != 0) {
+		close(fd);
+		return -1;
+	}
+	socklen_t len = sizeof(addr);
+	getsockname(fd, (struct sockaddr *)&addr, &len);
+	*out = ntohs(addr.sin_port);
+	return fd;
+}
+
+static void *http_serve(void *arg) {
+	int lfd = (int)(intptr_t)arg;
+	for (;;) {
+		int fd = accept(lfd, NULL, NULL);
+		if (fd < 0) {
+			return NULL;
+		}
+		char req[2048];
+		size_t got = 0;
+		bool whole = false;
+		while (!whole && got < sizeof(req) - 1) {
+			ssize_t r = read(fd, req + got, sizeof(req) - 1 - got);
+			if (r <= 0) {
+				break;
+			}
+			got += (size_t)r;
+			req[got] = '\0';
+			if (strstr(req, "\r\n\r\n")) {
+				whole = true;
+			}
+		}
+		const char *text = NULL;
+		const uint8_t *bin = NULL;
+		size_t blen = 0;
+		int status = 200;
+		if (strstr(req, "GET /playback?adam_id=4401234567 ")) {
+			text = "{\"songList\":[{\"songId\":\"4401234567\","
+				   "\"hls-playlist-url\":\"http://127.0.0.1:PLACEHOLDER/master.m3u8\"}]}";
+		} else if (strstr(req, "GET /master.m3u8 ")) {
+			text = g_master;
+		} else if (strstr(req, "GET /variant.m3u8 ")) {
+			text = g_variant;
+		} else if (strstr(req, "GET /track.mp4 ")) {
+			long start = -1, end = -1;
+			const char *range = strstr(req, "Range: bytes=");
+			if (range) {
+				sscanf(range + 13, "%ld-%ld", &start, &end);
+			}
+			if (start == (long)g_init.len && end >= start) {
+				bin = g_track.buf + start;
+				blen = (size_t)(end - start + 1);
+				status = 206;
+			} else {
+				// The init's range (offset 0) is answered with the whole
+				// resource: the producer must skip and truncate it itself.
+				bin = g_track.buf;
+				blen = g_track.len;
+			}
+		} else {
+			status = 404;
+		}
+		char body[1024];
+		if (text && strstr(text, "PLACEHOLDER")) {
+			char port[8];
+			snprintf(port, sizeof(port), "%d", g_http_port);
+			const char *cut = strstr(text, "PLACEHOLDER");
+			snprintf(body, sizeof(body), "%.*s%s%s", (int)(cut - text), text, port,
+					 cut + strlen("PLACEHOLDER"));
+			text = body;
+		}
+		if (!text) {
+			text = "";
+		}
+		size_t n = bin ? blen : strlen(text);
+		char head[256];
+		int hn = snprintf(head, sizeof(head),
+						  "HTTP/1.1 %d %s\r\nContent-Type: application/octet-stream\r\n"
+						  "Content-Length: %zu\r\nConnection: close\r\n\r\n",
+						  status, status == 200 ? "OK" : "Not Found", n);
+		(void)!write(fd, head, (size_t)hn);
+		size_t sent = 0;
+		const uint8_t *src = bin ? bin : (const uint8_t *)text;
+		while (sent < n) {
+			ssize_t w = write(fd, src + sent, n - sent);
+			if (w <= 0) {
+				break;
+			}
+			sent += (size_t)w;
+		}
+		close(fd);
+	}
+	return NULL;
+}
+
+// The producer opens the decrypt door at stream start. No batch is ever sent
+// (the samples are clear), so the peer only has to accept and then discard
+// until the lease closes it.
+static void *decrypt_serve(void *arg) {
+	int lfd = (int)(intptr_t)arg;
+	int fd = accept(lfd, NULL, NULL);
+	if (fd < 0) {
+		return NULL;
+	}
+	uint8_t buf[256];
+	for (;;) {
+		ssize_t r = read(fd, buf, sizeof(buf));
+		if (r <= 0) {
+			break;
+		}
+	}
+	close(fd);
+	return NULL;
+}
+
+// ---------------------------------------------------------------------------
+// the test
+// ---------------------------------------------------------------------------
+
+int main(void) {
+	setvbuf(stdout, NULL, _IONBF, 0);
+
+	uint8_t aus[AU_COUNT][512];
+	size_t sizes[AU_COUNT];
+	for (int i = 0; i < AU_COUNT; i++) {
+		sizes[i] = build_au(aus[i], i);
+		assert(sizes[i] > 0 && sizes[i] <= sizeof(aus[i]));
+	}
+	build_init(&g_init);
+	build_segment(&g_seg, aus, sizes);
+	fpush(&g_track, g_init.buf, g_init.len);
+	fpush(&g_track, g_seg.buf, g_seg.len);
+	build_playlists();
+
+	int http_port = 0, http_fd = listen_port(&http_port);
+	assert(http_fd >= 0);
+	g_http_port = http_port;
+	pthread_t http_thread, dec_thread;
+	pthread_create(&http_thread, NULL, http_serve, (void *)(intptr_t)http_fd);
+
+	int dec_port = 0, dec_fd = listen_port(&dec_port);
+	assert(dec_fd >= 0);
+	pthread_create(&dec_thread, NULL, decrypt_serve, (void *)(intptr_t)dec_fd);
+
+	// The source refuses to start without the translate switch and the queue's
+	// storefront; the quality picks the ALAC variant.
+	char config_path[128];
+	snprintf(config_path, sizeof(config_path), "/tmp/ampalac-%ld.ini", (long)getpid());
+	unlink(config_path);
+	(void)config_init(config_path); // no file yet: defaults are fine
+	config_set_int("applemusic", "translate", 1);
+	config_set_int("applemusic", "decrypt_port", dec_port);
+	config_set_int("applemusic", "quality", 2);
+	config_set("applemusic", "storefront", "jp");
+
+	ampapi_song_t track = {0};
+	snprintf(track.id, sizeof(track.id), "4401234567");
+	snprintf(track.title, sizeof(track.title), "ALAC Test");
+	snprintf(track.artist, sizeof(track.artist), "Test Artist");
+	track.duration_ms = 1000;
+	char paths[1][AMP_PATH_MAX], error[192] = "";
+	const char *pointers[1];
+	int queued = 0, selected = 0;
+	assert(ampstream_queue(&track, 1, 0, paths, pointers, &queued, &selected, error,
+						   sizeof(error)));
+	assert(queued == 1 && selected == 0 && ampstream_owns(paths[0]));
+
+	ampstream_prepare(paths[0], sizeof(paths[0]));
+	decoder_t *dec = decoder_open(paths[0], decode_detect_format(paths[0]));
+	if (!dec) {
+		char why[192];
+		ampstream_take_error(why, sizeof(why));
+		fprintf(stderr, "decoder_open failed: %s\n", why);
+		assert(0);
+	}
+
+	// The codec hand-off: the .aac pseudo-name, but the init said ALAC.
+	assert(decoder_is_buffered(dec));
+	assert(decoder_codec_name(dec) && strcmp(decoder_codec_name(dec), "ALAC") == 0);
+	assert(!decoder_is_lossy(dec));
+	assert(decoder_channels(dec) == 2);
+	assert(decoder_sample_rate(dec) == 44100);
+	assert(decoder_source_bits(dec) == 16);
+
+	uint64_t count = 0;
+	short pcm[AU_FRAMES * 2];
+	for (;;) {
+		assert(decoder_wait_buffered(dec, NULL));
+		uint64_t got = decoder_read_pcm_frames_s16(dec, AU_FRAMES, pcm);
+		if (!got) {
+			break;
+		}
+		assert(got <= AU_FRAMES);
+		assert(count + got <= (uint64_t)(AU_COUNT * AU_FRAMES));
+		for (uint64_t i = 0; i < got * 2; i++) {
+			short want = expected_pcm[count * 2 + i];
+			if (pcm[i] != want) {
+				fprintf(stderr, "frame %llu sample %llu: got %d want %d\n",
+						(unsigned long long)count, (unsigned long long)i, pcm[i], want);
+				assert(0);
+			}
+		}
+		count += got;
+	}
+	assert(!decoder_buffered_failed(dec));
+	assert(count == (uint64_t)(AU_COUNT * AU_FRAMES));
+
+	decoder_close(dec);
+	ampstream_reset();
+
+	shutdown(http_fd, SHUT_RDWR);
+	close(http_fd);
+	pthread_join(http_thread, NULL);
+	shutdown(dec_fd, SHUT_RDWR);
+	close(dec_fd);
+	pthread_join(dec_thread, NULL);
+	printf("ALAC stream tests passed: %d exact PCM frames via amp:// -> ring -> ALAC\n",
+		   AU_COUNT * AU_FRAMES);
+	return 0;
+}

@@ -958,10 +958,9 @@ static lv_obj_t *login_field(lv_obj_t *parent, gui_config_t *cfg, const char *pl
 	return field;
 }
 
-// The codecs the device decodes: AAC-LC and HE-AAC. The master playlist also
-// carries lossless (ALAC) and Dolby Atmos variants; the note under the pills
-// says so rather than offering choices that would refuse to play. The lossless
-// pick is recorded so a future decoder can take it.
+// The three renditions the player can take: AAC-LC, HE-AAC and ALAC. The
+// lossless pick needs a signed-in account, and a stream that cannot be
+// decrypted falls back to AAC inside the producer.
 static void quality_pill_cb(lv_event_t *e) {
 	int value = (int)(intptr_t)lv_event_get_user_data(e);
 	config_set_int("applemusic", "quality", value);
@@ -1467,9 +1466,8 @@ void amppage_init(gui_config_t *cfg) {
 	account_row = settingsrow_add(container, "amp_account", &account_value, NULL, NULL);
 	settingsrow_add_icon(account_row, &icon_artist, THEME_SEMANTIC_GREEN);
 
-	// Sound quality: the two codecs the device decodes. The master playlist
-	// also carries lossless and Dolby Atmos variants, and the note says
-	// plainly that this device cannot play them.
+	// Sound quality: AAC 256, the data-saver HE-AAC, or the lossless ALAC
+	// rendition. Dolby Atmos exists in the master too and is not offered.
 	quality_card = settingsrow_pills(container, "amp_quality", &quality_pills_parent);
 	quality_pill[0] = settingsrow_pill_text(quality_pills_parent, tr("amp_quality_aac"), 0,
 		quality_pill_cb);

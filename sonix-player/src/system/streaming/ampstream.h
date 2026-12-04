@@ -41,6 +41,21 @@ bool ampstream_network_wanted(void);
 streambridge_t *ampstream_acquire(const char *path, int *duration, int *bitrate);
 void ampstream_release(streambridge_t *bridge);
 
+// The codec the producer settled on, known once the init segment is parsed.
+// The ring carries AAC as ADTS frames and ALAC as [u32 length][access unit]
+// records; the decoder asks here which one to build.
+typedef struct {
+	bool alac;
+	int channels;
+	int sample_rate;
+	int frame_samples;
+	int bit_depth;
+	int cookie_len;
+	unsigned char cookie[24];
+} ampstream_info_t;
+
+bool ampstream_info(const char *path, ampstream_info_t *out);
+
 // Display metadata for the queue entry the path names.
 bool ampstream_metadata(const char *path, song_metadata_t *out);
 

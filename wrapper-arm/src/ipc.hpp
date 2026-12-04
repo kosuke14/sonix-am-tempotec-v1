@@ -8,6 +8,8 @@
 
 namespace wrapper {
 
-int run_ipc_worker(apple::Runtime& rt, apple::Loader& loader);
+// auth_mode routes the FairPlay/decrypt opcodes to the 3.6.0 auth set
+// (account.cpp's fairplay_* chain) instead of the 6.5.3 decrypt runtime.
+int run_ipc_worker(apple::Runtime& rt, apple::Loader& loader, bool auth_mode = false);
 
 }  // namespace wrapper

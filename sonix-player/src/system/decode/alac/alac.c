@@ -484,7 +484,10 @@ void entropy_rice_decode(alac_file* alac,
 	}
 }
 
-#define SIGN_EXTENDED32(val, bits) ((val << (32 - bits)) >> (32 - bits))
+/* Unsigned shifts keep the bit pattern without relying on signed overflow,
+   which is undefined and trips the sanitizer on the uncompressed path. */
+#define SIGN_EXTENDED32(val, bits) \
+    ((int32_t)((uint32_t)(val) << (32 - (bits))) >> (32 - (bits)))
 
 #define SIGN_ONLY(v) \
                      ((v < 0) ? (-1) : \

@@ -240,6 +240,23 @@ bool ampfp4_parse_init(const uint8_t *data, size_t len, ampfp4_init_t *out, char
 			out->asc_len =
 				parse_asc_from_esds(entry + esds, esds_len, out->asc, (int)sizeof(out->asc));
 		}
+		// ALAC: the sample entry carries an `alac` box -- an enca entry too,
+		// which is why the search starts past the entry header, after the
+		// sinf. Payload: four bytes of version/flags, then the 24-byte
+		// ALACSpecificConfig the decoder wants verbatim.
+		size_t alac = 0, alac_len = 0;
+		if (find_box(entry, esize, hs, 0x616c6163u, &alac, &alac_len) && alac_len >= 4 + 24) {
+			const uint8_t *ap = entry + alac; // payload: version/flags + config
+			const uint8_t *cfg = ap + 4;
+			memcpy(out->alac_cookie, cfg, 24);
+			out->alac_cookie_len = 24;
+			out->is_alac = 1;
+			out->bit_depth = cfg[5];
+			out->channels = cfg[9];
+			out->sample_rate = (int)be32(cfg + 20);
+			out->audio_object_type = 0; // no AudioSpecificConfig
+			out->base_rate = out->sample_rate;
+		}
 		// The AudioSpecificConfig, decoded: 3 bits object type, 4 bits rate
 		// index, 4 bits channels. HE-AAC (type 5) signals the doubled rate in
 		// those 4 bits; the ADTS header carries the base rate, which the

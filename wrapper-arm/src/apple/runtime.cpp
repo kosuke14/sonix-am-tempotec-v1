@@ -46,10 +46,41 @@ std::string device_android_id() {
 
 using c_void = void;
 
+extern JavaVM* g_fake_vm;  // defined at the file scope
+
+jint fake_GetJavaVM(void*, JavaVM** vm) {
+    if (vm) {
+        *vm = g_fake_vm;
+    }
+    return 0;
+}
+
 jint fake_GetVersion(void*) { return 0x00010006; }  // JNI_VERSION_1_6
-void* fake_FindClass(void*, const char*) { return nullptr; }
+
+// The fake JNIEnv answers non-null and logs: the lib's Android dependencies
+// (the network reachability, the device config) ride these calls, and the
+// NULL answers made the authenticate flow fail before its first socket.
+// AMP_JNI_LOG=1 traces every call with its name where one is visible.
+static bool jni_trace(void) {
+    static int traced = -1;
+    if (traced < 0) {
+        traced = std::getenv("AMP_JNI_LOG") ? 1 : 0;
+    }
+    return traced != 0;
+}
+static void* nonnull(void* hint = nullptr) {
+    static std::uint8_t dummy[64];
+    return hint ? hint : (void*)dummy;
+}
+
+void* fake_FindClass(void* /*env*/, const char* name) {
+    if (jni_trace()) {
+        std::fprintf(stderr, "jni: FindClass(%s)\n", name ? name : "?");
+    }
+    return nonnull();
+}
 jint fake_RegisterNatives(void*, void*, void*, jint) { return 0; }
-jcharArray fake_NewByteArray(void*, jsize) { return nullptr; }
+jcharArray fake_NewByteArray(void* /*env*/, jsize /*len*/) { return (jcharArray)nonnull(); }
 jbyte* fake_GetByteArrayElements(void*, void*, void*) { return nullptr; }
 jsize fake_GetArrayLength(void*, void*) { return 0; }
 void fake_ReleaseByteArrayElements(void*, void*, void*, jint) {}
@@ -58,23 +89,62 @@ jint fake_EnsureLocalCapacity(void*, jint) { return 0; }
 void* fake_ExceptionOccurred(void*) { return nullptr; }
 void fake_ExceptionClear(void*) {}
 jboolean fake_ExceptionCheck(void*) { return 0; }
-jstring fake_NewStringUTF(void*, const char*) { return nullptr; }
+jstring fake_NewStringUTF(void* /*env*/, const char* text) {
+    if (jni_trace()) {
+        std::fprintf(stderr, "jni: NewStringUTF(%s)\n", text ? text : "?");
+    }
+    return (jstring)nonnull();
+}
 const char* fake_GetStringUTFChars(void*, void*, void*) { return ""; }
 void fake_ReleaseStringUTFChars(void*, void*, const char*) {}
 jsize fake_GetStringUTFLength(void*, void*) { return 0; }
-jint fake_GetJavaVM(void*, JavaVM**) { return -1; }
 jint fake_PushLocalFrame(void*, jint) { return 0; }
 void* fake_PopLocalFrame(void*, void*) { return nullptr; }
-void* fake_NewGlobalRef(void*, void* obj) { return obj; }
+void* fake_NewGlobalRef(void*, void* obj) { return nonnull(obj); }
 void fake_DeleteGlobalRef(void*, void*) {}
 void fake_DeleteLocalRef(void*, void*) {}
 jboolean fake_IsSameObject(void*, void*, void*) { return 0; }
-void* fake_NewLocalRef(void*, void* obj) { return obj; }
-void* fake_GetObjectClass(void*, void*) { return nullptr; }
-void* fake_GetMethodID(void*, void*, const char*, const char*) { return nullptr; }
-void* fake_GetStaticMethodID(void*, void*, const char*, const char*) { return nullptr; }
-void* fake_GetFieldID(void*, void*, const char*, const char*) { return nullptr; }
-void* fake_GetStaticFieldID(void*, void*, const char*, const char*) { return nullptr; }
+void* fake_NewLocalRef(void*, void* obj) { return nonnull(obj); }
+void* fake_GetObjectClass(void*, void* obj) { return nonnull(obj); }
+void* fake_GetMethodID(void* /*env*/, void* /*cls*/, const char* name, const char* sig) {
+    if (jni_trace()) {
+        std::fprintf(stderr, "jni: GetMethodID(%s, %s)\n", name ? name : "?",
+                     sig ? sig : "?");
+    }
+    return nonnull();
+}
+void* fake_GetStaticMethodID(void* /*env*/, void* /*cls*/, const char* name, const char* sig) {
+    if (jni_trace()) {
+        std::fprintf(stderr, "jni: GetStaticMethodID(%s, %s)\n", name ? name : "?",
+                     sig ? sig : "?");
+    }
+    return nonnull();
+}
+void* fake_GetFieldID(void* /*env*/, void* /*cls*/, const char* name, const char* sig) {
+    if (jni_trace()) {
+        std::fprintf(stderr, "jni: GetFieldID(%s, %s)\n", name ? name : "?",
+                     sig ? sig : "?");
+    }
+    return nonnull();
+}
+void* fake_GetStaticFieldID(void* /*env*/, void* /*cls*/, const char* name, const char* sig) {
+    if (jni_trace()) {
+        std::fprintf(stderr, "jni: GetStaticFieldID(%s, %s)\n", name ? name : "?",
+                     sig ? sig : "?");
+    }
+    return nonnull();
+}
+
+// The method-call answers: the booleans true (the network state the lib
+// asks about), the objects the shared dummy, the ints zero.
+jboolean fake_CallBooleanMethod(void*, void*, ...) { return 1; }
+jboolean fake_CallStaticBooleanMethod(void*, void*, ...) { return 1; }
+jobject fake_CallObjectMethod(void*, void*, ...) { return (jobject)nonnull(); }
+jobject fake_CallStaticObjectMethod(void*, void*, ...) { return (jobject)nonnull(); }
+jint fake_CallIntMethod(void*, void*, ...) { return 0; }
+jint fake_CallStaticIntMethod(void*, void*, ...) { return 0; }
+jobject fake_GetStaticObjectField(void*, void*) { return (jobject)nonnull(); }
+jobject fake_GetObjectField(void*, void*) { return (jobject)nonnull(); }
 
 // JNI function table indices (jni.h, 32-bit: entry = 4*index).
 constexpr int kFnGetVersion = 4;
@@ -106,6 +176,14 @@ constexpr int kFnGetStaticMethodID = 113;
 constexpr int kFnGetFieldID = 94;
 constexpr int kFnGetStaticFieldID = 145;
 constexpr int kFnGetJavaVM = 219;
+constexpr int kFnCallObjectMethod = 34;
+constexpr int kFnCallBooleanMethod = 49;
+constexpr int kFnCallIntMethod = 64;
+constexpr int kFnCallStaticObjectMethod = 114;
+constexpr int kFnCallStaticBooleanMethod = 129;
+constexpr int kFnCallStaticIntMethod = 144;
+constexpr int kFnGetStaticObjectField = 146;
+constexpr int kFnGetObjectField = 95;
 
 jint fake_GetEnv(JavaVM*, void** env, jint) {
     // A static table of ~230 zero slots with the known functions filled.
@@ -142,6 +220,14 @@ jint fake_GetEnv(JavaVM*, void** env, jint) {
         table[kFnRegisterNatives] = (void*)fake_RegisterNatives;
         table[kFnEnsureLocalCapacity] = (void*)fake_EnsureLocalCapacity;
         table[kFnGetJavaVM] = (void*)fake_GetJavaVM;
+        table[kFnCallObjectMethod] = (void*)fake_CallObjectMethod;
+        table[kFnCallBooleanMethod] = (void*)fake_CallBooleanMethod;
+        table[kFnCallIntMethod] = (void*)fake_CallIntMethod;
+        table[kFnCallStaticObjectMethod] = (void*)fake_CallStaticObjectMethod;
+        table[kFnCallStaticBooleanMethod] = (void*)fake_CallStaticBooleanMethod;
+        table[kFnCallStaticIntMethod] = (void*)fake_CallStaticIntMethod;
+        table[kFnGetStaticObjectField] = (void*)fake_GetStaticObjectField;
+        table[kFnGetObjectField] = (void*)fake_GetObjectField;
     }
     static void* env_object = table; // JNIEnv* points at the function table
     *env = &env_object;
@@ -221,9 +307,18 @@ bool Runtime::initialize(const Loader& loader) {
     step("JNI_OnLoad(AMSKit)", (void*)s.JNI_OnLoad_amskit, (void*)g_fake_vm, (void*)nullptr);
     step("JNI_OnLoad(CoreADI)", (void*)s.JNI_OnLoad_coreadi, (void*)g_fake_vm, (void*)nullptr);
     step("JNI_OnLoad(CoreLSKD)", (void*)s.JNI_OnLoad_corelskd, (void*)g_fake_vm, (void*)nullptr);
-    step("JNI_OnLoad(androidappmusic)", (void*)s.JNI_OnLoad_androidappmusic, (void*)g_fake_vm,
-         (void*)nullptr);
-    step("JNI_OnLoad(storeapi)", (void*)s.JNI_OnLoad_storeapi, (void*)g_fake_vm, (void*)nullptr);
+    // libandroidappmusic/libstoreapi run JavaCPP's JNI_OnLoad_jnijavacpp,
+    // which walks the app's real class objects; under the stub JVM it faults
+    // inside ICU. They are not needed for the ADI/FairPlay key path, so they
+    // stay uninitialised unless a debug build asks for them.
+    if (std::getenv("AMP_JNI_FULL")) {
+        step("JNI_OnLoad(androidappmusic)", (void*)s.JNI_OnLoad_androidappmusic,
+             (void*)g_fake_vm, (void*)nullptr);
+        step("JNI_OnLoad(storeapi)", (void*)s.JNI_OnLoad_storeapi, (void*)g_fake_vm,
+             (void*)nullptr);
+    } else {
+        std::fprintf(stderr, "runtime: JNI_OnLoad(androidappmusic/storeapi) skipped\n");
+    }
 
     step("ADILoadLibraryWithPath", (void*)s.ADIInitLibrary, base_dir.c_str());
     step("ADISetProvisioningPath", (void*)s.ADISetProvisioningPath, base_dir.c_str());

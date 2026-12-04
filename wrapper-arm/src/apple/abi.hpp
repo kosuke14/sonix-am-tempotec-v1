@@ -263,6 +263,10 @@ inline constexpr const char* Data_length =
 // ---- FootHill (libandroidappmusic.so) ----
 inline constexpr const char* SVFootHillSessionCtrl_instance =
     "_ZN21SVFootHillSessionCtrl8instanceEv";
+
+// 3.6.0 FootHill surface: getPersistentKey runs the whole SPC/CKC exchange
+// against the fps server and returns the persistent key string; the other
+// two turn it into the sample-decrypt engine (the wrapper original's chain).
 inline constexpr const char* SVFootHillSessionCtrl_getSPC =
     "_ZN21SVFootHillSessionCtrl6getSPCERKNSt6__ndk112basic_stringIcNS0_11char_traitsIcEENS0_9allocatorIcEEEES8_S8_S8_";
 inline constexpr const char* SVFootHillSessionCtrl_decryptContext =
@@ -382,6 +386,8 @@ inline constexpr const char* HTTPMessage_ctor_c1 =
     "_ZN13mediaplatform11HTTPMessageC1ENSt6__ndk112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEES7_";
 inline constexpr const char* HTTPMessage_setHeader =
     "_ZN13mediaplatform11HTTPMessage9setHeaderERKNSt6__ndk112basic_stringIcNS1_11char_traitsIcEENS1_9allocatorIcEEEES9_";
+inline constexpr const char* HTTPMessage_setBodyData =
+    "_ZN13mediaplatform11HTTPMessage11setBodyDataEPcj";
 inline constexpr const char* URLRequest_ctor =
     "_ZN17storeservicescore10URLRequestC2ERKNSt6__ndk110shared_ptrIN13mediaplatform11HTTPMessageEEERKNS2_INS_14RequestContextEEE";
 inline constexpr const char* URLRequest_run =
@@ -424,6 +430,17 @@ inline constexpr const char* SVPlaybackLeaseManager_requestLease =
     "_ZN22SVPlaybackLeaseManager12requestLeaseERKb";
 inline constexpr const char* SVFootHillSessionCtrl_instance =
     "_ZN21SVFootHillSessionCtrl8instanceEv";
+inline constexpr const char* SVFootHillSessionCtrl_getPersistentKey =
+    "_ZN21SVFootHillSessionCtrl16getPersistentKeyERKNSt6__ndk112basic_stringIcNS0_11char_traitsIcEENS0_9allocatorIcEEEES8_S8_S8_S8_S8_S8_";
+inline constexpr const char* SVFootHillSessionCtrl_decryptContext =
+    "_ZN21SVFootHillSessionCtrl14decryptContextERKNSt6__ndk112basic_stringIcNS0_11char_traitsIcEENS0_9allocatorIcEEEERKN11SVDecryptor15SVDecryptorTypeERKb";
+inline constexpr const char* SVFootHillSessionCtrl_error =
+    "_ZN21SVFootHillSessionCtrl5errorEv";
+inline constexpr const char* SVFootHillSessionCtrl_resetAllContexts =
+    "_ZN21SVFootHillSessionCtrl16resetAllContextsEv";
+inline constexpr const char* SVFootHillPContext_kdContext =
+    "_ZNK18SVFootHillPContext9kdContextEv";
+inline constexpr const char* fp_sample_decrypt = "NfcRKVnxuKZy04KWbdFu71Ou";
 inline constexpr const char* CFGetTypeID =
     "CFGetTypeID";
 inline constexpr const char* CFStringGetTypeID =

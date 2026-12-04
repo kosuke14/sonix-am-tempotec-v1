@@ -124,6 +124,20 @@ bool auth_ensure_initialized(Loader& loader, const std::string& libs_dir);
 // included). False with a reason in `error`.
 bool playback_dispatch(const std::string& adam_id, std::string* body, std::string* error);
 
+// The 3.6.0 FairPlay path (the wrapper original's chain, all inside the
+// guest): getPersistentKey drives the SPC/CKC exchange against the fps
+// server with the signed-in account and returns the persistent key;
+// decryptContext turns it into an SVFootHillPContext and kdContext exposes
+// the engine fp_sample_decrypt writes through. fairplay_prepare caches that
+// engine for the adam/uri pair; fairplay_decrypt_batch then decrypts each
+// ciphertext in place (same ABI as the 6.5.3 batch: index 5, in-place).
+bool fairplay_prepare(const std::string& adam_id, const std::string& uri,
+                      std::string* key, std::string* error);
+bool fairplay_decrypt_batch(const std::string& adam_id, const std::string& uri,
+                            std::vector<std::vector<std::uint8_t>> samples,
+                            std::vector<std::vector<std::uint8_t>>* plaintexts,
+                            std::string* error);
+
 // The restored/last-harvested tokens, kept process-lifetime for the IPC
 // layer's /me-equivalent answers.
 void auth_store_tokens(const Tokens& t);

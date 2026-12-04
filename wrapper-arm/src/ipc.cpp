@@ -36,6 +36,7 @@ enum Opcode : std::uint16_t {
     OpMe = 13,        // account snapshot -> JSON-ish field list
     OpLogout = 14,
     OpPlayback = 15,  // subscriber playback dispatch: adam u16-len -> JSON
+    OpFairPlay = 16,  // 3.6.0 FairPlay context: labels -> persistent key
 };
 
 struct Frame {
@@ -291,18 +292,29 @@ Frame handle_apply_ckc(const Frame& req, apple::Runtime& rt, apple::Loader& load
     return response(req, true, {});
 }
 
-Frame handle_decrypt_batch(const Frame& req, apple::Runtime& rt, apple::Loader& loader) {
+Frame handle_decrypt_batch(const Frame& req, apple::Runtime& rt, apple::Loader& loader,
+                           bool auth_mode) {
     std::string adam_id, uri;
     std::vector<std::vector<std::uint8_t>> samples;
     if (!parse_batch(req.payload, &adam_id, &uri, &samples)) {
         return error_response(req, "invalid_frame");
     }
-    if (!rt.decrypt_ready()) {
-        return error_response(req, "runtime_not_initialized");
-    }
     const std::size_t expected = samples.size();
     DecryptResult dr;
-    {
+    if (auth_mode) {
+        // The 3.6.0 set carries the whole chain (persistent key -> context ->
+        // engine), so the daemon needs no host SPC/CKC round trip.
+        dr.plaintexts.resize(expected);
+        if (!apple::fairplay_decrypt_batch(adam_id, uri, std::move(samples), &dr.plaintexts,
+                                           &dr.error)) {
+            dr.ok = false;
+        } else {
+            dr.ok = true;
+        }
+    } else {
+        if (!rt.decrypt_ready()) {
+            return error_response(req, "runtime_not_initialized");
+        }
         std::lock_guard<std::mutex> lock(rt.decrypt_mutex());
         dr = apple::decrypt_samples(loader, rt, adam_id, uri, std::move(samples));
     }
@@ -384,6 +396,26 @@ Frame handle_logout(const Frame& req) {
     return response(req, true, {});
 }
 
+// OpFairPlay payload: adam_len u16, uri_len u16, adam, uri. Runs the 3.6.0
+// persistent-key exchange inside the guest and returns the key string (the
+// engine stays cached for the batch opcode).
+Frame handle_fairplay(const Frame& req) {
+    std::string adam_id, uri;
+    const std::uint8_t* rest = nullptr;
+    std::size_t rest_len = 0;
+    if (!parse_labels(req.payload, &adam_id, &uri, &rest, &rest_len)) {
+        return error_response(req, "invalid_frame");
+    }
+    std::string key, error;
+    {
+        std::lock_guard<std::mutex> lock(g_auth_mutex());
+        if (!apple::fairplay_prepare(adam_id, uri, &key, &error)) {
+            return error_response(req, error);
+        }
+    }
+    return response(req, true, std::vector<std::uint8_t>(key.begin(), key.end()));
+}
+
 // OpPlayback payload: adam u16-len + digits. The dispatch runs inside the
 // 3.6.0 runtime (network round trip at TCG speed): the caller's wait is
 // generous, this handler just blocks until run() settles.
@@ -408,7 +440,7 @@ Frame handle_playback(const Frame& req) {
 
 }  // namespace
 
-int run_ipc_worker(apple::Runtime& rt, apple::Loader& loader) {
+int run_ipc_worker(apple::Runtime& rt, apple::Loader& loader, bool auth_mode) {
     std::fprintf(stderr, "wrapper-arm: ipc worker ready\n");
     for (;;) {
         Frame req;
@@ -425,7 +457,7 @@ int run_ipc_worker(apple::Runtime& rt, apple::Loader& loader) {
                 resp = handle_health(req, rt, loader);
                 break;
             case OpDecryptBatch:
-                resp = handle_decrypt_batch(req, rt, loader);
+                resp = handle_decrypt_batch(req, rt, loader, auth_mode);
                 break;
             case OpGetSPC:
                 resp = handle_get_spc(req, rt, loader);
@@ -447,6 +479,9 @@ int run_ipc_worker(apple::Runtime& rt, apple::Loader& loader) {
                 break;
             case OpPlayback:
                 resp = handle_playback(req);
+                break;
+            case OpFairPlay:
+                resp = handle_fairplay(req);
                 break;
             case OpShutdown:
                 return 0;

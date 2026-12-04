@@ -21,6 +21,12 @@ typedef struct {
 	int base_rate;		   // the rate the ADTS header carries (SBR halves it)
 	int asc_len;		   // the ASC bytes, for the HE-AAC special cases
 	unsigned char asc[8];
+	// ALAC streams carry no AudioSpecificConfig; the decoder needs the
+	// 24-byte ALACSpecificConfig out of the sample entry's `alac` box.
+	int is_alac;
+	int bit_depth;
+	int alac_cookie_len;
+	unsigned char alac_cookie[24];
 	// Encryption descriptions, in stsd order. Index 0 is the "prefetch"
 	// description Apple guards with a public key; the rest go to the wrapper.
 	struct {

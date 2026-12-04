@@ -3,6 +3,7 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
 // The HLS half of Apple Music playback: the wrapper's dispatch hands over a
 // master playlist URL, and everything this player needs afterwards is read out
@@ -28,10 +29,19 @@ typedef struct {
 	char url[640]; // absolute, resolved against the variant URL
 	double duration; // seconds, from EXTINF
 	int key_index;	 // index into keys[] at this segment's position
+	// Apple's music renditions keep the whole track in one `_m.mp4` and
+	// address each fragment with EXT-X-BYTERANGE. Zero length means the
+	// whole resource after `offset` is implied (no range tag).
+	int has_range;
+	uint64_t range_offset;
+	uint64_t range_length;
 } amphls_segment_t;
 
 typedef struct {
 	char init_url[640]; // EXT-X-MAP, the fMP4 init segment; empty when absent
+	int init_has_range;
+	uint64_t init_range_offset;
+	uint64_t init_range_length;
 	amphls_key_t keys[8];
 	int key_count;
 	amphls_segment_t *segments; // malloc'd, count entries

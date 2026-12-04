@@ -20,12 +20,13 @@
 // guest daemon), the HLS walk (amphls.c), the fMP4 slicing (ampfp4.c) and
 // the decryption, either locally for the public-key prefetch samples or in
 // batches through the local listener's TCP door (ampwrapper.c). What lands
-// in the ring is plain ADTS AAC, the one thing the player's existing decoder
-// accepts.
+// in the ring is plain ADTS AAC, or ALAC as [u32 length][access unit]
+// records when the quality setting picked the lossless rendition.
 
-// One media segment is a few seconds of AAC -- a few hundred kilobytes. The
+// One media segment is a few seconds of AAC -- a few hundred kilobytes -- or
+// fifteen seconds of 24-bit ALAC, which reaches nearly four megabytes. The
 // same scratch carries the playlists and the init segment on the way in.
-#define AMP_SCRATCH_SIZE (2 * 1024 * 1024)
+#define AMP_SCRATCH_SIZE (4 * 1024 * 1024)
 // The reassembly output a batch may claim. The bridge reads from here, so a
 // batch never starts unless its whole ADTS output fits. This also bounds the
 // protected-range storage: the ciphertext handed to the wrapper is never
@@ -45,6 +46,13 @@ static const unsigned char AMP_PREFETCH_KEY[16] = {0x32, 0xb8, 0xad, 0xe1, 0x76,
 												   0x26, 0xb1, 0xff, 0xb8, 0x98, 0x63,
 												   0x52, 0x79, 0x3f, 0xc6};
 
+// What the producer learned about the stream, per slot, for the decoder. The
+// producer publishes it right after parsing the init segment; the decoder
+// reads it once the bridge has primed.
+static pthread_mutex_t info_lock = PTHREAD_MUTEX_INITIALIZER;
+static ampstream_info_t slot_info[2];
+static bool slot_info_ready[2];
+
 // ---------------------------------------------------------------------------
 // the source state: everything one start of one track owns
 // ---------------------------------------------------------------------------
@@ -52,6 +60,7 @@ static const unsigned char AMP_PREFETCH_KEY[16] = {0x32, 0xb8, 0xad, 0xe1, 0x76,
 typedef struct {
 	char adam_id[32];
 	int decrypt_port;
+	int slot_index;
 
 	amphls_playlist_t list;
 	ampfp4_init_t init;
@@ -103,6 +112,21 @@ static void adts_header(unsigned char *h, int frame_len, const ampfp4_init_t *in
 	h[6] = 0xf8; // ... low six bits, one raw data block
 }
 
+// Writes the framing in front of one access unit and returns its size: the
+// seven-byte ADTS header for AAC, or a four-byte big-endian length for ALAC,
+// which has no self-describing header of its own.
+static size_t write_frame_header(unsigned char *h, const ampfp4_init_t *init, size_t payload_len) {
+	if (init->is_alac) {
+		h[0] = (unsigned char)(payload_len >> 24);
+		h[1] = (unsigned char)(payload_len >> 16);
+		h[2] = (unsigned char)(payload_len >> 8);
+		h[3] = (unsigned char)payload_len;
+		return 4;
+	}
+	adts_header(h, (int)(7 + payload_len), init);
+	return 7;
+}
+
 // The host part of the configured wrapper base, for the TCP decrypt door.
 // The HTTP port the base carries is the daemon's own; the decrypt port is
 // configured separately and may differ.
@@ -123,6 +147,21 @@ static bool playback_url(const char *body, char *url, size_t size, char *error, 
 	return ok;
 }
 
+// The dispatch points at P<adam>_lossy.m3u8, whose variant list has no ALAC
+// rendition; the same directory's P<adam>_default.m3u8 does. Rewrites only
+// the basename, leaving scheme, host and directory untouched.
+static bool default_master_url(const char *master, char *out, size_t size) {
+	const char *slash = strrchr(master, '/');
+	const char *base = slash ? slash + 1 : master;
+	const char *under = strchr(base, '_');
+	if (!under || base[0] != 'P') {
+		return false;
+	}
+	size_t stem = (size_t)(under - master); // everything before the underscore
+	int n = snprintf(out, size, "%.*s_default.m3u8", (int)stem, master);
+	return n > 0 && (size_t)n < size;
+}
+
 // ---------------------------------------------------------------------------
 // fetching: every network step goes through the bridge's socket hook, so a
 // canceled stream breaks a recv in progress instead of waiting out a timeout
@@ -134,24 +173,62 @@ static bool decrypt_stale(void *user) {
 	return src->stale(src);
 }
 
-static bool fetch_text(streambridge_source_t *src, const char *url, uint8_t *buf, size_t cap,
-					   size_t *out_len, char *error, size_t error_size) {
+// One piece of a resource. Apple's music playlists point every fragment at
+// the same `_m.mp4` and select it with EXT-X-BYTERANGE, so a plain GET would
+// download the whole track for the init and again for every segment. When
+// `has_range` is set the request carries a Range header; a server that honours
+// it answers 206 and the body is the piece, while one that ignores it answers
+// 200 with the whole file and the offset is skipped here. Either way the
+// caller gets exactly `length` bytes, or an error -- a partial fragment would
+// desynchronise the sample table.
+static bool fetch_piece(streambridge_source_t *src, const char *url, bool has_range,
+						uint64_t offset, uint64_t length, uint8_t *buf, size_t cap,
+						size_t *out_len, char *error, size_t error_size) {
+	if (has_range && length + 1 > cap) {
+		snprintf(error, error_size, "amp_fetch_too_large");
+		return false;
+	}
+	char range_header[96] = "";
+	if (has_range) {
+		snprintf(range_header, sizeof(range_header), "Range: bytes=%llu-%llu\r\n",
+				 (unsigned long long)offset, (unsigned long long)(offset + length - 1));
+	}
 	http_stream_t st;
+	int status = 0;
 	http_stream_options_t opts = {
 		.socket_cb = src->sock_cb, .socket_user = src->sock_user, .no_icy = true,
-		.no_https_downgrade = true};
+		.no_https_downgrade = true, .extra_headers = has_range ? range_header : NULL,
+		.status_out = &status};
 	if (!http_stream_open_ex(&st, url, AMP_TIMEOUT, &opts)) {
 		snprintf(error, error_size, "%s", http_last_error() ? http_last_error() : "amp_fetch_failed");
 		return false;
 	}
-	if (st.content_length64 > cap - 1) {
+	if (!has_range && st.content_length64 > cap - 1) {
 		http_stream_close(&st);
 		snprintf(error, error_size, "amp_fetch_too_large");
 		return false;
 	}
+	// 206 is the honouring answer. A 200 means the server sent the whole
+	// resource anyway (HTTP/1.0 is still in the request line): skip to the
+	// slice and stop after it.
+	uint64_t skip = has_range && status == 200 ? offset : 0;
 	size_t got = 0;
-	for (;;) {
-		int n = http_stream_read(&st, buf + got, (int)(cap - 1 - got));
+	const size_t want = has_range ? (size_t)length : cap - 1;
+	while (skip > 0) {
+		uint8_t scratch[16384];
+		int n = http_stream_read(&st, scratch, (int)(skip < sizeof(scratch) ? skip : sizeof(scratch)));
+		if (n < 0) {
+			http_stream_close(&st);
+			snprintf(error, error_size, "%s", http_last_error() ? http_last_error() : "amp_fetch_failed");
+			return false;
+		}
+		if (n == 0) {
+			break;
+		}
+		skip -= (uint64_t)n;
+	}
+	while (got < want) {
+		int n = http_stream_read(&st, buf + got, (int)(want - got));
 		if (n < 0) {
 			http_stream_close(&st);
 			snprintf(error, error_size, "%s", http_last_error() ? http_last_error() : "amp_fetch_failed");
@@ -161,23 +238,31 @@ static bool fetch_text(streambridge_source_t *src, const char *url, uint8_t *buf
 			break;
 		}
 		got += (size_t)n;
-		if (got >= cap - 1) {
-			http_stream_close(&st);
-			snprintf(error, error_size, "amp_fetch_too_large");
-			return false;
-		}
 	}
 	http_stream_close(&st);
+	if (has_range && got != length) {
+		snprintf(error, error_size, "amp_fetch_short");
+		return false;
+	}
+	if (!has_range && got >= cap - 1) {
+		snprintf(error, error_size, "amp_fetch_too_large");
+		return false;
+	}
 	buf[got] = '\0';
 	*out_len = got;
 	return true;
+}
+
+static bool fetch_text(streambridge_source_t *src, const char *url, uint8_t *buf, size_t cap,
+					   size_t *out_len, char *error, size_t error_size) {
+	return fetch_piece(src, url, false, 0, 0, buf, cap, out_len, error, error_size);
 }
 
 // ---------------------------------------------------------------------------
 // the batch: one key URI's worth of ciphertext, sent in one WV2D round trip
 // ---------------------------------------------------------------------------
 
-// Writes the batch's reassembled ADTS frames into the emit buffer. Runs only
+// Writes the batch's reassembled frames into the emit buffer. Runs only
 // between read() calls, when the bridge has drained emit: the batch bound
 // (out_bytes) keeps its output inside the empty buffer's room.
 static int flush_batch(amp_source_t *st, char *error, size_t error_size) {
@@ -202,15 +287,16 @@ static int flush_batch(amp_source_t *st, char *error, size_t error_size) {
 	}
 	for (int i = 0; i < st->batch.count; i++) {
 		const ampfp4_sample_t *s = &st->frag.samples[st->batch.items[i].sample_index];
-		if (st->emit_len + 7 + s->size > AMP_EMIT_SIZE) { // unreachable under the batch bound
+		size_t hs = st->init.is_alac ? 4 : 7;
+		if (st->emit_len + hs + s->size > AMP_EMIT_SIZE) { // unreachable under the batch bound
 			free(plains[i]);
 			snprintf(error, error_size, "amp_emit_overflow");
 			return -1;
 		}
 		ampfp4_reassemble(s, plains[i], plain_lens[i], st->batch.items[i].cbc.tail,
-						  st->batch.items[i].cbc.tail_len, st->emit + st->emit_len + 7);
-		adts_header(st->emit + st->emit_len, (int)(7 + s->size), &st->init);
-		st->emit_len += 7 + s->size;
+						  st->batch.items[i].cbc.tail_len, st->emit + st->emit_len + hs);
+		write_frame_header(st->emit + st->emit_len, &st->init, s->size);
+		st->emit_len += hs + s->size;
 		free(plains[i]);
 	}
 	st->batch.count = 0;
@@ -224,7 +310,12 @@ static int flush_batch(amp_source_t *st, char *error, size_t error_size) {
 // the clean end of the stream, -1 on failure with the message filled.
 static int process_sample(amp_source_t *st, char *error, size_t error_size) {
 	ampfp4_sample_t *s = &st->frag.samples[st->frag_index];
-	if (s->size > AMP_FRAME_MAX - 7) {
+	size_t hs = st->init.is_alac ? 4 : 7;
+	// AAC must fit ADTS's 13-bit length; ALAC has no such field, so its bound
+	// is the emit buffer itself. Either way an oversized unit stops the stream
+	// instead of overflowing a copy.
+	size_t frame_limit = st->init.is_alac ? AMP_EMIT_SIZE - hs : AMP_FRAME_MAX - 7;
+	if (s->size > frame_limit) {
 		snprintf(error, error_size, "amp_frame_too_large");
 		return -1;
 	}
@@ -238,16 +329,16 @@ static int process_sample(amp_source_t *st, char *error, size_t error_size) {
 									  init->desc[0].constant_iv_len,
 									  strcmp(init->desc[0].scheme_type, "cenc") == 0,
 									  init->desc[0].crypt_byte_block, init->desc[0].skip_byte_block,
-									  st->emit + 7, AMP_EMIT_SIZE - 7, &plain_len)) {
+									  st->emit + hs, AMP_EMIT_SIZE - hs, &plain_len)) {
 				snprintf(error, error_size, "amp_decrypt_local_failed");
 				return -1;
 			}
-			adts_header(st->emit, (int)(7 + plain_len), init);
-			st->emit_len = 7 + plain_len;
+			write_frame_header(st->emit, init, plain_len);
+			st->emit_len = hs + plain_len;
 		} else {
-			memcpy(st->emit + 7, s->data, s->size);
-			adts_header(st->emit, (int)(7 + s->size), init);
-			st->emit_len = 7 + s->size;
+			memcpy(st->emit + hs, s->data, s->size);
+			write_frame_header(st->emit, init, s->size);
+			st->emit_len = hs + s->size;
 		}
 		st->frag_index++;
 		return 1;
@@ -259,7 +350,7 @@ static int process_sample(amp_source_t *st, char *error, size_t error_size) {
 		}
 		return 1; // the read loop drains, then this sample comes around again
 	}
-	size_t frame = 7 + s->size;
+	size_t frame = hs + s->size;
 	if (st->batch.count >= AMP_BATCH_MAX || st->batch.out_bytes + frame > AMP_EMIT_SIZE ||
 		st->concat_used + s->size > AMP_EMIT_SIZE) {
 		if (flush_batch(st, error, error_size) < 0) {
@@ -270,8 +361,8 @@ static int process_sample(amp_source_t *st, char *error, size_t error_size) {
 	ampfp4_cbcs_t cbc;
 	if (!ampfp4_cbcs_split(s, &cbc)) {
 		// Nothing for the wrapper: the bytes are the frame already.
-		memcpy(st->emit + 7, s->data, s->size);
-		adts_header(st->emit, (int)frame, &st->init);
+		memcpy(st->emit + hs, s->data, s->size);
+		write_frame_header(st->emit, &st->init, s->size);
 		st->emit_len = frame;
 		st->frag_index++;
 		return 1;
@@ -314,8 +405,9 @@ static bool fetch_segment(amp_source_t *st, streambridge_source_t *src, char *er
 		return false;
 	}
 	size_t len = 0;
-	if (!fetch_text(src, st->list.segments[st->seg_next].url, st->scratch, AMP_SCRATCH_SIZE, &len,
-					error, error_size)) {
+	const amphls_segment_t *seg = &st->list.segments[st->seg_next];
+	if (!fetch_piece(src, seg->url, seg->has_range != 0, seg->range_offset, seg->range_length,
+					 st->scratch, AMP_SCRATCH_SIZE, &len, error, error_size)) {
 		return false;
 	}
 	ampfp4_fragment_t frag;
@@ -403,6 +495,24 @@ static bool amp_source_open(streambridge_source_t *src, char *error, size_t erro
 	if (!fetch_text(src, master_url, st->scratch, AMP_SCRATCH_SIZE, &len, error, error_size)) {
 		return false;
 	}
+	// Lossless on this service lives only in the _default master. When the
+	// dispatch's _lossy master has no ALAC variant, try the sibling before
+	// settling for any lossy fallback.
+	if (amphls_preferred_codec() == AMPHLS_CODEC_ALAC) {
+		char probe[640];
+		if (!amphls_pick_variant((const char *)st->scratch, master_url, AMPHLS_CODEC_ALAC, probe,
+								 sizeof(probe))) {
+			char alt[640];
+			if (default_master_url(master_url, alt, sizeof(alt))) {
+				if (fetch_text(src, alt, st->scratch, AMP_SCRATCH_SIZE, &len, error, error_size)) {
+					snprintf(master_url, sizeof(master_url), "%s", alt);
+				} else if (!fetch_text(src, master_url, st->scratch, AMP_SCRATCH_SIZE, &len, error,
+									   error_size)) {
+					return false; // neither master is reachable
+				}
+			}
+		}
+	}
 	char variant_url[640];
 	if (!amphls_pick_preferred((const char *)st->scratch, master_url, variant_url,
 							   sizeof(variant_url))) {
@@ -424,14 +534,35 @@ static bool amp_source_open(streambridge_source_t *src, char *error, size_t erro
 		snprintf(error, error_size, "amp_no_init_segment");
 		return false;
 	}
-	if (!fetch_text(src, st->list.init_url, st->scratch, AMP_SCRATCH_SIZE, &len, error,
-					error_size) ||
+	if (!fetch_piece(src, st->list.init_url, st->list.init_has_range != 0,
+					 st->list.init_range_offset, st->list.init_range_length, st->scratch,
+					 AMP_SCRATCH_SIZE, &len, error, error_size) ||
 		!ampfp4_parse_init(st->scratch, len, &st->init, error, error_size)) {
 		return false;
 	}
-	if (st->init.asc_len < 2 || (((st->init.asc[0] & 0x07) << 1) | (st->init.asc[1] >> 7)) >= 13) {
+	if (!st->init.is_alac &&
+		(st->init.asc_len < 2 || (((st->init.asc[0] & 0x07) << 1) | (st->init.asc[1] >> 7)) >= 13)) {
 		snprintf(error, error_size, "amp_bad_asc");
 		return false;
+	}
+	// Publish the codec before any sample is emitted: the decoder asks for it
+	// once the ring has primed.
+	if (st->slot_index >= 0 && st->slot_index < 2) {
+		pthread_mutex_lock(&info_lock);
+		ampstream_info_t *info = &slot_info[st->slot_index];
+		memset(info, 0, sizeof(*info));
+		info->alac = st->init.is_alac != 0;
+		info->channels = st->init.channels;
+		info->sample_rate = st->init.sample_rate;
+		info->bit_depth = st->init.bit_depth;
+		info->cookie_len = st->init.alac_cookie_len;
+		memcpy(info->cookie, st->init.alac_cookie, sizeof(info->cookie));
+		if (st->init.alac_cookie_len >= 4) {
+			const unsigned char *c = st->init.alac_cookie;
+			info->frame_samples = (c[0] << 24) | (c[1] << 16) | (c[2] << 8) | c[3];
+		}
+		slot_info_ready[st->slot_index] = true;
+		pthread_mutex_unlock(&info_lock);
 	}
 	// A segment without a FairPlay key cannot be decrypted at all -- refuse
 	// the whole stream here rather than fail two thirds in.
@@ -482,6 +613,10 @@ static void amp_source_close(streambridge_source_t *src) {
 	if (!st) {
 		return;
 	}
+	// The slot's codec survives this close on purpose: a short stream can
+	// reach EOF while the decoder is still priming, and the decoder asks for
+	// the cookie right after. Reusing the slot (choose_slot) or canceling the
+	// lease clears it, so no other track can inherit it.
 	ampw_decrypt_close(st->dec);
 	ampfp4_free_fragment(&st->frag);
 	amphls_free_playlist(&st->list);
@@ -645,6 +780,11 @@ static int choose_slot(const char *path, bool prefetch) {
 		snprintf(last_error, sizeof(last_error), "amp_out_of_memory");
 		return -1;
 	}
+	st->slot_index = free_slot;
+	pthread_mutex_lock(&info_lock);
+	slot_info_ready[free_slot] = false;
+	memset(&slot_info[free_slot], 0, sizeof(slot_info[free_slot]));
+	pthread_mutex_unlock(&info_lock);
 	snprintf(st->adam_id, sizeof(st->adam_id), "%s", queue[index].id);
 	if (!streambridge_start_source(slots[free_slot].bridge, &amp_source_ops, st, 0, prefetch)) {
 		free(st);
@@ -765,6 +905,29 @@ streambridge_t *ampstream_acquire(const char *path, int *duration, int *bitrate)
 	}
 	pthread_mutex_unlock(&lock);
 	return bridge;
+}
+
+// What the producer learned about `path`'s stream. Called by the decoder once
+// the bridge has primed; false means "not known yet", never a hard failure.
+bool ampstream_info(const char *path, ampstream_info_t *out) {
+	if (!path || !out || !ampstream_owns(path)) {
+		return false;
+	}
+	bool found = false;
+	pthread_mutex_lock(&lock);
+	for (int i = 0; i < 2; i++) {
+		if (slots[i].path[0] && strcmp(slots[i].path, path) == 0) {
+			pthread_mutex_lock(&info_lock);
+			if (slot_info_ready[i]) {
+				*out = slot_info[i];
+				found = true;
+			}
+			pthread_mutex_unlock(&info_lock);
+			break;
+		}
+	}
+	pthread_mutex_unlock(&lock);
+	return found;
 }
 
 void ampstream_release(streambridge_t *bridge) {
