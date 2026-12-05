@@ -33,9 +33,10 @@
 // segment's worth of protected ranges stays far under this.
 #define AMPKEEP_BATCH_MAX 128
 #define AMPKEEP_CONCAT_SIZE (512 * 1024)
-// A media segment is a few seconds of AAC; a four MB ceiling is generous and
-// still keeps one fetch bounded.
-#define AMPKEEP_SEG_MAX (4 * 1024 * 1024)
+// A media segment is a few seconds of AAC -- a few hundred kilobytes -- or
+// fifteen seconds of 24-bit ALAC: 5.8 MB at 96 kHz. Downloads run one
+// segment at a time, so a generous ceiling keeps every fetch bounded.
+#define AMPKEEP_SEG_MAX (8 * 1024 * 1024)
 
 // The same public key ampstream uses for the prefetch description (index 0):
 // Apple publishes it to every client, and these samples decrypt locally.
@@ -554,7 +555,7 @@ static void *keep_worker(void *arg) {
 	char variant_url[640];
 	if (ok) {
 		if (!amphls_pick_preferred((const char *)body, master_url, variant_url,
-								   sizeof(variant_url))) {
+								   sizeof(variant_url), AMPKEEP_SEG_MAX)) {
 			snprintf(error, sizeof(error), "amp_no_variant");
 			ok = false;
 		}

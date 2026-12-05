@@ -131,8 +131,12 @@ static amphls_codec_t classify(const char *value) {
 // master playlist
 // ---------------------------------------------------------------------------
 
+// Apple slices every rendition on about fifteen seconds, which is how a
+// variant's bandwidth translates into the bytes one fragment weighs.
+#define AMPHLS_FRAGMENT_SECS 15
+
 bool amphls_pick_variant(const char *master_text, const char *master_url, amphls_codec_t codec,
-						 char *variant_url, size_t variant_size) {
+						 char *variant_url, size_t variant_size, size_t max_fragment_bytes) {
 	if (!master_text || !variant_url || variant_size == 0) {
 		return false;
 	}
@@ -166,13 +170,20 @@ bool amphls_pick_variant(const char *master_text, const char *master_url, amphls
 						char audio[128] = "", codecs[128] = "";
 						tag_attribute(tag, "AUDIO", audio, sizeof(audio));
 						tag_attribute(tag, "CODECS", codecs, sizeof(codecs));
-						long bw = 0;
+						long bw = 0, peak_bw = 0;
 						{
 							char bw_str[32];
 							if (tag_attribute(tag, "AVERAGE-BANDWIDTH", bw_str, sizeof(bw_str))) {
 								bw = atol(bw_str);
-							} else if (tag_attribute(tag, "BANDWIDTH", bw_str, sizeof(bw_str))) {
-								bw = atol(bw_str);
+							}
+							if (tag_attribute(tag, "BANDWIDTH", bw_str, sizeof(bw_str))) {
+								peak_bw = atol(bw_str);
+							}
+							if (bw == 0) {
+								bw = peak_bw;
+							}
+							if (peak_bw == 0) {
+								peak_bw = bw;
 							}
 						}
 						amphls_codec_t got = AMPHLS_CODEC_COUNT;
@@ -181,7 +192,14 @@ bool amphls_pick_variant(const char *master_text, const char *master_url, amphls
 						} else if (codecs[0]) {
 							got = classify(codecs);
 						}
-						if (got == codec && bw > best_bw) {
+						// The fragment weight: Apple slices on ~15 seconds, so
+						// the peak bandwidth says what one slice weighs. A
+						// variant whose slice busts the scratch budget is not
+						// a pick -- the one under it plays instead.
+						bool fits = !max_fragment_bytes ||
+									(uint64_t)peak_bw * AMPHLS_FRAGMENT_SECS / 8 <=
+										max_fragment_bytes;
+						if (fits && got == codec && bw > best_bw) {
 							best_bw = bw;
 							char absolute[640];
 							resolve_url(master_url, uri, absolute, sizeof(absolute));
@@ -410,7 +428,7 @@ amphls_codec_t amphls_preferred_codec(void) {
 }
 
 bool amphls_pick_preferred(const char *master_text, const char *master_url, char *variant_url,
-		size_t variant_size) {
+		size_t variant_size, size_t max_fragment_bytes) {
 	amphls_codec_t first = amphls_preferred_codec();
 	amphls_codec_t seconds[2] = {AMPHLS_CODEC_COUNT, AMPHLS_CODEC_COUNT};
 	int n = 0;
@@ -420,11 +438,13 @@ bool amphls_pick_preferred(const char *master_text, const char *master_url, char
 	if (first != AMPHLS_CODEC_HE_AAC) {
 		seconds[n++] = AMPHLS_CODEC_HE_AAC;
 	}
-	if (amphls_pick_variant(master_text, master_url, first, variant_url, variant_size)) {
+	if (amphls_pick_variant(master_text, master_url, first, variant_url, variant_size,
+							max_fragment_bytes)) {
 		return true;
 	}
 	for (int i = 0; i < n; i++) {
-		if (amphls_pick_variant(master_text, master_url, seconds[i], variant_url, variant_size)) {
+		if (amphls_pick_variant(master_text, master_url, seconds[i], variant_url, variant_size,
+								max_fragment_bytes)) {
 			return true;
 		}
 	}

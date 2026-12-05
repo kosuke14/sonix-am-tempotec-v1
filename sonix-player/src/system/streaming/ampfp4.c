@@ -592,10 +592,11 @@ bool ampfp4_parse_fragment(const uint8_t *seg, size_t seg_len, uint32_t track_id
 		size_t senc_len = 0;
 		int64_t data_offset = -1;
 		uint32_t first_flags = 0;
-		trun_entry_t entries[512];
-		int entry_count = 0;
+		trun_entry_t *entries = NULL;
+		int entry_cap = 0, entry_count = 0;
 		bool has_trun = false;
 		bool has_senc = false;
+		bool oom = false;
 		amp_box_t ib;
 		while (next_box(tf, traf_len, inner, &ib)) {
 			const uint8_t *ip = tf + ib.box_offset + ib.header_size;
@@ -603,10 +604,27 @@ bool ampfp4_parse_fragment(const uint8_t *seg, size_t seg_len, uint32_t track_id
 			if (ib.type == 0x74666864u) { // tfhd
 				parse_tfhd(ip, ilen, &info);
 			} else if (ib.type == 0x7472756eu) { // trun
-				int n = parse_trun(ip, ilen, entries + entry_count,
-								   (int)(sizeof(entries) / sizeof(entries[0])) - entry_count,
-								   &data_offset, &first_flags);
-				entry_count += n;
+				// Room for what the trun declares. A hi-res fragment carries
+				// more access units than the fixed 512 this parser once
+				// capped at, and the music past the cap was silently gone.
+				if (ilen >= 8) {
+					int want = (int)be32(ip + 4);
+					if (want > 0 && want <= 1 << 18 && entry_cap - entry_count < want) {
+						int cap = entry_count + want;
+						trun_entry_t *grown = realloc(entries, (size_t)cap * sizeof(*grown));
+						if (grown) {
+							entries = grown;
+							entry_cap = cap;
+						} else {
+							oom = true;
+						}
+					}
+					if (!oom) {
+						entry_count += parse_trun(ip, ilen, entries + entry_count,
+												  entry_cap - entry_count, &data_offset,
+												  &first_flags);
+					}
+				}
 				has_trun = true;
 			} else if (ib.type == 0x73656e63u) { // senc
 				senc_payload = ip;
@@ -615,7 +633,14 @@ bool ampfp4_parse_fragment(const uint8_t *seg, size_t seg_len, uint32_t track_id
 			}
 			inner = ib.box_offset + ib.size;
 		}
+		if (oom) {
+			free(entries);
+			ampfp4_free_fragment(out);
+			snprintf(error, error_size, "ampfp4_out_of_memory");
+			return false;
+		}
 		if (!has_trun || (uint32_t)info.track_id != track_id) {
+			free(entries);
 			continue;
 		}
 		// The description this fragment's samples use, 1-based in tfhd.
@@ -624,16 +649,23 @@ bool ampfp4_parse_fragment(const uint8_t *seg, size_t seg_len, uint32_t track_id
 		int iv_size = desc < o->desc_count ? o->desc[desc].per_sample_iv_size : 0;
 
 		// Sizes first, for the senc walk.
-		size_t sizes[512];
-		int sizes_count = entry_count < 512 ? entry_count : 512;
-		for (int i = 0; i < sizes_count; i++) {
+		size_t *sizes = malloc((size_t)entry_count * sizeof(*sizes));
+		senc_entry_t *senc = has_senc ? malloc((size_t)entry_count * sizeof(*senc)) : NULL;
+		if (entry_count > 0 && (!sizes || (has_senc && !senc))) {
+			free(sizes);
+			free(senc);
+			free(entries);
+			ampfp4_free_fragment(out);
+			snprintf(error, error_size, "ampfp4_out_of_memory");
+			return false;
+		}
+		for (int i = 0; i < entry_count; i++) {
 			sizes[i] = entries[i].has_size ? entries[i].size : info.default_size;
 		}
-		senc_entry_t senc[512];
 		int senc_count = 0;
 		if (has_senc) {
-			senc_count = parse_senc(senc_payload, senc_len, iv_size, sizes, sizes_count, senc)
-							 ? sizes_count
+			senc_count = parse_senc(senc_payload, senc_len, iv_size, sizes, entry_count, senc)
+							 ? entry_count
 							 : 0;
 		}
 
@@ -657,6 +689,10 @@ bool ampfp4_parse_fragment(const uint8_t *seg, size_t seg_len, uint32_t track_id
 					capacity = capacity ? capacity * 2 : 64;
 					ampfp4_sample_t *grown = realloc(out->samples, (size_t)capacity * sizeof(*grown));
 					if (!grown) {
+						free(sizes);
+						free(senc);
+						free(entries);
+						ampfp4_free_fragment(out);
 						snprintf(error, error_size, "ampfp4_out_of_memory");
 						return false;
 					}
@@ -681,6 +717,9 @@ bool ampfp4_parse_fragment(const uint8_t *seg, size_t seg_len, uint32_t track_id
 				pos += (int64_t)size;
 			}
 		}
+		free(sizes);
+		free(senc);
+		free(entries);
 	}
 	if (out->count == 0) {
 		snprintf(error, error_size, "ampfp4_fragment_no_samples");

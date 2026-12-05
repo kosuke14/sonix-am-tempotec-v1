@@ -24,10 +24,25 @@
 // in the ring is plain ADTS AAC, or ALAC as [u32 length][access unit]
 // records when the quality setting picked the lossless rendition.
 
+// Playlists and the init segment are text: a master is a few kilobytes, a
+// variant's one line per fifteen-second fragment.
+#define AMP_TEXT_SIZE (512 * 1024)
 // One media segment is a few seconds of AAC -- a few hundred kilobytes -- or
-// fifteen seconds of 24-bit ALAC, which reaches nearly four megabytes. The
-// same scratch carries the playlists and the init segment on the way in.
-#define AMP_SCRATCH_SIZE (4 * 1024 * 1024)
+// fifteen seconds of 24-bit ALAC: 5.8 MB at 96 kHz, 11 at 192. The segment
+// buffer grows to exactly the fragment the playlist announced and is freed
+// the moment the fragment is spent, so nothing big is held between
+// fragments.
+#define AMP_FRAGMENT_MAX (8 * 1024 * 1024)
+// The fragment buffer across BOTH sources: the wanted track and the
+// prefetch never hold more than this together. The device has 56 MB for
+// everything -- the guest runtime included -- so the second producer waits
+// for a window rather than doubling the peak. It is also the variant pick's
+// fragment ceiling: a 24/192 slice weighs more than the device can spare,
+// and the 24/96 one under it plays instead.
+#define AMP_SCRATCH_BUDGET (8 * 1024 * 1024)
+// A fragment this big also wants the system to have the room right now:
+// MemAvailable, page cache included, must cover it with change to spare.
+#define AMP_FRAGMENT_MARGIN (8 * 1024 * 1024)
 // The reassembly output a batch may claim. The bridge reads from here, so a
 // batch never starts unless its whole ADTS output fits. This also bounds the
 // protected-range storage: the ciphertext handed to the wrapper is never
@@ -67,7 +82,9 @@ typedef struct {
 	ampfp4_init_t init;
 	ampw_decrypt_t *dec;
 
-	uint8_t *scratch; // one segment, and the playlists before it
+	uint8_t *text;	// playlists and the init segment: small, fixed
+	uint8_t *scratch; // one media segment, sized to the fragment, freed spent
+	size_t scratch_held; // what this source is charged on the shared budget
 	uint8_t *concat;  // the batch's protected ranges, concatenated
 	uint8_t *emit;	// reassembled ADTS, drained by the bridge
 	size_t emit_len;
@@ -392,6 +409,83 @@ static int process_sample(amp_source_t *st, char *error, size_t error_size) {
 	return 1; // nothing emitted yet; a later flush fills the emit buffer
 }
 
+// The segment buffers of both producers, under one ceiling. The wanted track
+// and the prefetch each hold one fragment while they parse it out; on the
+// device's 56 MB the second waits for the first one's window instead of
+// doubling the peak.
+static pthread_mutex_t scratch_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t scratch_cond = PTHREAD_COND_INITIALIZER;
+static size_t scratch_in_use;
+
+// MemAvailable from /proc: the only honest answer to "can this allocation
+// happen on a device without swap". -1 when unreadable, which reads as room.
+static long mem_available_kb(void) {
+	FILE *f = fopen("/proc/meminfo", "r");
+	if (!f) {
+		return -1;
+	}
+	char line[96];
+	long kb = -1;
+	while (fgets(line, sizeof(line), f)) {
+		if (sscanf(line, "MemAvailable: %ld kB", &kb) == 1) {
+			break;
+		}
+	}
+	fclose(f);
+	return kb;
+}
+
+// Grows this source's segment buffer to `bytes`, waiting while the two
+// producers together would hold more than the budget. A fragment bigger than
+// the budget itself can never fit; one that is merely big also asks the
+// system to have the room right now, and refuses the stream otherwise --
+// a toast beats an OOM kill on a device without swap.
+static bool scratch_grow(amp_source_t *st, size_t bytes, char *error, size_t error_size) {
+	if (st->scratch && st->scratch_held >= bytes) {
+		return true;
+	}
+	if (bytes > AMP_SCRATCH_BUDGET) {
+		snprintf(error, error_size, "amp_fragment_too_large");
+		return false;
+	}
+	pthread_mutex_lock(&scratch_lock);
+	while (scratch_in_use - st->scratch_held + bytes > AMP_SCRATCH_BUDGET) {
+		pthread_cond_wait(&scratch_cond, &scratch_lock);
+	}
+	long avail = bytes > AMP_SCRATCH_BUDGET / 2 ? mem_available_kb() : -1;
+	if (avail >= 0 && avail * 1024 < (long)(bytes + AMP_FRAGMENT_MARGIN)) {
+		pthread_mutex_unlock(&scratch_lock);
+		snprintf(error, error_size, "amp_fragment_no_room");
+		return false;
+	}
+	uint8_t *grown = realloc(st->scratch, bytes);
+	if (!grown) {
+		pthread_mutex_unlock(&scratch_lock);
+		snprintf(error, error_size, "amp_out_of_memory");
+		return false;
+	}
+	scratch_in_use += bytes - st->scratch_held;
+	st->scratch = grown;
+	st->scratch_held = bytes;
+	pthread_cond_broadcast(&scratch_cond);
+	pthread_mutex_unlock(&scratch_lock);
+	return true;
+}
+
+// The fragment is spent: the buffer goes back to the budget.
+static void scratch_release(amp_source_t *st) {
+	if (!st->scratch_held) {
+		return;
+	}
+	pthread_mutex_lock(&scratch_lock);
+	scratch_in_use -= st->scratch_held;
+	st->scratch_held = 0;
+	pthread_cond_broadcast(&scratch_cond);
+	pthread_mutex_unlock(&scratch_lock);
+	free(st->scratch);
+	st->scratch = NULL;
+}
+
 // Loads the next segment into the scratch and slices it. True on success,
 // false with the message filled on any failure.
 static bool fetch_segment(amp_source_t *st, streambridge_source_t *src, char *error,
@@ -407,8 +501,22 @@ static bool fetch_segment(amp_source_t *st, streambridge_source_t *src, char *er
 	}
 	size_t len = 0;
 	const amphls_segment_t *seg = &st->list.segments[st->seg_next];
+	if (seg->has_range) {
+		// The playlist says how many bytes are coming: the buffer is exactly
+		// that big, under the shared ceiling, and goes back once the
+		// fragment is spent.
+		if (!scratch_grow(st, (size_t)seg->range_length + 1, error, error_size)) {
+			return false;
+		}
+	} else if (!st->scratch) {
+		// A whole-resource segment without a range tag: bounded like text.
+		// Apple's music renditions always carry ranges.
+		if (!scratch_grow(st, AMP_TEXT_SIZE, error, error_size)) {
+			return false;
+		}
+	}
 	if (!fetch_piece(src, seg->url, seg->has_range != 0, seg->range_offset, seg->range_length,
-					 st->scratch, AMP_SCRATCH_SIZE, &len, error, error_size)) {
+					 st->scratch, st->scratch_held, &len, error, error_size)) {
 		return false;
 	}
 	ampfp4_fragment_t frag;
@@ -438,13 +546,15 @@ static int produce_step(amp_source_t *st, streambridge_source_t *src, char *erro
 		}
 		if (st->frag.samples) {
 			// The segment is exhausted: flush what the batch holds, whose
-			// pointers still live in the scratch, before the next fetch
-			// reuses it.
+			// pointers still live in the scratch, then give the buffer back
+			// to the budget -- the prefetch producer may be waiting for
+			// exactly this window.
 			if (flush_batch(st, error, error_size) < 0) {
 				return -1;
 			}
 			ampfp4_free_fragment(&st->frag);
 			st->frag_index = 0;
+			scratch_release(st);
 			if (st->emit_len) {
 				return 1;
 			}
@@ -464,10 +574,10 @@ static int produce_step(amp_source_t *st, streambridge_source_t *src, char *erro
 
 static bool amp_source_open(streambridge_source_t *src, char *error, size_t error_size) {
 	amp_source_t *st = src->user;
-	st->scratch = malloc(AMP_SCRATCH_SIZE);
+	st->text = malloc(AMP_TEXT_SIZE);
 	st->concat = malloc(AMP_EMIT_SIZE);
 	st->emit = malloc(AMP_EMIT_SIZE);
-	if (!st->scratch || !st->concat || !st->emit) {
+	if (!st->text || !st->concat || !st->emit) {
 		snprintf(error, error_size, "amp_out_of_memory");
 		return false;
 	}
@@ -493,7 +603,7 @@ static bool amp_source_open(streambridge_source_t *src, char *error, size_t erro
 		return false;
 	}
 	size_t len = 0;
-	if (!fetch_text(src, master_url, st->scratch, AMP_SCRATCH_SIZE, &len, error, error_size)) {
+	if (!fetch_text(src, master_url, st->text, AMP_TEXT_SIZE, &len, error, error_size)) {
 		return false;
 	}
 	// Lossless on this service lives only in the _default master. When the
@@ -501,13 +611,13 @@ static bool amp_source_open(streambridge_source_t *src, char *error, size_t erro
 	// settling for any lossy fallback.
 	if (amphls_preferred_codec() == AMPHLS_CODEC_ALAC) {
 		char probe[640];
-		if (!amphls_pick_variant((const char *)st->scratch, master_url, AMPHLS_CODEC_ALAC, probe,
-								 sizeof(probe))) {
+		if (!amphls_pick_variant((const char *)st->text, master_url, AMPHLS_CODEC_ALAC, probe,
+								 sizeof(probe), AMP_SCRATCH_BUDGET)) {
 			char alt[640];
 			if (default_master_url(master_url, alt, sizeof(alt))) {
-				if (fetch_text(src, alt, st->scratch, AMP_SCRATCH_SIZE, &len, error, error_size)) {
+				if (fetch_text(src, alt, st->text, AMP_TEXT_SIZE, &len, error, error_size)) {
 					snprintf(master_url, sizeof(master_url), "%s", alt);
-				} else if (!fetch_text(src, master_url, st->scratch, AMP_SCRATCH_SIZE, &len, error,
+				} else if (!fetch_text(src, master_url, st->text, AMP_TEXT_SIZE, &len, error,
 									   error_size)) {
 					return false; // neither master is reachable
 				}
@@ -515,17 +625,17 @@ static bool amp_source_open(streambridge_source_t *src, char *error, size_t erro
 		}
 	}
 	char variant_url[640];
-	if (!amphls_pick_preferred((const char *)st->scratch, master_url, variant_url,
-							   sizeof(variant_url))) {
+	if (!amphls_pick_preferred((const char *)st->text, master_url, variant_url,
+							   sizeof(variant_url), AMP_SCRATCH_BUDGET)) {
 		snprintf(error, error_size, "amp_no_variant");
 		return false;
 	}
-	if (!fetch_text(src, variant_url, st->scratch, AMP_SCRATCH_SIZE, &len, error, error_size)) {
+	if (!fetch_text(src, variant_url, st->text, AMP_TEXT_SIZE, &len, error, error_size)) {
 		return false;
 	}
 	char variant_copy[640];
 	snprintf(variant_copy, sizeof(variant_copy), "%s", variant_url);
-	if (!amphls_parse_variant((const char *)st->scratch, variant_copy, &st->list, error,
+	if (!amphls_parse_variant((const char *)st->text, variant_copy, &st->list, error,
 							  error_size) ||
 		st->list.count == 0) {
 		snprintf(error, error_size, "%s", error[0] ? error : "amp_no_segments");
@@ -536,9 +646,9 @@ static bool amp_source_open(streambridge_source_t *src, char *error, size_t erro
 		return false;
 	}
 	if (!fetch_piece(src, st->list.init_url, st->list.init_has_range != 0,
-					 st->list.init_range_offset, st->list.init_range_length, st->scratch,
-					 AMP_SCRATCH_SIZE, &len, error, error_size) ||
-		!ampfp4_parse_init(st->scratch, len, &st->init, error, error_size)) {
+					 st->list.init_range_offset, st->list.init_range_length, st->text,
+					 AMP_TEXT_SIZE, &len, error, error_size) ||
+		!ampfp4_parse_init(st->text, len, &st->init, error, error_size)) {
 		return false;
 	}
 	if (!st->init.is_alac &&
@@ -628,7 +738,8 @@ static void amp_source_close(streambridge_source_t *src) {
 	ampw_decrypt_close(st->dec);
 	ampfp4_free_fragment(&st->frag);
 	amphls_free_playlist(&st->list);
-	free(st->scratch);
+	scratch_release(st);
+	free(st->text);
 	free(st->concat);
 	free(st->emit);
 	memset(st, 0, sizeof(*st)); // no keys or tokens linger on the heap

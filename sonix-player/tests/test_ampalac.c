@@ -6,6 +6,7 @@
 // length framing instead of ADTS, the codec hand-off through ampstream_info(),
 // and alac_fill()'s buffered path. No Apple anything, no wrapper, no files.
 #include "src/system/streaming/ampstream.h"
+#include "src/system/streaming/amphls.h"
 #include "src/system/decode/decode.h"
 #include "src/system/core/config.h"
 #include "src/system/net/http.h"
@@ -25,11 +26,21 @@
 // ---------------------------------------------------------------------------
 
 typedef struct {
-	uint8_t buf[8192];
+	uint8_t *buf;
 	size_t len;
+	size_t cap;
 } fbuf_t;
 
 static void fpush(fbuf_t *b, const void *data, size_t n) {
+	if (b->len + n > b->cap) {
+		size_t want = b->cap ? b->cap * 2 : 8192;
+		while (want < b->len + n) {
+			want *= 2;
+		}
+		b->buf = realloc(b->buf, want);
+		assert(b->buf);
+		b->cap = want;
+	}
 	memcpy(b->buf + b->len, data, n);
 	b->len += n;
 }
@@ -61,7 +72,11 @@ static void fbox_end(fbuf_t *b, size_t at) {
 // the ALAC fixtures: an uncompressed access unit and the init that describes it
 // ---------------------------------------------------------------------------
 
-#define AU_COUNT 3
+// The fragment is deliberately larger than the four megabytes the producer
+// once hard-coded: Apple's 24/96 slices weigh 5.8 MB, and the scratch has to
+// grow to what the playlist announced rather than refuse them. 20000 access
+// units of 64 frames at 16-bit stereo land just over five megabytes.
+#define AU_COUNT 20000
 #define AU_FRAMES 64
 
 // ALAC bit writer: MSB first, as alac.c's readbits() reads.
@@ -85,11 +100,12 @@ static void bw_bits(bw_t *w, uint32_t v, int n) {
 
 static short expected_pcm[AU_COUNT * AU_FRAMES * 2];
 
-// A stereo 16-bit ALAC frame in the uncompressed form: the header bits, then
-// the samples verbatim. alac.c reads left/right pairs and deinterlaces with a
-// zero weight, so the decoded PCM is exactly these numbers.
-static size_t build_au(uint8_t *out, int au) {
-	bw_t w = {.buf = out, .len = 0, .bits = 0};
+// One access unit, built straight into the segment buffer: the header bits,
+// then the samples verbatim. alac.c reads left/right pairs and deinterlaces
+// with a zero weight, so the decoded PCM is exactly these numbers.
+static size_t build_au(fbuf_t *b, int au) {
+	uint8_t tmp[512];
+	bw_t w = {.buf = tmp, .len = 0, .bits = 0};
 	bw_bits(&w, 1, 3);	// two channels
 	bw_bits(&w, 0, 4);	// unused
 	bw_bits(&w, 0, 12); // unused
@@ -105,6 +121,7 @@ static size_t build_au(uint8_t *out, int au) {
 		e[i * 2] = left;
 		e[i * 2 + 1] = right;
 	}
+	fpush(b, tmp, w.len);
 	return w.len;
 }
 
@@ -183,7 +200,15 @@ static void build_init(fbuf_t *b) {
 // moof{mfhd,traf{tfhd,trun}} followed by mdat. No senc: the samples are clear,
 // and the init's only description has a zero scheme, so the producer copies
 // them through instead of asking the wrapper.
-static void build_segment(fbuf_t *b, const uint8_t aus[AU_COUNT][512], const size_t *sizes) {
+static void build_segment(fbuf_t *b) {
+	// The AUs first, into a scratch of their own: the sample table needs
+	// every size before the moof can be written.
+	fbuf_t aus = {0};
+	size_t sizes[AU_COUNT];
+	for (int i = 0; i < AU_COUNT; i++) {
+		sizes[i] = build_au(&aus, i);
+	}
+
 	size_t moof = fbox(b, "moof");
 	size_t mfhd = fbox(b, "mfhd");
 	fu32(b, 0);
@@ -196,7 +221,6 @@ static void build_segment(fbuf_t *b, const uint8_t aus[AU_COUNT][512], const siz
 	fu32(b, 1); // track id
 	fbox_end(b, tfhd);
 
-	size_t trun_at = b->len;
 	size_t trun = fbox(b, "trun");
 	fu32(b, 0x000201); // version 0, data-offset + sample-size present
 	fu32(b, AU_COUNT);
@@ -206,7 +230,6 @@ static void build_segment(fbuf_t *b, const uint8_t aus[AU_COUNT][512], const siz
 		fu32(b, (uint32_t)sizes[i]);
 	}
 	fbox_end(b, trun);
-	(void)trun_at;
 	fbox_end(b, traf);
 	fbox_end(b, moof);
 
@@ -219,10 +242,9 @@ static void build_segment(fbuf_t *b, const uint8_t aus[AU_COUNT][512], const siz
 
 	size_t mdat = fbox(b, "mdat");
 	(void)mdat;
-	for (int i = 0; i < AU_COUNT; i++) {
-		fpush(b, aus[i], sizes[i]);
-	}
+	fpush(b, aus.buf, aus.len);
 	fbox_end(b, mdat);
+	free(aus.buf);
 }
 
 // ---------------------------------------------------------------------------
@@ -395,17 +417,52 @@ static void *decrypt_serve(void *arg) {
 // the test
 // ---------------------------------------------------------------------------
 
+// The variant pick carries a fragment-size ceiling: a 24/96 rendition's
+// fifteen-second slice is 5.8 MB and plays, a 24/192 one is 11 MB and the
+// 24/96 under it is chosen instead. The numbers are the ones the real
+// 忘れじの言の葉 master carries.
+static void pick_filter_checks(void) {
+	const char *master =
+		"#EXTM3U\n"
+		"#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=258769,BANDWIDTH=270006,CODECS=\"mp4a.40.2\","
+		"AUDIO=\"audio-stereo-256\"\n"
+		"aac256.m3u8\n"
+		"#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=2843645,BANDWIDTH=3097138,CODECS=\"alac\","
+		"AUDIO=\"audio-alac-stereo-96000-24\"\n"
+		"alac96.m3u8\n"
+		"#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=1710975,BANDWIDTH=1868094,CODECS=\"alac\","
+		"AUDIO=\"audio-alac-stereo-48000-24\"\n"
+		"alac48.m3u8\n";
+	char url[640];
+	// No ceiling: the hi-res rendition, the highest bandwidth, wins.
+	assert(amphls_pick_variant(master, "http://x/P_default.m3u8", AMPHLS_CODEC_ALAC, url,
+							   sizeof(url), 0) &&
+		   strstr(url, "alac96.m3u8"));
+	// The 24/96 slice fits the budget.
+	assert(amphls_pick_variant(master, "http://x/P_default.m3u8", AMPHLS_CODEC_ALAC, url,
+							   sizeof(url), 8 * 1024 * 1024) &&
+		   strstr(url, "alac96.m3u8"));
+	// A four-megabyte scratch cannot hold it: the 24/48 under it plays.
+	assert(amphls_pick_variant(master, "http://x/P_default.m3u8", AMPHLS_CODEC_ALAC, url,
+							   sizeof(url), 4 * 1024 * 1024) &&
+		   strstr(url, "alac48.m3u8"));
+	// Neither ALAC slice fits: the pick refuses, and the fallback chain lands
+	// on the AAC 256 variant.
+	assert(!amphls_pick_variant(master, "http://x/P_default.m3u8", AMPHLS_CODEC_ALAC, url,
+								sizeof(url), 1024 * 1024));
+	assert(amphls_pick_preferred(master, "http://x/P_default.m3u8", url, sizeof(url),
+								 1024 * 1024) &&
+		   strstr(url, "aac256.m3u8"));
+	puts("PASS variant pick keeps the hi-res rendition and drops what cannot fit");
+}
+
 int main(void) {
 	setvbuf(stdout, NULL, _IONBF, 0);
 
-	uint8_t aus[AU_COUNT][512];
-	size_t sizes[AU_COUNT];
-	for (int i = 0; i < AU_COUNT; i++) {
-		sizes[i] = build_au(aus[i], i);
-		assert(sizes[i] > 0 && sizes[i] <= sizeof(aus[i]));
-	}
+	pick_filter_checks();
+
 	build_init(&g_init);
-	build_segment(&g_seg, aus, sizes);
+	build_segment(&g_seg);
 	fpush(&g_track, g_init.buf, g_init.len);
 	fpush(&g_track, g_seg.buf, g_seg.len);
 	build_playlists();

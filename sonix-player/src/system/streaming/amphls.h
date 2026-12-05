@@ -54,17 +54,21 @@ typedef struct {
 // kind), taking the highest bandwidth inside the group -- the top rate of a
 // codec, not a surprise one. Writes the absolute variant URL. False when the
 // master has no such variant.
+// Picks the variant of `codec` with the highest bandwidth -- for ALAC that
+// is the hi-res one, Apple listing 24/96 above 24/48. `max_fragment_bytes`
+// drops variants whose fragments cannot fit the player's scratch budget:
+// a 15-second slice at the variant's bandwidth is what one fragment weighs.
+// Zero means no limit.
 bool amphls_pick_variant(const char *master_text, const char *master_url, amphls_codec_t codec,
-						 char *variant_url, size_t variant_size);
+						 char *variant_url, size_t variant_size, size_t max_fragment_bytes);
 
-// The codec the [applemusic] quality setting asks for (AAC 256, or the
-// data-saver HE-AAC 64), and a pick that tries it first and falls back to the
-// other playable codec. Lossless and Dolby Atmos variants exist in the master
-// but the device has no decoder for either; the fallback keeps a track
-// playing rather than refusing it.
+// The codec the [applemusic] quality setting asks for (AAC 256, HE-AAC 64 or
+// the lossless ALAC rendition), and a pick that tries it first and falls back
+// to the playable codecs below it. The same fragment-size cap as
+// amphls_pick_variant() applies to every choice.
 amphls_codec_t amphls_preferred_codec(void);
 bool amphls_pick_preferred(const char *master_text, const char *master_url, char *variant_url,
-						   size_t variant_size);
+						   size_t variant_size, size_t max_fragment_bytes);
 
 // Parses a variant playlist into its init segment, its keys and its segments.
 // `base_url` resolves relative URIs. The playlist must be freed with
