@@ -30,7 +30,7 @@
 // size, the hash and the unpacked figure as one. The guards exist so the
 // host test can point the fetcher at a tiny fixture of its own.
 #ifndef AMPGUEST_URL
-#define AMPGUEST_URL "https://github.com/kosuke14/sonix-player-tempotec-v1/releases/download/guest-tree/ampguest-diag.tar.gz"
+#define AMPGUEST_URL "https://github.com/kosuke14/sonix-am-tempotec-v1/releases/download/guest-tree/ampguest-diag.tar.gz"
 #define AMPGUEST_SHA256 "f9b14f44b5df834e87d625e51eb48fe8a68ceef199924fb106f1dbab3707b891"
 #define AMPGUEST_ARCHIVE_BYTES 90197331ULL
 #define AMPGUEST_UNPACKED_BYTES 190332811ULL
