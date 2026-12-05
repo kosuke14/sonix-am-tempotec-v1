@@ -21,9 +21,7 @@
 #include "src/system/streaming/ampguest.h"
 #include "src/system/streaming/ampitunes.h"
 #include "src/system/streaming/ampstream.h"
-#include "src/system/streaming/anisette.h"
 #include "src/system/streaming/amplocal.h"
-#include "src/system/streaming/ampnative.h"
 #include "src/system/streaming/streamturn.h"
 #include "src/system/net/http.h"
 
@@ -40,9 +38,8 @@
 lv_obj_t *amp_screen;
 static lv_obj_t *settings_screen, *edit_screen, *list_screen, *login_screen;
 static lv_obj_t *list_container, *list_title, *store_value;
-static lv_obj_t *account_value, *anisette_value;
-static lv_obj_t *login_row, *signout_row, *test_row, *store_row, *anisette_row,
-			  *account_row;
+static lv_obj_t *account_value;
+static lv_obj_t *login_row, *signout_row, *test_row, *store_row, *account_row;
 static lv_obj_t *guest_row, *guest_value, *note_guest;
 static lv_obj_t *report_card, *report_switch;
 static lv_obj_t *quality_card, *lyrics_card, *lyrics_switch, *note_quality, *note_2fa,
@@ -189,63 +186,30 @@ static void *worker_main(void *arg) {
 		if (result) {
 			result->job = job;
 			if (job.kind == JOB_LOGIN) {
-				// The native sign-in runs first: GrandSlam on the player
-				// itself, the anisette provisioned on demand. Every field
-				// the user types comes from this device's keyboard, so the
-				// player is the only place the password exists, and it is
-				// wiped the moment the last user is done with it. The
-				// daemon's flow stays as the fallback while the native one
-				// is young, so the copy outlives both attempts.
+				// The daemon's own GrandSlam flow is the sign-in: the 3.6.0
+				// runtime on the card provisions its anisette machine data
+				// from its own ADI -- no external server, and every field
+				// the user types is wiped the moment this returns.
 				char password[128];
 				snprintf(password, sizeof(password), "%s", job.password);
-				char native_error[192] = "";
-				ampnative_result_t nr = ampnative_signin(job.username, password,
-														 native_error,
-														 sizeof(native_error));
-				if (nr == AMPNATIVE_OK || nr == AMPNATIVE_2FA) {
-					result->count = nr == AMPNATIVE_OK ? 0 : 1;
-				} else if (configured()) {
-					amplocal_login_result_t r =
-						amplocal_signin(job.username, password, result->error,
-										sizeof(result->error));
-					result->count =
-						r == AMPLOCAL_LOGIN_OK ? 0 : r == AMPLOCAL_LOGIN_2FA ? 1 : -1;
-					// A daemon that also failed leaves the native error
-					// behind: it says what the player itself could not do,
-					// which is what the session is about.
-					if (result->count < 0 && native_error[0]) {
-						char both[192];
-						snprintf(both, sizeof(both), "%s (%s)", native_error,
-								 result->error[0] ? result->error : "amp_login_failed");
-						snprintf(result->error, sizeof(result->error), "%s", both);
-					}
-				} else {
-					snprintf(result->error, sizeof(result->error), "%s",
-							 native_error[0] ? native_error : "amp_login_failed");
-					result->count = -1;
-				}
+				amplocal_login_result_t r =
+					amplocal_signin(job.username, password, result->error,
+									sizeof(result->error));
+				result->count =
+					r == AMPLOCAL_LOGIN_OK ? 0 : r == AMPLOCAL_LOGIN_2FA ? 1 : -1;
 				memset(password, 0, sizeof(password));
 			} else if (job.kind == JOB_2FA) {
-				// The native hop validates the code and signs in again with
-				// the same credentials, which are still in the pending pair.
-				ampnative_result_t nr = ampnative_2fa(pending_user, pending_pass, job.code,
-													  result->error, sizeof(result->error));
+				// The daemon's flow is waiting for the second factor: feed
+				// it the code and the flow finishes on its own.
 				memset(pending_user, 0, sizeof(pending_user));
 				memset(pending_pass, 0, sizeof(pending_pass));
-				if (nr == AMPNATIVE_OK) {
-					result->count = 0;
-				} else if (configured()) {
-					result->count = amplocal_2fa(job.code, result->error,
-												 sizeof(result->error)) == AMPLOCAL_LOGIN_OK
-										? 0
-										: -1;
-				} else {
-					result->count = -1;
-				}
+				result->count = amplocal_2fa(job.code, result->error,
+											 sizeof(result->error)) == AMPLOCAL_LOGIN_OK
+									? 0
+									: -1;
 				memset(job.code, 0, sizeof(job.code));
 			} else if (job.kind == JOB_LOGOUT) {
-				ampnative_logout(); // the native session leaves with the tap
-				result->count = 0;
+				result->count = amplocal_logout(result->error, sizeof(result->error)) ? 0 : -1;
 		} else if (job.kind == JOB_PREVIEW) {
 			// The guest catalog: the row's thirty-second preview, fetched
 			// to the card and then handed to the queue like any local
@@ -261,13 +225,12 @@ static void *worker_main(void *arg) {
 				}
 			}
 		} else {
-			ampnative_me_t me;
-			// The tokens are minted fresh on every job, from the card's own
-			// session: the media API rotates them, and the device needs no
-			// daemon to hold a stale copy. Not signed in is the missing
-			// session, and the search still answers from the token-free
-			// catalog.
-			bool have_me = ampnative_me(&me, result->error, sizeof(result->error));
+			amplocal_me_t me;
+			// The tokens are the daemon's: its OpMe answers from the account
+			// session the card carries, and the media API rotates them. Not
+			// signed in is the missing session, and the search still answers
+			// from the token-free catalog.
+			bool have_me = amplocal_me(&me, result->error, sizeof(result->error));
 if (job.kind == JOB_SEARCH) {
 				char storefront[32];
 				snprintf(storefront, sizeof(storefront), "%.20s",
@@ -286,7 +249,7 @@ if (job.kind == JOB_SEARCH) {
 												result->songs, AMP_PAGE, result->error,
 												sizeof(result->error));
 					} else if (!result->error[0] ||
-							   strcmp(result->error, "ampnative_no_session") == 0) {
+							   strcmp(result->error, "ampnative_no_session") == 0 || strcmp(result->error, "amp_not_authenticated") == 0) {
 						// no session on the card: the friendly message
 						result->count = -1;
 						snprintf(result->error, sizeof(result->error),
@@ -308,21 +271,14 @@ if (job.kind == JOB_SEARCH) {
 					result->count = ampitunes_search(job.term, result->songs, AMP_PAGE,
 													 result->error, sizeof(result->error));
 				} else if (!result->error[0] ||
-						   strcmp(result->error, "ampnative_no_session") == 0) {
+						   strcmp(result->error, "ampnative_no_session") == 0 || strcmp(result->error, "amp_not_authenticated") == 0) {
 					result->count = -1;
 					snprintf(result->error, sizeof(result->error), "amp_not_authenticated");
 				} else {
 					result->count = -1; // the mint failure is already the message
 				}
 			} else if (!have_me) {
-				if (job.kind == JOB_ME) {
-					// No daemon to ask: the native session is still the
-					// answer the account row can stand behind.
-					result->count = 0;
-					result->signed_in = ampnative_signed_in();
-				} else {
-					result->count = -1; // the /me failure is already the message
-				}
+				result->count = -1; // the /me failure is already the message
 			} else if (job.kind == JOB_ME) {
 				result->count = 0; // the state snapshot is the whole answer
 			} else if (!me.authenticated) {
@@ -377,7 +333,7 @@ if (job.kind == JOB_SEARCH) {
 		// account row is refreshed from a fresh snapshot inside the job.
 			if (job.kind == JOB_LOGIN || job.kind == JOB_2FA || job.kind == JOB_LOGOUT) {
 				if (result->count >= 0) {
-					result->signed_in = ampnative_signed_in();
+					result->signed_in = false;
 					snprintf(result->apple_id, sizeof(result->apple_id), "%s",
 							 config_get("applemusic", "last_apple_id", ""));
 				}
@@ -461,25 +417,8 @@ static void page_left_cb(lv_event_t *e) {
 // ---------------------------------------------------------------------------
 
 static char draft_store[32];
-static char draft_anisette[192]; // the anisette server the sign-in rides on
 static char draft_user[128], draft_pass[128]; // the login screen's fields
 static char creds_path[600];
-
-// The anisette servers SideStore's catalog lists, fetched on the device when
-// the picker opens: twenty-odd community servers, each a name and a URL, and
-// the one that pairs with the account's route is a choice only the device
-// can make -- the same catalog the SideStore app's "Available Servers" page
-// reads.
-#define AMP_SERVERS_URL "https://servers.sidestore.io/servers.json"
-#define AMP_SERVERS_MAX 24
-typedef struct {
-	char name[96];
-	char address[160];
-} amp_server_t;
-static amp_server_t amp_servers[AMP_SERVERS_MAX];
-static int amp_servers_n;
-static bool amp_servers_fetching;
-static unsigned amp_servers_done; // increments when the fetch lands
 
 // The remembered password lives beside the config as a 0600 JSON file, the
 // subsonic page's pattern: a private file the user opted into, never a config
@@ -608,8 +547,6 @@ static void creds_forget(void) {
 
 static void draft_load(void) {
 	ampstream_config(draft_store, sizeof(draft_store));
-	snprintf(draft_anisette, sizeof(draft_anisette), "%s",
-			 config_get("applemusic", "anisette_url", ""));
 	remember_checked = creds_load(draft_user, sizeof(draft_user), draft_pass, sizeof(draft_pass));
 	if (!remember_checked) {
 		draft_user[0] = '\0';
@@ -622,10 +559,8 @@ static void draft_save(void) {
 }
 
 static bool configured(void) {
-	// The native sign-in needs no guest tree: GrandSlam and the anisette run
-	// on the player. What the tree still buys is the daemon's full-track
-	// playback, until the native decrypt replaces it -- so the flag stays
-	// for the daemon fallbacks, not for the sign-in.
+	// The card, not the last job's snapshot: a fresh start has run no job
+	// yet, and a sign-out lands between jobs.
 	return ampguest_present();
 }
 
@@ -684,7 +619,7 @@ static void guest_download_cb(lv_event_t *e) {
 static void settings_refresh(void) {
 	bool signed_in = session_signed_in;
 	lv_obj_t *const login_only[] = {login_row, note_2fa};
-	lv_obj_t *const always[] = {store_row, anisette_row, quality_card,
+	lv_obj_t *const always[] = {store_row, quality_card,
 								lyrics_card, test_row, note_settings,
 								note_quality, guest_row, note_guest,
 								report_card};
@@ -705,8 +640,6 @@ static void settings_refresh(void) {
 		}
 	}
 	lv_label_set_text(store_value, draft_store[0] ? draft_store : tr("amp_not_set"));
-	lv_label_set_text(anisette_value,
-					  draft_anisette[0] ? draft_anisette : tr("amp_anisette_default"));
 	// The account row mirrors the session as the last job saw it, the
 	// native one included: a sign-in that ran without the daemon still
 	// shows here.
@@ -747,7 +680,7 @@ static void settings_refresh(void) {
 }
 
 static void apply_state(result_t *result) {
-	session_signed_in = result->signed_in || ampnative_signed_in();
+	session_signed_in = result->signed_in;
 	snprintf(session_apple_id, sizeof(session_apple_id), "%s", result->apple_id);
 	settings_refresh();
 }
@@ -758,173 +691,30 @@ static void apply_state(result_t *result) {
 
 static void run_search(const char *term);
 static void poll_cb(lv_timer_t *timer);
-static void servers_rebuild(void);
 
 // ---------------------------------------------------------------------------
-// the anisette server picker: SideStore's catalog, fetched on the device
-// ---------------------------------------------------------------------------
-
-static lv_obj_t *servers_screen, *servers_container;
 
 // One fetch of the catalog on a thread of its own; the picker's poll tick
 // collects the answer. A failure leaves the list empty -- the picker then
 // offers the default and the custom URL, which is the old behaviour.
-static void *servers_fetch(void *arg) {
-	(void)arg;
-	char *body = NULL;
-	size_t len = 0;
-	if (!http_get(AMP_SERVERS_URL, &body, &len, 256 * 1024, 20) || !body) {
-		fprintf(stderr, "amppage: the anisette server catalog did not load\n");
-		amp_servers_done++;
-		return NULL;
-	}
-	json_doc_t doc;
-	if (!json_parse(body, &doc)) {
-		free(body);
-		amp_servers_done++;
-		return NULL;
-	}
-	int root = json_root(&doc);
-	int servers = json_get(&doc, root, "servers");
-	int n = 0;
-	if (servers >= 0) {
-		int count = json_len(&doc, servers);
-		for (int i = 0; i < count && n < AMP_SERVERS_MAX; i++) {
-			int entry = json_at(&doc, servers, i);
-			char name[96] = "", address[160] = "";
-			if (entry < 0 || !json_obj_str(&doc, entry, "name", name, sizeof(name)) ||
-				!json_obj_str(&doc, entry, "address", address, sizeof(address)) ||
-				!name[0] || !address[0]) {
-				continue;
-			}
-			snprintf(amp_servers[n].name, sizeof(amp_servers[n].name), "%s", name);
-			snprintf(amp_servers[n].address, sizeof(amp_servers[n].address), "%s", address);
-			n++;
-		}
-	}
-	json_free(&doc);
-	free(body);
-	amp_servers_n = n;
-	amp_servers_fetching = false;
-	amp_servers_done++;
-	return NULL;
-}
-
-static void servers_fetch_kick(void) {
-	if (amp_servers_fetching) {
-		return;
-	}
-	amp_servers_fetching = true;
-	pthread_t thread;
-	if (pthread_create(&thread, NULL, servers_fetch, NULL) == 0) {
-		pthread_detach(thread);
-	} else {
-		amp_servers_fetching = false;
-	}
-}
-
 // Choosing a row is the whole settings dance in one tap: the draft, the
 // config, the live module, and the row's own readout. The provisioned
 // identity that belonged to the old server is dropped by the module itself,
 // which re-provisions on the first OTP the new server refuses.
-static void anisette_apply(const char *url) {
-	snprintf(draft_anisette, sizeof(draft_anisette), "%s", url ? url : "");
-	config_set("applemusic", "anisette_url", draft_anisette);
-	config_save();
-	anisette_set_server(draft_anisette);
-	anisette_set_root(storage_sd_root());
-	ampnative_set_root(storage_sd_root());
-	settings_refresh();
-}
-
-static void pick_server_cb(lv_event_t *e) {
-	if (switcher_back_drag_active()) {
-		return;
-	}
-	int index = (int)(intptr_t)lv_event_get_user_data(e);
-	if (index < 0 || index >= amp_servers_n) {
-		return;
-	}
-	anisette_apply(amp_servers[index].address);
-	toast_success("amp_connected");
-	switch_screen_return_to(settings_screen);
-}
-
-static void pick_server_default_cb(lv_event_t *e) {
-	if (switcher_back_drag_active()) {
-		return;
-	}
-	anisette_apply("");
-	toast_success("amp_connected");
-	switch_screen_return_to(settings_screen);
-}
-
-static void pick_server_custom_cb(lv_event_t *e) {
-	(void)e;
-	if (switcher_back_drag_active()) {
-		return;
-	}
-	searching = false;
-	editing = 2;
-	lv_label_set_text(edit_title, tr("amp_anisette"));
-	lv_textarea_set_accepted_chars(edit_field, NULL);
-	lv_textarea_set_max_length(edit_field, 127);
-	lv_textarea_set_text(edit_field, draft_anisette);
-	lv_textarea_set_password_mode(edit_field, false);
-	lv_textarea_set_placeholder_text(edit_field, tr("amp_anisette"));
-	keyboard_reset(keyboard);
-	keyboard_set_visible(keyboard, true);
-	switch_screen(edit_screen);
-}
-
-static void servers_rebuild(void) {
-	if (!servers_container) {
-		return;
-	}
-	lv_obj_clean(servers_container);
-	// the SideStore default, first and named as the row beside it reads
-	settingsrow_add(servers_container, "amp_anisette_default", NULL,
-					pick_server_default_cb, NULL);
-	for (int i = 0; i < amp_servers_n; i++) {
-		lv_obj_t *row = settingsrow_add(servers_container, amp_servers[i].name, NULL,
-										pick_server_cb, (void *)(intptr_t)i);
-		lv_obj_t *value = lv_label_create(row);
-		lv_label_set_text(value, amp_servers[i].address);
-		lv_obj_add_style(value, &theme_style_text_dim, 0);
-		lv_obj_align(value, LV_ALIGN_RIGHT_MID, -8, 0);
-		lv_label_set_long_mode(value, LV_LABEL_LONG_CLIP);
-		lv_obj_set_width(value, lv_obj_get_width(row) / 2);
-	}
-	settingsrow_add(servers_container, "amp_anisette_custom", NULL,
-					pick_server_custom_cb, NULL);
-}
-
-static void open_servers_cb(lv_event_t *e) {
-	if (busy || switcher_back_drag_active()) {
-		return;
-	}
-	servers_rebuild();
-	servers_fetch_kick();
-	switch_screen(servers_screen);
-}
-
 static void edit_cb(lv_event_t *e) {
 	if (busy || switcher_back_drag_active()) {
 		return;
 	}
 	searching = false;
 	editing = (int)(intptr_t)lv_event_get_user_data(e);
-	bool anisette_edit = editing == 2;
-	lv_label_set_text(edit_title, tr(anisette_edit ? "amp_anisette" : "amp_storefront"));
-	const char *text = anisette_edit ? draft_anisette : draft_store;
+	lv_label_set_text(edit_title, tr("amp_storefront"));
 	lv_textarea_set_accepted_chars(edit_field, NULL);
 	lv_textarea_set_max_length(edit_field, 127);
-	lv_textarea_set_text(edit_field, text);
+	lv_textarea_set_text(edit_field, draft_store);
 	// Readable, like the subsonic page's, so a mistyped password is seen
 	// before it is sent.
 	lv_textarea_set_password_mode(edit_field, false);
-	lv_textarea_set_placeholder_text(edit_field,
-									tr(anisette_edit ? "amp_anisette" : "amp_storefront"));
+	lv_textarea_set_placeholder_text(edit_field, tr("amp_storefront"));
 	keyboard_reset(keyboard);
 	keyboard_set_visible(keyboard, true);
 	switch_screen(edit_screen);
@@ -967,21 +757,6 @@ static void accept_cb(lv_event_t *e) {
 			return;
 		}
 		snprintf(draft_store, sizeof(draft_store), "%s", value);
-	} else if (editing == 2) {
-		// The anisette server: the machine data the sign-in rides on. A
-		// change takes effect at once, and the provisioned identity that
-		// belonged to the old server is dropped -- the new one provisions
-		// its own on the next sign-in.
-		if (strlen(value) >= sizeof(draft_anisette)) {
-			toast_error("amp_bad_storefront");
-			return;
-		}
-		snprintf(draft_anisette, sizeof(draft_anisette), "%s", value);
-		config_set("applemusic", "anisette_url", draft_anisette);
-		config_save();
-		anisette_set_server(draft_anisette);
-		anisette_set_root(storage_sd_root());
-		ampnative_set_root(storage_sd_root());
 	} else if (editing == 1) {
 		snprintf(draft_user, sizeof(draft_user), "%s", value);
 	} else {
@@ -1305,7 +1080,7 @@ static void open_library_kind_cb(lv_event_t *e) {
 	// The library endpoints are the media token's alone: without a session
 	// there is nothing to list. The card, not the last job's snapshot -- a
 	// fresh start has run no job yet, and a sign-out lands between jobs.
-	if (!ampnative_signed_in()) {
+	if (!amplocal_me(&(amplocal_me_t){0}, NULL, 0)) {
 		toast_error("amp_not_authenticated");
 		return;
 	}
@@ -1499,9 +1274,6 @@ void amppage_init(gui_config_t *cfg) {
 	device_state_add_prepare_cb(ampstream_prepare);
 	streamturn_register_abandon(ampstream_cancel);
 	ampitunes_set_root(storage_sd_root());
-	anisette_set_root(storage_sd_root());
-	ampnative_set_root(storage_sd_root());
-	anisette_set_server(config_get("applemusic", "anisette_url", ""));
 
 	amp_screen = screen();
 	lv_obj_t *home = settingsrow_page(amp_screen, cfg, "applemusic");
@@ -1525,9 +1297,6 @@ void amppage_init(gui_config_t *cfg) {
 	settingsrow_add_icon(login_row, &icon_check, THEME_SEMANTIC_GREEN);
 	store_row = settingsrow_add(container, "amp_storefront", &store_value, edit_cb, (void *)(intptr_t)0);
 	settingsrow_add_icon(store_row, &icon_music_note, THEME_SEMANTIC_CYAN);
-	anisette_row = settingsrow_add(container, "amp_anisette", &anisette_value, open_servers_cb,
-								   NULL);
-	settingsrow_add_icon(anisette_row, &icon_wifi_high, THEME_SEMANTIC_CYAN);
 	account_row = settingsrow_add(container, "amp_account", &account_value, NULL, NULL);
 	settingsrow_add_icon(account_row, &icon_artist, THEME_SEMANTIC_GREEN);
 
@@ -1627,13 +1396,6 @@ void amppage_init(gui_config_t *cfg) {
 							   edit_field, NULL, "ok", accept_cb, NULL);
 	lv_obj_add_event_cb(edit_screen, edit_left_cb, LV_EVENT_SCREEN_UNLOADED, NULL);
 
-	// The anisette server picker: SideStore's catalog fetched on the device,
-	// a row per community server, the default first and a hand-typed URL
-	// last.
-	servers_screen = screen();
-	servers_container = settingsrow_page(servers_screen, cfg, "amp_anisette");
-	player_sheet_attach_drag(servers_container, true);
-
 	// Piggybacks on LVGL's existing event loop. The fetch worker sleeps on a
 	// condition; this tiny two-Hz check does no REST/socket I/O.
 	lv_timer_create(poll_cb, 500, NULL);
@@ -1641,13 +1403,6 @@ void amppage_init(gui_config_t *cfg) {
 
 static void poll_cb(lv_timer_t *timer) {
 	(void)timer;
-	// The anisette catalog's answer, whenever it lands: the picker refills
-	// itself, whether it is on screen or waiting to be opened again.
-	static unsigned servers_seen;
-	if (amp_servers_done != servers_seen) {
-		servers_seen = amp_servers_done;
-		servers_rebuild();
-	}
 	pthread_mutex_lock(&job_lock);
 	result_t *result = mail;
 	mail = NULL;
