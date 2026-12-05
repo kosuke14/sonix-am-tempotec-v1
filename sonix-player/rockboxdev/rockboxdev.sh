@@ -117,15 +117,22 @@ getfile_ex() {
     fi
 
     shift 2
+    # The callers pass URLs as separate arguments, and the Linux caller
+    # packs several into one argument (its longterm path varies by
+    # version). Iterate words so both shapes work; a busy GNU mirror
+    # drops connections mid-transfer, so each URL retries before the next.
     for url in "$@"; do
-        # A busy GNU mirror drops connections mid-transfer; one retry per
-        # URL before moving on, so a runner never loses a build to a blip.
-        for try in 1 2 3; do
-            echo "ROCKBOXDEV: try $url/$srv_file (attempt $try)"
-            if $tool "$out_file" "$url/$srv_file"; then
-                return
+        for u in $url; do
+            if [ -z "$u" ]; then
+                continue
             fi
-            sleep 5
+            for try in 1 2 3; do
+                echo "ROCKBOXDEV: try $u/$srv_file (attempt $try)"
+                if $tool "$out_file" "$u/$srv_file"; then
+                    return
+                fi
+                sleep 5
+            done
         done
     done
     echo "ROCKBOXDEV: couldn't download the file!"
@@ -185,7 +192,7 @@ gettool() {
             ;;
         *) echo "ROCKBOXDEV: Bad toolname $toolname"; exit ;;
     esac
-    getfile_ex "$file.$ext" "$srv_file.$ext" "$url" "$url2"
+    getfile_ex "$file.$ext" "$srv_file.$ext" $url $url2
 }
 
 extract() {
