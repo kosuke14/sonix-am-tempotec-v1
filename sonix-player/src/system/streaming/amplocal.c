@@ -65,6 +65,7 @@ typedef struct {
 	bool thread_started;
 	pthread_mutex_t lock;      // state + spawn
 	pthread_mutex_t auth_io;   // serializes auth-channel round trips
+	bool lease_active;         // a playback lease was taken and not ended
 } amp_local_state_t;
 
 static amp_local_state_t s_local = {
@@ -1005,6 +1006,57 @@ void amplocal_tick(void) {
 	pthread_mutex_unlock(&s_local.lock);
 }
 
+bool amplocal_lease_begin(const char *adam_id, char *error, size_t error_size) {
+	if (!adam_id || !adam_id[0]) {
+		snprintf(error, error_size, "amp_bad_adam_id");
+		return false;
+	}
+	size_t adam_len = strlen(adam_id);
+	uint8_t *payload = malloc(2 + adam_len);
+	if (!payload) {
+		snprintf(error, error_size, "amp_out_of_memory");
+		return false;
+	}
+	payload[0] = (uint8_t)(adam_len >> 8);
+	payload[1] = (uint8_t)adam_len;
+	memcpy(payload + 2, adam_id, adam_len);
+
+	pthread_mutex_lock(&s_local.auth_io);
+	uint8_t *resp = NULL;
+	size_t resp_len = 0;
+	bool ok = false;
+	bool sent = daemon_round_trip(&s_local.auth, 18 /* OpLeaseBegin */, payload,
+								  2 + adam_len, &resp, &resp_len, &ok, 300000, error,
+								  error_size);
+	if (sent && !ok && resp_len > 1) {
+		snprintf(error, error_size, "%.*s", (int)(resp_len - 1), (const char *)resp + 1);
+	}
+	if (sent && ok) {
+		s_local.lease_active = true;
+	}
+	free(payload);
+	free(resp);
+	pthread_mutex_unlock(&s_local.auth_io);
+	return sent && ok;
+}
+
+void amplocal_lease_end(void) {
+	char err[192];
+	pthread_mutex_lock(&s_local.auth_io);
+	if (!s_local.lease_active) {
+		pthread_mutex_unlock(&s_local.auth_io);
+		return;
+	}
+	uint8_t *resp = NULL;
+	size_t resp_len = 0;
+	bool ok = false;
+	(void)!daemon_round_trip(&s_local.auth, 19 /* OpLeaseEnd */, NULL, 0, &resp,
+							 &resp_len, &ok, 30000, err, sizeof(err));
+	free(resp);
+	s_local.lease_active = false;
+	pthread_mutex_unlock(&s_local.auth_io);
+}
+
 bool amplocal_report_play(const char *adam_id, char *error, size_t error_size) {
 	if (!adam_id || !adam_id[0]) {
 		snprintf(error, error_size, "amp_bad_adam_id");
@@ -1037,6 +1089,21 @@ bool amplocal_report_play(const char *adam_id, char *error, size_t error_size) {
 }
 
 void amplocal_shutdown(void) {
+	pthread_mutex_lock(&s_local.auth_io);
+	bool lease = s_local.lease_active;
+	if (lease) {
+		// The lease outlives the process on Apple's side: stop it BEFORE the
+		// daemon can die under this kill, or the account's other devices
+		// stay locked out until the server's own expiry.
+		uint8_t *resp = NULL;
+		size_t resp_len = 0;
+		bool ok = false;
+		(void)!daemon_round_trip(&s_local.auth, 19 /* OpLeaseEnd */, NULL, 0, &resp,
+								 &resp_len, &ok, 15000, NULL, 0);
+		free(resp);
+		s_local.lease_active = false;
+	}
+	pthread_mutex_unlock(&s_local.auth_io);
 	pthread_mutex_lock(&s_local.lock);
 	channel_kill_locked(&s_local.dec);
 	channel_kill_locked(&s_local.auth);

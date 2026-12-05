@@ -89,6 +89,7 @@ typedef struct {
 	size_t emit_len;
 	size_t concat_used;
 	bool reported; // the end-of-stream play report fired once
+	bool leased;   // the playback lease was taken for this stream
 
 	int seg_next;	  // the next segment to fetch
 	char seg_key[512]; // the FairPlay key URI of the loaded segment
@@ -586,6 +587,16 @@ static bool amp_source_open(streambridge_source_t *src, char *error, size_t erro
 	if (!got_url) {
 		return false;
 	}
+	// The dispatch registered the play request; the lease registers the
+	// playing DEVICE (the official clients lease every play and interrupt
+	// other devices). A failure leaves a log line, never the playback.
+	char rerr[192] = "";
+	if (amplocal_lease_begin(st->adam_id, rerr, sizeof(rerr))) {
+		st->leased = true;
+	} else {
+		fprintf(stderr, "ampstream: playback lease for %s not taken (%s)\n",
+				st->adam_id, rerr);
+	}
 	size_t len = 0;
 	if (!fetch_text(src, master_url, st->text, AMP_TEXT_SIZE, &len, error, error_size)) {
 		return false;
@@ -730,6 +741,10 @@ static void amp_source_close(streambridge_source_t *src) {
 	// reach EOF while the decoder is still priming, and the decoder asks for
 	// the cookie right after. Reusing the slot (choose_slot) or canceling the
 	// lease clears it, so no other track can inherit it.
+	if (st->leased) {
+		amplocal_lease_end();
+		st->leased = false;
+	}
 	ampw_decrypt_close(st->dec);
 	ampfp4_free_fragment(&st->frag);
 	amphls_free_playlist(&st->list);

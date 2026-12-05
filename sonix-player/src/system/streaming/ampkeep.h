@@ -28,7 +28,14 @@
 // result toast; bulk callers suppress it and report once.
 bool ampkeep_keep(const ampapi_song_t *song, bool notify_result);
 
+// Downloads a whole album, one track at a time, on the same worker (the
+// per-track toasts suppressed; one summary toast at the end). `songs` are
+// the album's tracks in disc/track order, as the album page already holds
+// them. False when another keep is running.
+bool ampkeep_album(const ampapi_song_t *songs, int count);
+
 // Whether a keep is running. One at a time: they are card writes, and the
+
 // card is also what playback reads from.
 bool ampkeep_busy(void);
 

@@ -31,6 +31,12 @@ bool amplocal_init(void);
 void amplocal_tick(void);
 
 // Stops the listener and kills the daemons (service switch / shutdown).
+// The playback lease: the store's registration of the playing device.
+// begin runs to the lease response (the official clients lease every play
+// and interrupt other devices); end cancels and tears the session down.
+bool amplocal_lease_begin(const char *adam_id, char *error, size_t error_size);
+void amplocal_lease_end(void);
+
 // Reports one finished play to Apple's play-activity feed through the
 // daemon. Fire-and-forget: a failure only leaves a log line.
 bool amplocal_report_play(const char *adam_id, char *error, size_t error_size);

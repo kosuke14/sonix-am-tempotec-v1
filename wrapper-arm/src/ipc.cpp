@@ -38,6 +38,8 @@ enum Opcode : std::uint16_t {
     OpPlayback = 15,  // subscriber playback dispatch: adam u16-len -> JSON
     OpFairPlay = 16,  // 3.6.0 FairPlay context: labels -> persistent key
     OpPlayActivity = 17, // play report: adam u16-len -> the activity feed
+    OpLeaseBegin = 18,   // playback lease: adam u16-len -> the store registers the session
+    OpLeaseEnd = 19,     // playback lease: cancel + tear down
 };
 
 struct Frame {
@@ -417,6 +419,37 @@ Frame handle_fairplay(const Frame& req) {
     return response(req, true, std::vector<std::uint8_t>(key.begin(), key.end()));
 }
 
+// OpLeaseBegin payload: adam u16-len + digits. Synchronous up to the lease
+// response; the official clients lease every play and set
+// interrupts-other-devices -- the same-account conflict lives here.
+Frame handle_lease_begin(const Frame& req) {
+    const auto* p = req.payload.data();
+    if (req.payload.size() < 2) {
+        return error_response(req, "invalid_frame");
+    }
+    const std::uint16_t adam_len = read_u16_be(p);
+    if (adam_len == 0 || 2u + static_cast<size_t>(adam_len) > req.payload.size()) {
+        return error_response(req, "invalid_frame");
+    }
+    std::string adam_id(reinterpret_cast<const char*>(p + 2), adam_len);
+    std::string error;
+    {
+        std::lock_guard<std::mutex> lock(g_auth_mutex());
+        if (!apple::playback_lease_begin(adam_id, &error)) {
+            return error_response(req, error.empty() ? "lease_failed" : error);
+        }
+    }
+    return response(req, true, {});
+}
+
+Frame handle_lease_end(const Frame& req) {
+    {
+        std::lock_guard<std::mutex> lock(g_auth_mutex());
+        apple::playback_lease_stop();
+    }
+    return response(req, true, {});
+}
+
 // OpPlayActivity payload: adam u16-len + digits. Reports the finished play
 // to the play-activity feed; best effort, and the player's switch decides
 // whether the call happens at all.
@@ -509,6 +542,12 @@ int run_ipc_worker(apple::Runtime& rt, apple::Loader& loader, bool auth_mode) {
                 break;
             case OpPlayActivity:
                 resp = handle_play_activity(req);
+                break;
+            case OpLeaseBegin:
+                resp = handle_lease_begin(req);
+                break;
+            case OpLeaseEnd:
+                resp = handle_lease_end(req);
                 break;
             case OpShutdown:
                 return 0;

@@ -138,6 +138,14 @@ bool fairplay_decrypt_batch(const std::string& adam_id, const std::string& uri,
                             std::vector<std::vector<std::uint8_t>>* plaintexts,
                             std::string* error);
 
+// The playback lease: the store's registration of "this account is playing
+// on this device now" (leaseStart, interrupts other devices). begin is
+// synchronous up to the lease response; stop cancels and tears the session
+// down. The player calls begin when a track starts streaming and stop when
+// it gives up the device.
+bool playback_lease_begin(const std::string& adam_id, std::string* error);
+void playback_lease_stop(void);
+
 // Reports one finished play to the play-activity feed the store's URL bag
 // names (fetched per process, cached). Best effort by design: the event is
 // what a play is known by here -- the adam id over the authenticated

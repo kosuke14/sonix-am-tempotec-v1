@@ -441,6 +441,7 @@ inline constexpr const char* SVFootHillSessionCtrl_resetAllContexts =
 inline constexpr const char* SVFootHillPContext_kdContext =
     "_ZNK18SVFootHillPContext9kdContextEv";
 inline constexpr const char* fp_sample_decrypt = "NfcRKVnxuKZy04KWbdFu71Ou";
+
 inline constexpr const char* CFGetTypeID =
     "CFGetTypeID";
 inline constexpr const char* CFStringGetTypeID =
@@ -520,6 +521,31 @@ inline constexpr const char* Generic_setDialogHandler =
 // vtable object addresses inside libstoreservicescore (.data.rel.ro)
 inline constexpr std::uintptr_t vtable_CredentialsResponse_addr = 0x1c09d0u;
 inline constexpr std::uintptr_t vtable_ProtocolDialogResponse_addr = 0x1c0a38u;
+
+// The playback lease (the store registers every playback: leaseStart /
+// leaseRenew / leaseStop from the URL bag). The message is per asset; the
+// session is built on the RequestContext. Opaque to us: buffers are
+// over-allocated and the library's own ctors/dtors run in place.
+inline constexpr const char* PlaybackLeaseMessage_ctor =
+    "_ZN17storeservicescore20PlaybackLeaseMessageC1ERKx";
+inline constexpr const char* PlaybackLeaseMessage_dtor =
+    "_ZN17storeservicescore20PlaybackLeaseMessageD1Ev";
+inline constexpr const char* PlaybackLeaseMessage_setInterruptsOtherDevices =
+    "_ZN17storeservicescore20PlaybackLeaseMessage25setInterruptsOtherDevicesEb";
+inline constexpr const char* PlaybackLeaseMessage_setParam_str =
+    "_ZN17storeservicescore20PlaybackLeaseMessage20setValueForParameterINSt6__ndk112basic_stringIcNS2_11char_traitsIcEENS2_9allocatorIcEEEEEEvRKS8_RKT_";
+inline constexpr const char* PlaybackLeaseSession_ctor =
+    "_ZN17storeservicescore20PlaybackLeaseSessionC1ERKNSt6__ndk110shared_ptrINS_14RequestContextEEE";
+inline constexpr const char* PlaybackLeaseSession_dtor =
+    "_ZN17storeservicescore20PlaybackLeaseSessionD1Ev";
+inline constexpr const char* PlaybackLeaseSession_beginLease =
+    "_ZN17storeservicescore20PlaybackLeaseSession10beginLeaseERKNSt6__ndk110shared_ptrINS_20PlaybackLeaseMessageEEENS1_8functionIFvRKNS2_INS_21PlaybackLeaseResponseEEEEEE";
+inline constexpr const char* PlaybackLeaseSession_cancelAll =
+    "_ZN17storeservicescore20PlaybackLeaseSession22cancelAllAssetRequestsEv";
+inline constexpr const char* PlaybackLeaseResponse_leaseDuration =
+    "_ZNK17storeservicescore21PlaybackLeaseResponse13leaseDurationEv";
+inline constexpr const char* PlaybackLeaseResponse_didEndLease =
+    "_ZNK17storeservicescore21PlaybackLeaseResponse11didEndLeaseEv";
 }  // namespace auth36
 
 // The obfuscated sample-decrypt entry (same name in 3.6.0 and 6.5.3).

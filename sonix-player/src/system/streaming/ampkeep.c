@@ -653,6 +653,86 @@ static void *keep_worker(void *arg) {
 	return NULL;
 }
 
+// The album batch: the keep worker one track at a time. The per-track
+// worker posts its own toasts; the album run suppresses them and posts one
+// summary when the last track lands (or the first hard failure stops it).
+static void *album_worker(void *arg);
+
+typedef struct {
+	ampapi_song_t *songs;
+	int count;
+	int done;
+	int failed;
+} ampkeep_album_t;
+
+static ampkeep_album_t g_album;
+static pthread_t g_album_thread;
+static bool g_album_running;
+
+bool ampkeep_album(const ampapi_song_t *songs, int count) {
+	if (!songs || count <= 0) {
+		return false;
+	}
+	pthread_mutex_lock(&lock);
+	if (running || g_album_running) {
+		pthread_mutex_unlock(&lock);
+		return false;
+	}
+	g_album_running = true;
+	g_album.songs = malloc((size_t)count * sizeof(ampapi_song_t));
+	if (!g_album.songs) {
+		g_album_running = false;
+		pthread_mutex_unlock(&lock);
+		return false;
+	}
+	memcpy(g_album.songs, songs, (size_t)count * sizeof(ampapi_song_t));
+	g_album.count = count;
+	g_album.done = 0;
+	g_album.failed = 0;
+	pthread_mutex_unlock(&lock);
+	if (pthread_create(&g_album_thread, NULL, album_worker, NULL) != 0) {
+		pthread_mutex_lock(&lock);
+		free(g_album.songs);
+		g_album_running = false;
+		pthread_mutex_unlock(&lock);
+		return false;
+	}
+	pthread_detach(g_album_thread);
+	return true;
+}
+
+static void *album_worker(void *arg) {
+	(void)arg;
+	thread_be_low_priority("Apple Music album download");
+	int done = 0, failed = 0;
+	for (int i = 0; i < g_album.count; i++) {
+		// The per-track keep owns its own worker thread and toasts; wait it
+		// out and count the outcomes.
+		while (!ampkeep_keep(&g_album.songs[i], false)) {
+			usleep(200 * 1000);
+		}
+		while (ampkeep_busy()) {
+			usleep(200 * 1000);
+		}
+		char path[768];
+		if (destination_path(&g_album.songs[i], path, sizeof(path)) &&
+			access(path, F_OK) == 0) {
+			done++;
+		} else {
+			failed++;
+		}
+		gui_notify_popup(failed ? "amp_keep_failed" : "amp_keep_done");
+	}
+	gui_notify_popup(failed ? "amp_album_done_failed" : "amp_album_done");
+	fprintf(stderr, "ampkeep: album batch finished (%d ok, %d failed)\n", done, failed);
+	pthread_mutex_lock(&lock);
+	free(g_album.songs);
+	g_album.songs = NULL;
+	g_album_running = false;
+	pthread_mutex_unlock(&lock);
+	return NULL;
+}
+
 bool ampkeep_keep(const ampapi_song_t *song, bool notify_result) {
 	if (!song || !song->id[0]) {
 		return false;

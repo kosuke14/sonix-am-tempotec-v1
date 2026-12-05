@@ -167,6 +167,20 @@ struct AuthSymbols {
     void (*SVFootHillSessionCtrl_resetAllContexts)(void*);
     void** (*SVFootHillPContext_kdContext)(void*);
     long (*fp_sample_decrypt)(void*, std::uint32_t, void*, void*, std::size_t);
+    // The playback lease (the store registers every playback: leaseStart /
+    // leaseRenew / leaseStop from the URL bag). The message is per asset;
+    // the session is built on our RequestContext. Opaque: buffers are
+    // over-allocated and the library ctors/dtors run in place.
+    void* (*PlaybackLeaseMessage_ctor)(void*, const long*);
+    void (*PlaybackLeaseMessage_dtor)(void*);
+    void (*PlaybackLeaseMessage_setInterruptsOtherDevices)(void*, bool);
+    void (*PlaybackLeaseMessage_setParam_str)(void*, const void*, const void*);
+    void* (*PlaybackLeaseSession_ctor)(void*, const void*);
+    void (*PlaybackLeaseSession_dtor)(void*);
+    void (*PlaybackLeaseSession_beginLease)(void*, const void*, void*);
+    void (*PlaybackLeaseSession_cancelAll)(void*);
+    long (*PlaybackLeaseResponse_leaseDuration)(const void*);
+    bool (*PlaybackLeaseResponse_didEndLease)(const void*);
     // token harvest HTTP
     void (*HTTPMessage_ctor_c1)(void*, std::string, std::string);
     void (*HTTPMessage_setHeader)(void*, const abi::std_string*, const abi::std_string*);
@@ -276,6 +290,16 @@ bool AuthRuntime::initialize(Loader& loader, const std::string& libs_dir) {
     AMP_AUTHSYM(FootHillConfig_config);
     AMP_AUTHSYM(DeviceGUID_instance);
     AMP_AUTHSYM(DeviceGUID_configure);
+    AMP_AUTHSYM(PlaybackLeaseMessage_ctor);
+    AMP_AUTHSYM(PlaybackLeaseMessage_dtor);
+    AMP_AUTHSYM(PlaybackLeaseMessage_setInterruptsOtherDevices);
+    AMP_AUTHSYM(PlaybackLeaseMessage_setParam_str);
+    AMP_AUTHSYM(PlaybackLeaseSession_ctor);
+    AMP_AUTHSYM(PlaybackLeaseSession_dtor);
+    AMP_AUTHSYM(PlaybackLeaseSession_beginLease);
+    AMP_AUTHSYM(PlaybackLeaseSession_cancelAll);
+    AMP_AUTHSYM(PlaybackLeaseResponse_leaseDuration);
+    AMP_AUTHSYM(PlaybackLeaseResponse_didEndLease);
     AMP_AUTHSYM(SVFootHillSessionCtrl_instance);
     AMP_AUTHSYM(SVFootHillSessionCtrl_getPersistentKey);
     AMP_AUTHSYM(SVFootHillSessionCtrl_decryptContext);
@@ -283,6 +307,16 @@ bool AuthRuntime::initialize(Loader& loader, const std::string& libs_dir) {
     AMP_AUTHSYM(SVFootHillSessionCtrl_resetAllContexts);
     AMP_AUTHSYM(SVFootHillPContext_kdContext);
     AMP_AUTHSYM(fp_sample_decrypt);
+    AMP_AUTHSYM(PlaybackLeaseMessage_ctor);
+    AMP_AUTHSYM(PlaybackLeaseMessage_dtor);
+    AMP_AUTHSYM(PlaybackLeaseMessage_setInterruptsOtherDevices);
+    AMP_AUTHSYM(PlaybackLeaseMessage_setParam_str);
+    AMP_AUTHSYM(PlaybackLeaseSession_ctor);
+    AMP_AUTHSYM(PlaybackLeaseSession_dtor);
+    AMP_AUTHSYM(PlaybackLeaseSession_beginLease);
+    AMP_AUTHSYM(PlaybackLeaseSession_cancelAll);
+    AMP_AUTHSYM(PlaybackLeaseResponse_leaseDuration);
+    AMP_AUTHSYM(PlaybackLeaseResponse_didEndLease);
     AMP_AUTHSYM(make_shared_RequestContext);
     resolve((void**)&g_auth.vtable_RequestContextConfig, abi::mangled::auth36::vtable_RequestContextConfig);
     AMP_AUTHSYM(RequestContextConfig_ctor);
@@ -1720,6 +1754,134 @@ bool fairplay_decrypt_batch(const std::string& adam_id, const std::string& uri,
         plaintexts->push_back(std::move(chunk));
     }
     return true;
+}
+
+// The playback lease: the store registers every playback per account, and
+// the official clients set interrupts-other-devices -- the same-account
+// conflict that pauses a phone elsewhere is exactly this request. The
+// session and message are opaque here: buffers are over-allocated and the
+// library's own ctors/dtors run in place, so the ABI stays theirs.
+namespace {
+struct LeaseMsgOpaque;
+struct LeaseSessionOpaque;
+struct LeaseResponseOpaque;
+
+std::mutex g_lease_mu;
+void* g_lease_session = nullptr;   // placement LeaseSessionOpaque
+void* g_lease_msg_buf = nullptr;   // placement LeaseMsgOpaque buffer
+bool g_lease_waiting = false;
+long g_lease_duration_secs = 0;
+bool g_lease_ended = false;
+std::condition_variable g_lease_cv;
+std::mutex g_lease_cv_mu;
+
+void lease_response_cb(const std::shared_ptr<LeaseResponseOpaque>& resp) {
+    std::lock_guard<std::mutex> lk(g_lease_cv_mu);
+    if (g_auth.PlaybackLeaseResponse_leaseDuration && resp) {
+        g_lease_duration_secs =
+            g_auth.PlaybackLeaseResponse_leaseDuration(resp.get());
+        g_lease_ended = g_auth.PlaybackLeaseResponse_didEndLease(resp.get());
+    }
+    g_lease_waiting = false;
+    g_lease_cv.notify_all();
+    std::fprintf(stderr, "lease: response duration=%llds ended=%d\n",
+                 (long long)g_lease_duration_secs, g_lease_ended ? 1 : 0);
+}
+}  // namespace
+
+bool playback_lease_begin(const std::string& adam_id, std::string* error) {
+    AuthRuntime& rt = AuthRuntime::instance();
+    if (!rt.initialized()) {
+        if (!g_deferred_loader ||
+            !rt.initialize(*g_deferred_loader, g_deferred_libs_dir) ||
+            !rt.request_ctx().obj) {
+            *error = "auth runtime not initialized";
+            return false;
+        }
+    }
+    if (!g_auth.PlaybackLeaseMessage_ctor || !g_auth.PlaybackLeaseSession_ctor ||
+        !g_auth.PlaybackLeaseSession_beginLease) {
+        *error = "lease symbols missing";
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(g_lease_mu);
+    if (g_lease_session) {
+        return true; // a lease is already running for this process
+    }
+    long adam = 0;
+    try {
+        adam = std::stol(adam_id);
+    } catch (...) {
+        *error = "adam_id must be numeric";
+        return false;
+    }
+
+    // The message: over-allocated, the library ctor in place.
+    g_lease_msg_buf = ::operator new(8192);
+    g_auth.PlaybackLeaseMessage_ctor(g_lease_msg_buf, &adam);
+    g_auth.PlaybackLeaseMessage_setInterruptsOtherDevices(g_lease_msg_buf, true);
+
+    // The session on our RequestContext.
+    g_lease_session = ::operator new(16384);
+    g_auth.PlaybackLeaseSession_ctor(g_lease_session, &rt.request_ctx());
+
+    // beginLease takes the message by shared_ptr and a completion callback.
+    // A custom-deleter shared_ptr keeps the library's dtor in charge; the
+    // layout is the same libc++ the library was built with.
+    std::shared_ptr<LeaseMsgOpaque> msg(
+        static_cast<LeaseMsgOpaque*>(g_lease_msg_buf), [](LeaseMsgOpaque* p) {
+            if (g_auth.PlaybackLeaseMessage_dtor) {
+                g_auth.PlaybackLeaseMessage_dtor(p);
+            }
+            ::operator delete(p);
+        });
+    std::function<void(const std::shared_ptr<LeaseResponseOpaque>&)> cb(lease_response_cb);
+
+    {
+        std::lock_guard<std::mutex> lk(g_lease_cv_mu);
+        g_lease_waiting = true;
+        g_lease_duration_secs = 0;
+        g_lease_ended = false;
+    }
+    g_auth.PlaybackLeaseSession_beginLease(g_lease_session, &msg, &cb);
+
+    // The request runs on the library's own operation queue; the callback
+    // signals us. The round trip is a TCG-speed network call: minutes of
+    // patience, like the dispatch.
+    std::unique_lock<std::mutex> lk(g_lease_cv_mu);
+    bool settled = g_lease_cv.wait_for(lk, std::chrono::seconds(240),
+                                       [] { return !g_lease_waiting; });
+    if (!settled) {
+        std::fprintf(stderr, "lease: no response in 240s\n");
+        *error = "lease timeout";
+        return false;
+    }
+    std::fprintf(stderr, "lease: begun for %s (%llds%s)\n", adam_id.c_str(),
+                 (long long)g_lease_duration_secs,
+                 g_lease_ended ? ", ended" : "");
+    return true;
+}
+
+void playback_lease_stop(void) {
+    std::lock_guard<std::mutex> lock(g_lease_mu);
+    if (!g_lease_session) {
+        return;
+    }
+    if (g_auth.PlaybackLeaseSession_cancelAll) {
+        g_auth.PlaybackLeaseSession_cancelAll(g_lease_session);
+    }
+    if (g_auth.PlaybackLeaseSession_dtor) {
+        g_auth.PlaybackLeaseSession_dtor(g_lease_session);
+    }
+    ::operator delete(g_lease_session);
+    g_lease_session = nullptr;
+    if (g_lease_msg_buf) {
+        if (g_auth.PlaybackLeaseMessage_dtor) {
+            g_auth.PlaybackLeaseMessage_dtor(g_lease_msg_buf);
+        }
+        ::operator delete(g_lease_msg_buf);
+        g_lease_msg_buf = nullptr;
+    }
 }
 
 bool report_play_activity(const std::string& adam_id, std::string* error) {
