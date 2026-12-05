@@ -29,6 +29,7 @@
 
 #include <fcntl.h>
 #include <pthread.h>
+#include <sys/statvfs.h>
 #include <stdint.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -635,24 +636,18 @@ static void guest_refresh(void) {
 		return;
 	}
 	if (ampguest_busy()) {
-		int p = ampguest_progress();
-		if (p >= 0) {
-			lv_label_set_text_fmt(guest_value, "%d%%", p);
-		} else {
-			lv_label_set_text(guest_value, tr("amp_guest_busy"));
-		}
+		lv_label_set_text(guest_value, tr("amp_guest_busy"));
 		return;
 	}
 	lv_label_set_text(guest_value,
 					  tr(ampguest_present() ? "amp_guest_ready" : "amp_guest_missing"));
 }
 
-// The guest tree row: when the card has none, the tap downloads it -- the
-// archive, its hash gate, the unpack and the daemon sync all run unattended,
-// and the account's session survives the swap. While it runs the row is the
-// progress bar.
-static void guest_download_cb(lv_event_t *e) {
-	(void)e;
+// The guest tree row: when the card has none, the tap opens a simple prompt
+// -- the transfer size and the card's storage as it stands -- and the
+// confirmed download runs unattended (the row reads Ready when it lands).
+static void guest_download_confirmed(void *user) {
+	(void)user;
 	if (ampguest_present() || ampguest_busy()) {
 		return;
 	}
@@ -660,6 +655,26 @@ static void guest_download_cb(lv_event_t *e) {
 		toast_error("amp_guest_failed");
 	}
 	guest_refresh();
+}
+
+static void guest_download_cb(lv_event_t *e) {
+	(void)e;
+	if (ampguest_present() || ampguest_busy()) {
+		return;
+	}
+	struct statvfs vfs;
+	if (statvfs(storage_sd_root(), &vfs) != 0) {
+		toast_error("amp_guest_failed");
+		return;
+	}
+	double unit = vfs.f_frsize ? (double)vfs.f_frsize : (double)vfs.f_bsize;
+	double used_gb = ((double)(vfs.f_blocks - vfs.f_bfree) * unit) / (1024.0 * 1024.0 * 1024.0);
+	double free_gb = ((double)vfs.f_bavail * unit) / (1024.0 * 1024.0 * 1024.0);
+	char message[192];
+	snprintf(message, sizeof(message), "%s %s\n%s %.1f GB / %s %.1f GB",
+			 tr("amp_guest_transfer"), tr("amp_guest_size"),
+			 tr("amp_guest_card_used"), used_gb, tr("amp_guest_card_free"), free_gb);
+	confirm_show("amp_guest", message, "amp_guest_download", guest_download_confirmed, NULL);
 }
 
 // The page shows only what the state can use: before the guest tree exists,
