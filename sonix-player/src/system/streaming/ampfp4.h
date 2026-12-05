@@ -99,12 +99,4 @@ void ampfp4_concatenate_protected(const ampfp4_sample_t *s, uint8_t *dst, size_t
 void ampfp4_reassemble(const ampfp4_sample_t *s, const uint8_t *plain, size_t plain_len,
 					   const uint8_t *tail, size_t tail_len, uint8_t *out);
 
-// Local decryption for the samples Apple guards with the public prefetch key
-// (sample description 0): AES-128 in CBC, CBCS pattern or CTR, per the
-// description's scheme. key is 16 bytes.
-bool ampfp4_decrypt_local(const ampfp4_sample_t *s, const unsigned char *key,
-						  const unsigned char *constant_iv, int constant_iv_len, int scheme_cenc,
-						  int crypt_byte_block, int skip_byte_block, uint8_t *out, size_t out_size,
-						  size_t *out_len);
-
 #endif // AMPFP4_H

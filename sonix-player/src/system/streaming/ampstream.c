@@ -19,8 +19,8 @@
 // The producer half of Apple Music playback. One run_source() behind each
 // bridge owns the whole pipeline: the playback dispatch (via the on-device
 // guest daemon), the HLS walk (amphls.c), the fMP4 slicing (ampfp4.c) and
-// the decryption, either locally for the public-key prefetch samples or in
-// batches through the local listener's TCP door (ampwrapper.c). What lands
+// the decryption, in batches through the local listener's TCP door
+// (ampwrapper.c). What lands
 // in the ring is plain ADTS AAC, or ALAC as [u32 length][access unit]
 // records when the quality setting picked the lossless rendition.
 
@@ -55,12 +55,11 @@
 #define AMP_FRAME_MAX 8191
 #define AMP_TIMEOUT 20
 
-// The prefetch key: description 0 of an enhanced-HLS stream is guarded with a
-// key Apple publishes to every client, so those samples -- the first of the
-// stream, fetched before the wrapper round-trip warms up -- decrypt here.
-static const unsigned char AMP_PREFETCH_KEY[16] = {0x32, 0xb8, 0xad, 0xe1, 0x76, 0x9e,
-												   0x26, 0xb1, 0xff, 0xb8, 0x98, 0x63,
-												   0x52, 0x79, 0x3f, 0xc6};
+// The prefetch description (index 0) of an enhanced-HLS stream is guarded
+// with a key Apple publishes to every client -- but the published constant
+// does not open these samples (every local attempt decodes to noise, while
+// the daemon's own FairPlay context decrypts the same URI cleanly), so all
+// samples ride the daemon's batches, first fragment included.
 
 // What the producer learned about the stream, per slot, for the decoder. The
 // producer publishes it right after parsing the init segment; the decoder
@@ -337,27 +336,11 @@ static int process_sample(amp_source_t *st, char *error, size_t error_size) {
 		snprintf(error, error_size, "amp_frame_too_large");
 		return -1;
 	}
-	if (s->desc_index == 0) {
-		// The public-key prefetch sample, decrypted on this side. A plain
-		// description means the bytes already are the frame.
-		const ampfp4_init_t *init = &st->init;
-		if (init->desc[0].scheme_type[0]) {
-			size_t plain_len = 0;
-			if (!ampfp4_decrypt_local(s, AMP_PREFETCH_KEY, init->desc[0].constant_iv,
-									  init->desc[0].constant_iv_len,
-									  strcmp(init->desc[0].scheme_type, "cenc") == 0,
-									  init->desc[0].crypt_byte_block, init->desc[0].skip_byte_block,
-									  st->emit + hs, AMP_EMIT_SIZE - hs, &plain_len)) {
-				snprintf(error, error_size, "amp_decrypt_local_failed");
-				return -1;
-			}
-			write_frame_header(st->emit, init, plain_len);
-			st->emit_len = hs + plain_len;
-		} else {
-			memcpy(st->emit + hs, s->data, s->size);
-			write_frame_header(st->emit, init, s->size);
-			st->emit_len = hs + s->size;
-		}
+	if (s->desc_index == 0 && !st->init.desc[0].scheme_type[0]) {
+		// A plain first description means the bytes already are the frame.
+		memcpy(st->emit + hs, s->data, s->size);
+		write_frame_header(st->emit, &st->init, s->size);
+		st->emit_len = hs + s->size;
 		st->frag_index++;
 		return 1;
 	}

@@ -38,12 +38,6 @@
 // segment at a time, so a generous ceiling keeps every fetch bounded.
 #define AMPKEEP_SEG_MAX (8 * 1024 * 1024)
 
-// The same public key ampstream uses for the prefetch description (index 0):
-// Apple publishes it to every client, and these samples decrypt locally.
-static const unsigned char AMPKEEP_PREFETCH_KEY[16] = {0x32, 0xb8, 0xad, 0xe1, 0x76, 0x9e,
-													   0x26, 0xb1, 0xff, 0xb8, 0x98, 0x63,
-													   0x52, 0x79, 0x3f, 0xc6};
-
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static bool running;
 static char last_error_text[192];
@@ -370,27 +364,41 @@ static bool decrypt_segment(const char *adam_id, const char *key_uri, uint8_t *s
 	size_t concat_used = 0;
 	int batch = 0;
 	bool ok = true;
-	for (int i = 0; ok && i < frag.count; i++) {
-		ampfp4_sample_t *s = &frag.samples[i];
-		if (s->desc_index == 0) {
-			// The public-key prefetch sample: decrypted on this side.
-			if (init->desc[0].scheme_type[0]) {
-				size_t plain_len = 0;
-				if (!ampfp4_decrypt_local(s, AMPKEEP_PREFETCH_KEY, init->desc[0].constant_iv,
-										  init->desc[0].constant_iv_len,
-										  strcmp(init->desc[0].scheme_type, "cenc") == 0,
-										  init->desc[0].crypt_byte_block,
-										  init->desc[0].skip_byte_block, concat,
-										  AMPKEEP_CONCAT_SIZE, &plain_len) ||
-					plain_len != s->size) {
-					ok = false;
-					snprintf(error, error_size, "amp_decrypt_local_failed");
+	// One decrypt round trip per batch; the batch fills mid-fragment too, so
+	// the flush lives in the loop.
+	for (int i = 0; ok && i <= frag.count; i++) {
+		if (i == frag.count || batch == AMPKEEP_BATCH_MAX) {
+			if (batch == 0) {
+				if (i == frag.count) {
 					break;
 				}
-				memcpy((uint8_t *)s->data, concat, s->size);
+				continue;
 			}
-			continue;
+			if (!*dec) {
+				*dec = ampw_decrypt_open("127.0.0.1", port, NULL, NULL);
+				if (!*dec) {
+					snprintf(error, error_size, "amp_decrypt_connect");
+					ok = false;
+					break;
+				}
+			}
+			if (!ampw_decrypt_batch(*dec, adam_id, key_uri, bufs, lens, batch, plains,
+									plain_lens, error, error_size)) {
+				ok = false;
+				break;
+			}
+			for (int j = 0; j < batch; j++) {
+				ampfp4_reassemble(batch_samples[j], plains[j], plain_lens[j], cbcs[j].tail,
+								  cbcs[j].tail_len, (uint8_t *)batch_samples[j]->data);
+				free(plains[j]);
+			}
+			concat_used = 0;
+			batch = 0;
+			if (i == frag.count) {
+				break;
+			}
 		}
+		ampfp4_sample_t *s = &frag.samples[i];
 		ampfp4_cbcs_t cbc;
 		if (!ampfp4_cbcs_split(s, &cbc)) {
 			continue; // plain bytes already
@@ -423,27 +431,6 @@ static bool decrypt_segment(const char *adam_id, const char *key_uri, uint8_t *s
 		batch++;
 	}
 
-	// One decrypt round trip per segment's batch.
-	if (ok && batch > 0) {
-		if (!*dec) {
-			*dec = ampw_decrypt_open("127.0.0.1", port, NULL, NULL);
-			if (!*dec) {
-				snprintf(error, error_size, "amp_decrypt_connect");
-				ok = false;
-			}
-		}
-		if (ok && !ampw_decrypt_batch(*dec, adam_id, key_uri, bufs, lens, batch, plains,
-									  plain_lens, error, error_size)) {
-			ok = false;
-		}
-		if (ok) {
-			for (int i = 0; i < batch; i++) {
-				ampfp4_reassemble(batch_samples[i], plains[i], plain_lens[i], cbcs[i].tail,
-								  cbcs[i].tail_len, (uint8_t *)batch_samples[i]->data);
-				free(plains[i]);
-			}
-		}
-	}
 	free(concat);
 	ampfp4_free_fragment(&frag);
 	return ok;
