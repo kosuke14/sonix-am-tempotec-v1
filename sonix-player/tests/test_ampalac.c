@@ -436,23 +436,34 @@ static void pick_filter_checks(void) {
 	char url[640];
 	// No ceiling: the hi-res rendition, the highest bandwidth, wins.
 	assert(amphls_pick_variant(master, "http://x/P_default.m3u8", AMPHLS_CODEC_ALAC, url,
-							   sizeof(url), 0) &&
+							   sizeof(url), 0, 0, 0) &&
 		   strstr(url, "alac96.m3u8"));
 	// The 24/96 slice fits the budget.
 	assert(amphls_pick_variant(master, "http://x/P_default.m3u8", AMPHLS_CODEC_ALAC, url,
-							   sizeof(url), 8 * 1024 * 1024) &&
+							   sizeof(url), 8 * 1024 * 1024, 0, 0) &&
 		   strstr(url, "alac96.m3u8"));
 	// A four-megabyte scratch cannot hold it: the 24/48 under it plays.
 	assert(amphls_pick_variant(master, "http://x/P_default.m3u8", AMPHLS_CODEC_ALAC, url,
-							   sizeof(url), 4 * 1024 * 1024) &&
+							   sizeof(url), 4 * 1024 * 1024, 0, 0) &&
 		   strstr(url, "alac48.m3u8"));
 	// Neither ALAC slice fits: the pick refuses, and the fallback chain lands
 	// on the AAC 256 variant.
 	assert(!amphls_pick_variant(master, "http://x/P_default.m3u8", AMPHLS_CODEC_ALAC, url,
-								sizeof(url), 1024 * 1024));
+								sizeof(url), 1024 * 1024, 0, 0));
 	assert(amphls_pick_preferred(master, "http://x/P_default.m3u8", url, sizeof(url),
-								 1024 * 1024) &&
+								 1024 * 1024, 0, 0) &&
 		   strstr(url, "aac256.m3u8"));
+	// The ALAC rate tiers: Lossless keeps the rate at or under 48 kHz, Hi-Res
+	// asks for more. The groups' names carry the rates the real catalog uses.
+	assert(amphls_pick_variant(master, "http://x/P_default.m3u8", AMPHLS_CODEC_ALAC, url,
+							   sizeof(url), 8 * 1024 * 1024, 48000, 0) &&
+		   strstr(url, "alac48.m3u8"));
+	assert(amphls_pick_variant(master, "http://x/P_default.m3u8", AMPHLS_CODEC_ALAC, url,
+							   sizeof(url), 8 * 1024 * 1024, 0, 48001) &&
+		   strstr(url, "alac96.m3u8"));
+	assert(!amphls_pick_variant(master, "http://x/P_default.m3u8", AMPHLS_CODEC_ALAC, url,
+								sizeof(url), 8 * 1024 * 1024, 0, 96001)); // no 192 rendition
+	puts("PASS alac rate tiers pick the rendition the quality asks for");
 	puts("PASS variant pick keeps the hi-res rendition and drops what cannot fit");
 }
 

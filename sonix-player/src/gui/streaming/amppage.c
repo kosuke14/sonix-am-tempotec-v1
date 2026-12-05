@@ -47,7 +47,7 @@ static lv_obj_t *guest_row, *guest_value, *note_guest;
 static lv_obj_t *report_card, *report_switch;
 static lv_obj_t *quality_card, *lyrics_card, *lyrics_switch, *note_quality, *note_2fa,
 	*note_settings;
-static lv_obj_t *quality_pill[3], *quality_pills_parent;
+static lv_obj_t *quality_pill[4], *quality_pills_parent;
 static lv_obj_t *login_user_field, *login_pass_field, *login_eye_icon, *remember_switch;
 static lv_obj_t *edit_field, *edit_title;
 static keyboard_t *keyboard, *login_keyboard;
@@ -718,7 +718,7 @@ static void settings_refresh(void) {
 	}
 	// The quality pills: the current setting is the lit one.
 	int quality = config_get_int("applemusic", "quality", 0);
-	for (int i = 0; i < 3; i++) {
+	for (int i = 0; i < 4; i++) {
 		settingsrow_pill_active(quality_pill[i], i == quality);
 	}
 	if (report_switch) {
@@ -1546,6 +1546,8 @@ void amppage_init(gui_config_t *cfg) {
 	quality_pill[1] = settingsrow_pill_text(quality_pills_parent, tr("amp_quality_heaac"), 1,
 		quality_pill_cb);
 	quality_pill[2] = settingsrow_pill_text(quality_pills_parent, tr("amp_quality_lossless"), 2,
+		quality_pill_cb);
+	quality_pill[3] = settingsrow_pill_text(quality_pills_parent, tr("amp_quality_hires"), 3,
 		quality_pill_cb);
 	note_quality = add_note(container, "amp_quality_note");
 

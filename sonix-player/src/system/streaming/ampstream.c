@@ -602,12 +602,14 @@ static bool amp_source_open(streambridge_source_t *src, char *error, size_t erro
 		return false;
 	}
 	// Lossless on this service lives only in the _default master. When the
-	// dispatch's _lossy master has no ALAC variant, try the sibling before
-	// settling for any lossy fallback.
+	// dispatch's master has no variant inside the quality's ALAC tier, try
+	// the sibling before settling for any lossy fallback.
+	int tier_cap = 0, tier_floor = 0;
+	amphls_alac_tier(&tier_cap, &tier_floor);
 	if (amphls_preferred_codec() == AMPHLS_CODEC_ALAC) {
 		char probe[640];
 		if (!amphls_pick_variant((const char *)st->text, master_url, AMPHLS_CODEC_ALAC, probe,
-								 sizeof(probe), AMP_SCRATCH_BUDGET)) {
+								 sizeof(probe), AMP_SCRATCH_BUDGET, tier_cap, tier_floor)) {
 			char alt[640];
 			if (default_master_url(master_url, alt, sizeof(alt))) {
 				if (fetch_text(src, alt, st->text, AMP_TEXT_SIZE, &len, error, error_size)) {
@@ -621,7 +623,7 @@ static bool amp_source_open(streambridge_source_t *src, char *error, size_t erro
 	}
 	char variant_url[640];
 	if (!amphls_pick_preferred((const char *)st->text, master_url, variant_url,
-							   sizeof(variant_url), AMP_SCRATCH_BUDGET)) {
+							   sizeof(variant_url), AMP_SCRATCH_BUDGET, tier_cap, tier_floor)) {
 		snprintf(error, error_size, "amp_no_variant");
 		return false;
 	}

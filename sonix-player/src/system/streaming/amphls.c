@@ -135,8 +135,29 @@ static amphls_codec_t classify(const char *value) {
 // variant's bandwidth translates into the bytes one fragment weighs.
 #define AMPHLS_FRAGMENT_SECS 15
 
+// The ALAC tier a rendition belongs to: Apple names the group
+// "audio-alac-stereo-<rate>-<depth>", so the rate is the first number in
+// the group that reads as one. 0 when the name does not say.
+int amphls_alac_rate(const char *audio_group) {
+	const char *p = audio_group ? strstr(audio_group, "alac") : NULL;
+	if (!p) {
+		return 0;
+	}
+	for (p += 4; *p; p++) {
+		if (*p < '0' || *p > '9') {
+			continue;
+		}
+		long v = strtol(p, (char **)&p, 10);
+		if (v >= 8000) {
+			return (int)v; // a rate, not a depth or a channel count
+		}
+	}
+	return 0;
+}
+
 bool amphls_pick_variant(const char *master_text, const char *master_url, amphls_codec_t codec,
-						 char *variant_url, size_t variant_size, size_t max_fragment_bytes) {
+						 char *variant_url, size_t variant_size, size_t max_fragment_bytes,
+						 int alac_rate_cap, int alac_rate_floor) {
 	if (!master_text || !variant_url || variant_size == 0) {
 		return false;
 	}
@@ -170,6 +191,7 @@ bool amphls_pick_variant(const char *master_text, const char *master_url, amphls
 						char audio[128] = "", codecs[128] = "";
 						tag_attribute(tag, "AUDIO", audio, sizeof(audio));
 						tag_attribute(tag, "CODECS", codecs, sizeof(codecs));
+						int rate = amphls_alac_rate(audio);
 						long bw = 0, peak_bw = 0;
 						{
 							char bw_str[32];
@@ -199,7 +221,12 @@ bool amphls_pick_variant(const char *master_text, const char *master_url, amphls
 						bool fits = !max_fragment_bytes ||
 									(uint64_t)peak_bw * AMPHLS_FRAGMENT_SECS / 8 <=
 										max_fragment_bytes;
-						if (fits && got == codec && bw > best_bw) {
+						// The ALAC tier window: Lossless keeps the rate at or
+						// under 48 kHz, Hi-Res asks for more than it.
+						bool in_tier = codec != AMPHLS_CODEC_ALAC ||
+									   ((alac_rate_cap <= 0 || rate <= alac_rate_cap) &&
+										(alac_rate_floor <= 0 || rate >= alac_rate_floor));
+						if (fits && in_tier && got == codec && bw > best_bw) {
 							best_bw = bw;
 							char absolute[640];
 							resolve_url(master_url, uri, absolute, sizeof(absolute));
@@ -421,30 +448,47 @@ amphls_codec_t amphls_preferred_codec(void) {
 	if (q == 1) {
 		return AMPHLS_CODEC_HE_AAC;
 	}
-	if (q == 2) {
-		return AMPHLS_CODEC_ALAC;
+	if (q == 2 || q == 3) {
+		return AMPHLS_CODEC_ALAC; // the tier (rate window) rides amphls_alac_tier()
 	}
 	return AMPHLS_CODEC_AAC;
 }
 
+void amphls_alac_tier(int *cap, int *floor) {
+	int q = config_get_int("applemusic", "quality", 0);
+	if (q == 3) {
+		*floor = 48001; // Hi-Res: more than 48 kHz
+		*cap = 0;
+		return;
+	}
+	*cap = 48000; // Lossless: at or under 48 kHz
+	*floor = 0;
+}
+
 bool amphls_pick_preferred(const char *master_text, const char *master_url, char *variant_url,
-		size_t variant_size, size_t max_fragment_bytes) {
-	amphls_codec_t first = amphls_preferred_codec();
-	amphls_codec_t seconds[2] = {AMPHLS_CODEC_COUNT, AMPHLS_CODEC_COUNT};
-	int n = 0;
-	if (first != AMPHLS_CODEC_AAC) {
-		seconds[n++] = AMPHLS_CODEC_AAC;
+		size_t variant_size, size_t max_fragment_bytes,
+		int alac_rate_cap, int alac_rate_floor) {
+	// The tier ladder: Hi-Res steps down to Lossless before it steps down
+	// to AAC, and Lossless steps to AAC. The ALAC rate window rides each
+	// rung so the tiers stay honest as the pick descends.
+	amphls_codec_t ladder[3] = {amphls_preferred_codec(), AMPHLS_CODEC_AAC,
+								AMPHLS_CODEC_HE_AAC};
+	int caps[3] = {alac_rate_cap, 48000, 0};
+	int floors[3] = {alac_rate_floor, 0, 0};
+	int n = 1;
+	if (ladder[0] != AMPHLS_CODEC_AAC) {
+		ladder[n++] = AMPHLS_CODEC_AAC;
+		caps[1] = 48000;
+		floors[1] = 0;
 	}
-	if (first != AMPHLS_CODEC_HE_AAC) {
-		seconds[n++] = AMPHLS_CODEC_HE_AAC;
-	}
-	if (amphls_pick_variant(master_text, master_url, first, variant_url, variant_size,
-							max_fragment_bytes)) {
-		return true;
+	if (ladder[0] != AMPHLS_CODEC_HE_AAC) {
+		ladder[n++] = AMPHLS_CODEC_HE_AAC;
+		caps[2] = 0;
+		floors[2] = 0;
 	}
 	for (int i = 0; i < n; i++) {
-		if (amphls_pick_variant(master_text, master_url, seconds[i], variant_url, variant_size,
-								max_fragment_bytes)) {
+		if (amphls_pick_variant(master_text, master_url, ladder[i], variant_url,
+								variant_size, max_fragment_bytes, caps[i], floors[i])) {
 			return true;
 		}
 	}

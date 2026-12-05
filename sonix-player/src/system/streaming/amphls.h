@@ -59,16 +59,27 @@ typedef struct {
 // drops variants whose fragments cannot fit the player's scratch budget:
 // a 15-second slice at the variant's bandwidth is what one fragment weighs.
 // Zero means no limit.
+// The ALAC tier a rendition belongs to, read out of the AUDIO group name
+// ("audio-alac-stereo-96000-24" -> 96000). 0 when the group does not say.
+int amphls_alac_rate(const char *audio_group);
+
 bool amphls_pick_variant(const char *master_text, const char *master_url, amphls_codec_t codec,
-						 char *variant_url, size_t variant_size, size_t max_fragment_bytes);
+						 char *variant_url, size_t variant_size, size_t max_fragment_bytes,
+						 int alac_rate_cap, int alac_rate_floor);
 
 // The codec the [applemusic] quality setting asks for (AAC 256, HE-AAC 64 or
 // the lossless ALAC rendition), and a pick that tries it first and falls back
 // to the playable codecs below it. The same fragment-size cap as
 // amphls_pick_variant() applies to every choice.
 amphls_codec_t amphls_preferred_codec(void);
+
+// The ALAC rate window the quality setting asks for: Lossless (quality 2)
+// keeps the rate at or under 48 kHz, Hi-Res Lossless (quality 3) asks for
+// more than it. *cap/*floor are 0 when the side is unlimited.
+void amphls_alac_tier(int *cap, int *floor);
 bool amphls_pick_preferred(const char *master_text, const char *master_url, char *variant_url,
-						   size_t variant_size, size_t max_fragment_bytes);
+						   size_t variant_size, size_t max_fragment_bytes,
+						   int alac_rate_cap, int alac_rate_floor);
 
 // Parses a variant playlist into its init segment, its keys and its segments.
 // `base_url` resolves relative URIs. The playlist must be freed with

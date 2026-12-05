@@ -541,8 +541,11 @@ static void *keep_worker(void *arg) {
 	}
 	char variant_url[640];
 	if (ok) {
+		int tier_cap = 0, tier_floor = 0;
+		amphls_alac_tier(&tier_cap, &tier_floor);
 		if (!amphls_pick_preferred((const char *)body, master_url, variant_url,
-								   sizeof(variant_url), AMPKEEP_SEG_MAX)) {
+								   sizeof(variant_url), AMPKEEP_SEG_MAX, tier_cap,
+								   tier_floor)) {
 			snprintf(error, sizeof(error), "amp_no_variant");
 			ok = false;
 		}
