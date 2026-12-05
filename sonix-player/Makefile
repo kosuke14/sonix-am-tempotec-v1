@@ -593,6 +593,11 @@ $(FREETYPE_PREFIX)/lib/libfreetype.a: $(CROSS_CC)
 		wget -O $(FREETYPE_TARBALL) $(FREETYPE_URL) || \
 		wget -O $(FREETYPE_TARBALL) $(FREETYPE_URL_MIRROR); \
 	fi
+	@# An error page poisons the archive; validate and fall back.
+	@if ! tar tf $(FREETYPE_TARBALL) >/dev/null 2>&1; then \
+		rm -f $(FREETYPE_TARBALL); \
+		wget -O $(FREETYPE_TARBALL) $(FREETYPE_URL_MIRROR); \
+	fi
 	rm -rf $(FREETYPE_SRC) && tar xf $(FREETYPE_TARBALL)
 	cd $(FREETYPE_SRC) && PATH="$(ROCKBOX_TOOLCHAIN_DIR)/bin:$$PATH" ./configure \
 		--host=mipsel-rockbox-linux-gnu \
@@ -623,6 +628,11 @@ $(OGG_LIB): $(CROSS_CC)
 	@if [ ! -f $(OGG_TARBALL) ]; then \
 		wget -O $(OGG_TARBALL) $(OGG_URL) || wget -O $(OGG_TARBALL) $(OGG_URL_MIRROR); \
 	fi
+	@# An error page poisons the archive; validate and fall back.
+	@if ! tar tf $(OGG_TARBALL) >/dev/null 2>&1; then \
+		rm -f $(OGG_TARBALL); \
+		wget -O $(OGG_TARBALL) $(OGG_URL_MIRROR); \
+	fi
 	rm -rf $(OGG_SRC) && tar xf $(OGG_TARBALL)
 	cd $(OGG_SRC) && $(CROSS_PATH) ./configure $(CROSS_COMMON) $(CROSS_TOOLS)
 	$(CROSS_PATH) $(MAKE) -C $(OGG_SRC)
@@ -634,6 +644,11 @@ $(OPUS_LIB): $(CROSS_CC)
 	@echo "Building static libopus $(OPUS_VER) for the target..."
 	@if [ ! -f $(OPUS_TARBALL) ]; then \
 		wget -O $(OPUS_TARBALL) $(OPUS_URL) || wget -O $(OPUS_TARBALL) $(OPUS_URL_MIRROR); \
+	fi
+	@# An error page poisons the archive; validate and fall back.
+	@if ! tar tf $(OPUS_TARBALL) >/dev/null 2>&1; then \
+		rm -f $(OPUS_TARBALL); \
+		wget -O $(OPUS_TARBALL) $(OPUS_URL_MIRROR); \
 	fi
 	rm -rf $(OPUS_SRC) && tar xf $(OPUS_TARBALL)
 	cd $(OPUS_SRC) && $(CROSS_PATH) ./configure $(CROSS_COMMON) \
@@ -650,6 +665,11 @@ $(OPUSFILE_LIB): $(CROSS_CC) $(OGG_LIB) $(OPUS_LIB)
 	@echo "Building static opusfile $(OPUSFILE_VER) for the target..."
 	@if [ ! -f $(OPUSFILE_TARBALL) ]; then \
 		wget -O $(OPUSFILE_TARBALL) $(OPUSFILE_URL) || wget -O $(OPUSFILE_TARBALL) $(OPUSFILE_URL_MIRROR); \
+	fi
+	@# An error page poisons the archive; validate and fall back.
+	@if ! tar tf $(OPUSFILE_TARBALL) >/dev/null 2>&1; then \
+		rm -f $(OPUSFILE_TARBALL); \
+		wget -O $(OPUSFILE_TARBALL) $(OPUSFILE_URL_MIRROR); \
 	fi
 	rm -rf $(OPUSFILE_SRC) && tar xf $(OPUSFILE_TARBALL)
 	cd $(OPUSFILE_SRC) && $(CROSS_PATH) ./configure $(CROSS_COMMON) \
@@ -668,6 +688,11 @@ $(WAVPACK_LIB): $(CROSS_CC)
 	@echo "Building static libwavpack $(WAVPACK_VER) for the target..."
 	@if [ ! -f $(WAVPACK_TARBALL) ]; then \
 		wget -O $(WAVPACK_TARBALL) $(WAVPACK_URL) || wget -O $(WAVPACK_TARBALL) $(WAVPACK_URL_MIRROR); \
+	fi
+	@# An error page poisons the archive; validate and fall back.
+	@if ! tar tf $(WAVPACK_TARBALL) >/dev/null 2>&1; then \
+		rm -f $(WAVPACK_TARBALL); \
+		wget -O $(WAVPACK_TARBALL) $(WAVPACK_URL_MIRROR); \
 	fi
 	rm -rf $(WAVPACK_SRC) && tar xf $(WAVPACK_TARBALL)
 	cd $(WAVPACK_SRC) && $(CROSS_PATH) ./configure $(CROSS_COMMON) \
