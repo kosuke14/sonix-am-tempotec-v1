@@ -88,6 +88,7 @@ typedef struct {
 	uint8_t *emit;	// reassembled ADTS, drained by the bridge
 	size_t emit_len;
 	size_t concat_used;
+	bool reported; // the end-of-stream play report fired once
 
 	int seg_next;	  // the next segment to fetch
 	char seg_key[512]; // the FairPlay key URI of the loaded segment
@@ -703,6 +704,17 @@ static long amp_source_read(streambridge_source_t *src, void *out, size_t bytes,
 			return written ? (long)written : -1;
 		}
 		if (r == 0) {
+			// The track streamed to its end: this is a play. The report is
+			// the user's choice ([applemusic] report_playback) and the
+			// daemon's to deliver; a refusal only leaves a log line.
+			if (!st->reported && config_get_int("applemusic", "report_playback", 1)) {
+				st->reported = true;
+				char rerr[192] = "";
+				if (!amplocal_report_play(st->adam_id, rerr, sizeof(rerr))) {
+					fprintf(stderr, "ampstream: play report for %s not sent (%s)\n",
+							st->adam_id, rerr);
+				}
+			}
 			break; // clean end of stream
 		}
 	}

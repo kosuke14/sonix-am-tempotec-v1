@@ -244,10 +244,16 @@ bool ampw_decrypt_batch(ampw_decrypt_t *d, const char *adam_id, const char *skd_
 		return false;
 	}
 	uint8_t *w = payload;
+	// Labels first: the daemon's parse_batch reads the adam/uri pair before
+	// the sample table (the same shape every probe of this daemon used).
 	*w++ = (uint8_t)(adam_len >> 8);
 	*w++ = (uint8_t)adam_len;
 	*w++ = (uint8_t)(skd_len >> 8);
 	*w++ = (uint8_t)skd_len;
+	memcpy(w, adam_id, adam_len);
+	w += adam_len;
+	memcpy(w, skd_uri, skd_len);
+	w += skd_len;
 	*w++ = (uint8_t)((uint32_t)count >> 24);
 	*w++ = (uint8_t)((uint32_t)count >> 16);
 	*w++ = (uint8_t)((uint32_t)count >> 8);
@@ -259,10 +265,6 @@ bool ampw_decrypt_batch(ampw_decrypt_t *d, const char *adam_id, const char *skd_
 		*w++ = (uint8_t)(n >> 8);
 		*w++ = (uint8_t)n;
 	}
-	memcpy(w, adam_id, adam_len);
-	w += adam_len;
-	memcpy(w, skd_uri, skd_len);
-	w += skd_len;
 	for (int i = 0; i < count; i++) {
 		memcpy(w, samples[i], lens[i]);
 		w += lens[i];

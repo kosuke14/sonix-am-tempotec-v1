@@ -26,6 +26,13 @@ struct streambridge {
 	uint64_t read_pos, write_pos, floor;
 	unsigned generation, live_generation;
 	bool pending, quit, canceled, opened, eof, failed, fetching;
+	// True while the producer thread is inside a source callback. Every such
+	// callback bounds its own blocking (socket timeouts, round-trip timers),
+	// so a reader deadline that runs out mid-callback means the callback is
+	// simply slow -- Apple's cold dispatch under TCG takes a minute -- not
+	// that the stream is dead. wait_for extends for it and fails only when
+	// the producer is between calls and truly silent.
+	bool working;
 	int fd; // published/retired under lock; only the worker ever closes it
 	char url[URL_CAP];
 	char error[192];
@@ -132,7 +139,14 @@ static void run_source(streambridge_t *b, unsigned generation, const streambridg
 		.impl = &opening,
 	};
 	char error[192] = "";
-	bool opened = src.ops->open(&src, error, sizeof(error));
+	bool opened;
+	pthread_mutex_lock(&b->lock);
+	b->working = true;
+	pthread_mutex_unlock(&b->lock);
+	opened = src.ops->open(&src, error, sizeof(error));
+	pthread_mutex_lock(&b->lock);
+	b->working = false;
+	pthread_mutex_unlock(&b->lock);
 	pthread_mutex_lock(&b->lock);
 	if (!current(b, generation)) {
 		pthread_mutex_unlock(&b->lock);
@@ -201,8 +215,10 @@ static void run_source(streambridge_t *b, unsigned generation, const streambridg
 		b->fetching = true;
 		pthread_mutex_unlock(&b->lock);
 
+		b->working = true;
 		long got = src.ops->read(&src, b->data + tail, want, error, sizeof(error));
 		pthread_mutex_lock(&b->lock);
+		b->working = false;
 		if (!current(b, generation) || b->failed) {
 			pthread_mutex_unlock(&b->lock);
 			break; // no stale bytes published into a replacement source
@@ -588,11 +604,19 @@ static bool wait_for(streambridge_t *b, size_t target, streambridge_abort_fn abo
 			break;
 		}
 		if (expired(deadline)) {
-			fail_locked(b, "subsonic_stream_timeout");
-			if (b->fd >= 0) {
-				shutdown(b->fd, SHUT_RDWR);
+			// The producer is mid-callback: every callback bounds its own
+			// blocking, so this is slowness (a cold FairPlay dispatch under
+			// TCG), not silence. Grant a fresh window; fail only when the
+			// producer is between calls and gave us nothing.
+			if (b->working) {
+				deadline = after_ms(READER_TIMEOUT * 1000);
+			} else {
+				fail_locked(b, "subsonic_stream_timeout");
+				if (b->fd >= 0) {
+					shutdown(b->fd, SHUT_RDWR);
+				}
+				return false;
 			}
-			return false;
 		}
 		struct timespec tick = after_ms(100);
 		pthread_cond_timedwait(&b->changed, &b->lock, &tick);

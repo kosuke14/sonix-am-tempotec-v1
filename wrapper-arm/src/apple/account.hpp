@@ -138,6 +138,13 @@ bool fairplay_decrypt_batch(const std::string& adam_id, const std::string& uri,
                             std::vector<std::vector<std::uint8_t>>* plaintexts,
                             std::string* error);
 
+// Reports one finished play to the play-activity feed the store's URL bag
+// names (fetched per process, cached). Best effort by design: the event is
+// what a play is known by here -- the adam id over the authenticated
+// transport -- and a refusal costs nothing but a log line. The player's
+// [applemusic] report_playback switch gates the call.
+bool report_play_activity(const std::string& adam_id, std::string* error);
+
 // The restored/last-harvested tokens, kept process-lifetime for the IPC
 // layer's /me-equivalent answers.
 void auth_store_tokens(const Tokens& t);

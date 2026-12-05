@@ -31,6 +31,10 @@ bool amplocal_init(void);
 void amplocal_tick(void);
 
 // Stops the listener and kills the daemons (service switch / shutdown).
+// Reports one finished play to Apple's play-activity feed through the
+// daemon. Fire-and-forget: a failure only leaves a log line.
+bool amplocal_report_play(const char *adam_id, char *error, size_t error_size);
+
 void amplocal_shutdown(void);
 
 // True while the guest daemons are spawned and expected to keep running.

@@ -805,11 +805,22 @@ void ampfp4_reassemble(const ampfp4_sample_t *s, const uint8_t *plain, size_t pl
 			at += clear;
 			offset += clear;
 		}
-		if (enc && dec + enc <= plain_len && offset + enc <= s->size) {
-			memcpy(out + at, plain + dec, enc);
-			at += enc;
-			dec += enc;
-			offset += enc;
+		if (enc) {
+			// The plaintext covers only the encrypted span the batch carried
+			// -- the 16-byte-aligned part. A single sub-sample spanning the
+			// whole frame announces enc = frame size, of which the last
+			// partial block rode clear in the tail: clamp to what the
+			// plaintext holds and let the tail complete the frame.
+			size_t take = plain_len - dec;
+			if (take > enc) {
+				take = enc;
+			}
+			if (take && offset + take <= s->size) {
+				memcpy(out + at, plain + dec, take);
+				at += take;
+				dec += take;
+				offset += take;
+			}
 		}
 	}
 	if (offset < s->size) {

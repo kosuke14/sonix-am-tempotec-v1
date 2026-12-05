@@ -455,11 +455,14 @@ static void *decrypt_serve(void *arg) {
 		}
 		uint16_t adam_len = (uint16_t)((payload[0] << 8) | payload[1]);
 		uint16_t skd_len = (uint16_t)((payload[2] << 8) | payload[3]);
-		uint32_t count = ((uint32_t)payload[4] << 24) | ((uint32_t)payload[5] << 16) |
-						 ((uint32_t)payload[6] << 8) | payload[7];
-		const uint8_t *table = payload + 8;
-		const uint8_t *labels = table + (size_t)count * 4;
-		const uint8_t *data = labels + adam_len + skd_len;
+		// The labels come first, before the sample table (the daemon's
+		// parse_batch order).
+		const uint8_t *labels = payload + 4;
+		const uint8_t *table = labels + (size_t)adam_len + (size_t)skd_len;
+		uint32_t count = ((uint32_t)table[0] << 24) | ((uint32_t)table[1] << 16) |
+						 ((uint32_t)table[2] << 8) | table[3];
+		table += 4;
+		const uint8_t *data = table + (size_t)count * 4;
 		if (g_batch_count < (int)(sizeof(g_batches) / sizeof(g_batches[0]))) {
 			batch_log_t *log = &g_batches[g_batch_count++];
 			snprintf(log->adam, sizeof(log->adam), "%.*s", adam_len, (const char *)labels);

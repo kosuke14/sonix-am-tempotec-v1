@@ -1274,9 +1274,26 @@ void* purchase_item_cfdictionary(void* item_obj) {
 
 }  // namespace
 
+// The loader reference the deferred runtime init needs; set by
+// auth_bootstrap before any opcode can arrive, read by the lazy paths.
+static Loader* g_deferred_loader = nullptr;
+static std::string g_deferred_libs_dir;
+
 bool playback_dispatch(const std::string& adam_id, std::string* body, std::string* error) {
     AuthRuntime& rt = AuthRuntime::instance();
-    if (!rt.initialized() || !rt.request_ctx().obj) {
+    if (!rt.initialized()) {
+        // A re-spawned daemon (the idle killer, a reboot) takes OpPlayback as
+        // its first opcode: the account lives in the cached session, so bring
+        // the runtime up here the same way the FairPlay path does. Without
+        // this, full-track playback failed until the next sign-in.
+        if (!g_deferred_loader ||
+            !rt.initialize(*g_deferred_loader, g_deferred_libs_dir) ||
+            !rt.request_ctx().obj) {
+            *error = "auth runtime not initialized";
+            return false;
+        }
+    }
+    if (!rt.request_ctx().obj) {
         *error = "auth runtime not initialized";
         return false;
     }
@@ -1355,10 +1372,6 @@ bool playback_dispatch(const std::string& adam_id, std::string* body, std::strin
     *body = std::move(json);
     return true;
 }
-
-// The loader and the libs dir, kept for the worker's deferred init.
-static Loader* g_deferred_loader = nullptr;
-static std::string g_deferred_libs_dir;
 
 static void adi_dispose_buffer(void* ptr) {
     using fn_dispose = int (*)(void*);
@@ -1705,6 +1718,88 @@ bool fairplay_decrypt_batch(const std::string& adam_id, const std::string& uri,
             return false;
         }
         plaintexts->push_back(std::move(chunk));
+    }
+    return true;
+}
+
+bool report_play_activity(const std::string& adam_id, std::string* error) {
+    AuthRuntime& rt = AuthRuntime::instance();
+    if (!rt.initialized()) {
+        if (!g_deferred_loader ||
+            !rt.initialize(*g_deferred_loader, g_deferred_libs_dir) ||
+            !rt.request_ctx().obj) {
+            *error = "auth runtime not initialized";
+            return false;
+        }
+    }
+    const abi::shared_ptr req_ctx = rt.request_ctx();
+
+    // 1. The store's URL bag, fetched once per process: it names the
+    // play-activity feed endpoint the official clients post to.
+    static std::string feed_url;
+    static bool bag_done = false;
+    if (!bag_done) {
+        bag_done = true;
+        HTTPMessageHolder bag_msg;
+        bag_msg.init(nullptr);
+        g_auth.HTTPMessage_ctor_c1(bag_msg.sp.obj,
+                                   std::string("https://init.itunes.apple.com/bag.xml?ix=6"),
+                                   std::string("GET"));
+        UrlResult bag = run_request(req_ctx, bag_msg, {});
+        const std::string key = "play-activity-feed-request-post-url";
+        size_t k = bag.body.find(key);
+        if (bag.ok && k != std::string::npos) {
+            size_t lt = bag.body.find("<string>", k);
+            size_t gt = bag.body.find("</string>", lt);
+            if (lt != std::string::npos && gt != std::string::npos && gt > lt) {
+                feed_url = bag.body.substr(lt + 8, gt - lt - 8);
+            }
+        }
+        std::fprintf(stderr, "play activity: feed url %s\n",
+                     feed_url.empty() ? "(absent)" : feed_url.c_str());
+    }
+    if (feed_url.empty()) {
+        *error = "play activity feed absent";
+        return false;
+    }
+
+    // 2. The event: an Apple plist carrying what a play is known by here.
+    // The official client's feed schema is richer; this is the honest core,
+    // and a refusal costs a log line, never the playback.
+    time_t now = time(nullptr);
+    struct tm tm_utc;
+    gmtime_r(&now, &tm_utc);
+    char stamp[32];
+    strftime(stamp, sizeof(stamp), "%Y-%m-%dT%H:%M:%SZ", &tm_utc);
+    std::string body =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+        "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" "
+        "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
+        "<plist version=\"1.0\"><dict>"
+        "<key>adam-id</key><integer>" + adam_id + "</integer>"
+        "<key>timestamp</key><date>" + stamp + "</date>"
+        "</dict></plist>";
+
+    HTTPMessageHolder msg;
+    msg.init(nullptr);
+    g_auth.HTTPMessage_ctor_c1(msg.sp.obj, feed_url, std::string("POST"));
+    auto set_header = [](void* m, const char* k, const char* v) {
+        auto kk = abi::make_string_view(k);
+        auto vv = abi::make_string_view(v);
+        g_auth.HTTPMessage_setHeader(m, &kk, &vv);
+    };
+    set_header(msg.sp.obj, "Content-Type", "application/x-apple-plist");
+    set_header(msg.sp.obj, "X-Apple-Requesting-Bundle-Id", "com.apple.android.music");
+    set_header(msg.sp.obj, "X-Apple-Requesting-Bundle-Version",
+               "Music/4.9 Android/10 model/Samsung S9 build/7663313 (dt:66)");
+    g_auth.HTTPMessage_setBodyData(msg.sp.obj, body.data(),
+                                   static_cast<unsigned int>(body.size()));
+    UrlResult r = run_request(req_ctx, msg, {});
+    std::fprintf(stderr, "play activity: adam %s -> ok=%d reply=%.80s\n", adam_id.c_str(),
+                 r.ok ? 1 : 0, r.body.c_str());
+    if (!r.ok) {
+        *error = "play activity post failed";
+        return false;
     }
     return true;
 }

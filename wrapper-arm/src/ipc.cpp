@@ -37,6 +37,7 @@ enum Opcode : std::uint16_t {
     OpLogout = 14,
     OpPlayback = 15,  // subscriber playback dispatch: adam u16-len -> JSON
     OpFairPlay = 16,  // 3.6.0 FairPlay context: labels -> persistent key
+    OpPlayActivity = 17, // play report: adam u16-len -> the activity feed
 };
 
 struct Frame {
@@ -416,6 +417,29 @@ Frame handle_fairplay(const Frame& req) {
     return response(req, true, std::vector<std::uint8_t>(key.begin(), key.end()));
 }
 
+// OpPlayActivity payload: adam u16-len + digits. Reports the finished play
+// to the play-activity feed; best effort, and the player's switch decides
+// whether the call happens at all.
+Frame handle_play_activity(const Frame& req) {
+    const auto* p = req.payload.data();
+    if (req.payload.size() < 2) {
+        return error_response(req, "invalid_frame");
+    }
+    const std::uint16_t adam_len = read_u16_be(p);
+    if (adam_len == 0 || 2u + static_cast<size_t>(adam_len) > req.payload.size()) {
+        return error_response(req, "invalid_frame");
+    }
+    std::string adam_id(reinterpret_cast<const char*>(p + 2), adam_len);
+    std::string error;
+    {
+        std::lock_guard<std::mutex> lock(g_auth_mutex());
+        if (!apple::report_play_activity(adam_id, &error)) {
+            return error_response(req, error.empty() ? "play_activity_failed" : error);
+        }
+    }
+    return response(req, true, {});
+}
+
 // OpPlayback payload: adam u16-len + digits. The dispatch runs inside the
 // 3.6.0 runtime (network round trip at TCG speed): the caller's wait is
 // generous, this handler just blocks until run() settles.
@@ -482,6 +506,9 @@ int run_ipc_worker(apple::Runtime& rt, apple::Loader& loader, bool auth_mode) {
                 break;
             case OpFairPlay:
                 resp = handle_fairplay(req);
+                break;
+            case OpPlayActivity:
+                resp = handle_play_activity(req);
                 break;
             case OpShutdown:
                 return 0;

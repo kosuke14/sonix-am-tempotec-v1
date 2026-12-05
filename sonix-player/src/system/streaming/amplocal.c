@@ -786,9 +786,10 @@ static bool relay_batch_locked(const uint8_t *payload, size_t len, uint8_t **res
 	memcpy(key_uri, payload + 4 + adam_len, uri_len);
 	key_uri[uri_len] = '\0';
 
-	// Key first, then the batch. On an ALAC stream the first segment also
-	// uses a published prefetch key and never reaches this path; later
-	// segments carry one skd URI, so this is once per track per daemon.
+	// Key first, then the batch. The first fragment's samples carry the
+	// public prefetch description; the daemon fetches that key like any
+	// other, so every fragment rides this path.
+	fprintf(stderr, "door: fairplay %s %.60s\n", adam_id, key_uri);
 	if (!fairplay_prepare(adam_id, key_uri, error, error_size)) {
 		return false;
 	}
@@ -805,8 +806,12 @@ static bool relay_batch_locked(const uint8_t *payload, size_t len, uint8_t **res
 		free(out);
 		return false;
 	}
+	// The daemon's body leads with its own status byte; the WV2D reply
+	// speaks only the batch payload. Shift it away in place -- the caller
+	// frees the same pointer it is handed.
+	memmove(out, out + 1, out_len - 1);
 	*resp = out;
-	*resp_len = out_len;
+	*resp_len = out_len - 1;
 	return true;
 }
 
@@ -828,6 +833,8 @@ static void serve_client(int fd) {
 		if (memcmp(head, "WV2D", 4) != 0) {
 			return;
 		}
+		fprintf(stderr, "door: frame kind=%u len=%u\n",
+				(unsigned)((head[6] << 8) | head[7]), (unsigned)be32_get(head + 12));
 		uint16_t kind = (uint16_t)((head[6] << 8) | head[7]);
 		uint32_t id = be32_get(head + 8);
 		size_t plen = be32_get(head + 12);
@@ -896,9 +903,11 @@ static void *listener_main(void *arg) {
 		}
 		// Only the player itself talks to us.
 		if (ntohl(peer.sin_addr.s_addr) != INADDR_LOOPBACK) {
+			fprintf(stderr, "door: refusing non-loopback peer\n");
 			close(fd);
 			continue;
 		}
+		fprintf(stderr, "door: accepted\n");
 		pthread_mutex_lock(&s_local.lock);
 		s_local.auth.used_ms = now_ms();
 		pthread_mutex_unlock(&s_local.lock);
@@ -948,6 +957,8 @@ bool amplocal_init(void) {
 		return false;
 	}
 	s_local.listen_fd = fd;
+	fprintf(stderr, "door: listening on 127.0.0.1:%u\n",
+			(unsigned)ntohs(addr.sin_port));
 	s_local.dec.used_ms = now_ms();
 	s_local.auth.used_ms = now_ms();
 	pthread_mutex_unlock(&s_local.lock);
@@ -992,6 +1003,37 @@ void amplocal_tick(void) {
 		channel_kill_locked(&s_local.auth);
 	}
 	pthread_mutex_unlock(&s_local.lock);
+}
+
+bool amplocal_report_play(const char *adam_id, char *error, size_t error_size) {
+	if (!adam_id || !adam_id[0]) {
+		snprintf(error, error_size, "amp_bad_adam_id");
+		return false;
+	}
+	size_t adam_len = strlen(adam_id);
+	uint8_t *payload = malloc(2 + adam_len);
+	if (!payload) {
+		snprintf(error, error_size, "amp_out_of_memory");
+		return false;
+	}
+	payload[0] = (uint8_t)(adam_len >> 8);
+	payload[1] = (uint8_t)adam_len;
+	memcpy(payload + 2, adam_id, adam_len);
+
+	pthread_mutex_lock(&s_local.auth_io);
+	uint8_t *resp = NULL;
+	size_t resp_len = 0;
+	bool ok = false;
+	bool sent = daemon_round_trip(&s_local.auth, 17 /* OpPlayActivity */, payload,
+								  2 + adam_len, &resp, &resp_len, &ok, 120000, error,
+								  error_size);
+	if (sent && !ok && resp_len > 1) {
+		snprintf(error, error_size, "%.*s", (int)(resp_len - 1), (const char *)resp + 1);
+	}
+	free(payload);
+	free(resp);
+	pthread_mutex_unlock(&s_local.auth_io);
+	return sent && ok;
 }
 
 void amplocal_shutdown(void) {
