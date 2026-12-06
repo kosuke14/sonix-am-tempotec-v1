@@ -98,6 +98,11 @@ def fix(text: str) -> str:
     # The general case: a store whose source value no longer exists (the
     # dropped instruction was its only producer). Run AFTER the numbering
     # pass and repeat until stable, collecting the dead def-use chains.
+    # Stores into an inttoptr'd constant and stores whose source the
+    # dropped instructions used to define.
+    text = re.sub(r"^\s*store i32 %v[0-9]+, ptr inttoptr \(i32 [0-9]+ to ptr\), align \d+\n",
+                  "", text, flags=re.M)
+
     def drop_undefined_uses(t):
         # The numbering is per-function: v<N> in one function has nothing to
         # do with v<N> in another, so the defined/used walk is scoped to each
@@ -127,11 +132,11 @@ def fix(text: str) -> str:
                 defined.add(m.group(1))
                 body.append(line)
                 continue
-            m = re.match(r"^  (store i32 )(%v[0-9]+)(, )(%v[0-9]+)(,.*)$", line)
+            m = re.match(r"^  (store i32 )(%v[0-9]+)(, )(?:ptr )?(%v[0-9]+)(,.*)$", line)
             if m and (m.group(2) not in defined or m.group(4) not in defined):
                 continue  # a store of/into a value this function never defined
-            m = re.match(r"^  (\w+ i[0-9]+ )(%v[0-9]+)(, .*)$", line)
-            if m and m.group(2) not in defined:
+            m = re.match(r"^  %\w+ = load [\w]+, (?:ptr )?(%v[0-9]+), ", line)
+            if m and m.group(1) not in defined:
                 continue  # a load from a pointer this function never defined
             body.append(line)
         flush_body()
