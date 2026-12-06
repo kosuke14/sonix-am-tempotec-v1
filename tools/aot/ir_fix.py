@@ -122,6 +122,98 @@ def fix(text: str) -> str:
         text, dropped = drop_undefined_uses(text)
         if not dropped:
             break
+    # The dead-use fixpoint, run after the scoped walk: an instruction that
+    # names a value the function never defines is dead, and dropping it can
+    # kill more. The defined set is collected per function first (forward
+    # references are legal SSA), then the users of the undefined go.
+    def drop_dead_use_lines(t):
+        lines_out = []
+        i = 0
+        n_lines = len(t.splitlines())
+        lines_in = t.splitlines()
+        while i < n_lines:
+            line = lines_in[i]
+            if not line.startswith("define "):
+                lines_out.append(line)
+                i += 1
+                continue
+            j = i + 1
+            while j < n_lines and not lines_in[j].startswith("}"):
+                j += 1
+            body = lines_in[i:j + 1]
+            defined = set()
+            for bl in body:
+                m = re.match(r"^  ((?:%v[0-9]+|%sext_[0-9]+)) =", bl)
+                if m:
+                    defined.add(m.group(1))
+            blocks_defined = set()
+            for bl in body:
+                m = re.match(r"^(b[0-9]+):", bl)
+                if m:
+                    blocks_defined.add(m.group(1))
+            kept = []
+            bi = 0
+            while bi < len(body):
+                bl = body[bi]
+                m = re.match(r"^  (%v[0-9]+) =", bl)
+                if m:
+                    own = m.group(1)
+                    refs = set(re.findall(r"(?:ptr )?(%v[0-9]+)", bl))
+                    refs.discard(own)
+                    if refs and any(r not in defined for r in refs):
+                        dropped_now[0] += 1
+                        bi += 1
+                        continue
+                    kept.append(bl)
+                    bi += 1
+                    continue
+                m = re.match(r"^\s*br i1 (%v[0-9]+), label %(b[0-9]+), label %(b[0-9]+)$", bl)
+                if m:
+                    if m.group(2) not in blocks_defined and m.group(3) in blocks_defined:
+                        kept.append("  br label %%%s" % m.group(3))
+                    elif m.group(3) not in blocks_defined and m.group(2) in blocks_defined:
+                        kept.append("  br label %%%s" % m.group(2))
+                    else:
+                        kept.append("  br label %ec3_dropped")
+                    bi += 1
+                    continue
+                m = re.match(r"^\s*br label %(b[0-9]+)$", bl)
+                if m:
+                    if m.group(1) not in blocks_defined:
+                        kept.append("  br label %ec3_dropped")
+                    else:
+                        kept.append(bl)
+                    bi += 1
+                    continue
+                if " phi " in bl:
+                    # A phi and its continuation lines: keep the entries whose
+                    # predecessor block exists.
+                    indent = bl[: len(bl) - len(bl.lstrip())]
+                    head_part = bl.split("[", 1)[0].strip()
+                    entries = re.findall(r"\[ ([^,\]]+), %(b[0-9]+) \]", bl)
+                    k = bi + 1
+                    while k < len(body) and re.match(r"^\s*\[ [^,\]]+, %(b[0-9]+) \]", body[k]):
+                        entries += re.findall(r"\[ ([^,\]]+), %(b[0-9]+) \]", body[k])
+                        k += 1
+                    good = [(v, b) for v, b in entries if b in blocks_defined]
+                    if good:
+                        kept.append(indent + head_part + " " +
+                                    ", ".join("[ %s, %%%s ]" % (v, b) for v, b in good))
+                    else:
+                        dropped_now[0] += 1
+                    bi = k
+                    continue
+                kept.append(bl)
+                bi += 1
+            lines_out.extend(kept)
+            i = j + 1
+        return "\n".join(lines_out)
+
+    dropped_now = [1]
+    while dropped_now[0]:
+        dropped_now[0] = 0
+        text = drop_dead_use_lines(text)
+
     # The raiser's operand types do not always line up: insert a real sext
     # instruction before the consumer (inline casts are constants-only).
     sext_id = [0]
