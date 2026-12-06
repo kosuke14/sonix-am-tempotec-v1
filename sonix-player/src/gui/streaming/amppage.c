@@ -149,7 +149,6 @@ static lv_obj_t *library_screen;
 static bool session_signed_in;  // the account row, refreshed from /me
 static char session_apple_id[128];
 
-static bool configured(void);
 
 static void free_result(result_t *result) {
 	if (result) {
@@ -554,12 +553,6 @@ static void draft_load(void) {
 	}
 }
 
-static bool configured(void) {
-	// The card, not the last job's snapshot: a fresh start has run no job
-	// yet, and a sign-out lands between jobs.
-	return ampguest_present();
-}
-
 // The row's value label mirrors the fetch: percentage while it runs, the
 // ready note or the invitation otherwise.
 static void guest_refresh(void) {
@@ -710,8 +703,9 @@ static void accept_cb(lv_event_t *e) {
 	}
 	if (entering_2fa) {
 		// The code goes straight into the sign-in job; nothing about it stays.
+		// The field's own limit is six digits; the precision says so too.
 		char code[8];
-		snprintf(code, sizeof(code), "%s", value);
+		snprintf(code, sizeof(code), "%.6s", value);
 		entering_2fa = false;
 		lv_textarea_set_accepted_chars(edit_field, NULL);
 		lv_textarea_set_max_length(edit_field, 0);

@@ -268,7 +268,11 @@ static bool daemon_spawn_locked(amp_channel_t *ch, bool auth_mode) {
 			 auth_mode ? "auth" : "decrypt");
 	int log_fd = open(log_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
 	// Read before fork: config takes a lock the child must never touch.
-	int debug = (int)config_get_int("applemusic", "translate_debug", 1);
+	// Strace and the page dump are a diagnostic costume and cost real memory
+	// and card I/O; the device runs them only when asked for by name. The
+	// default was 1 once -- which is why every fresh install booted the
+	// engine in its heaviest clothes and died quietly at 17 MB free.
+	int debug = (int)config_get_int("applemusic", "translate_debug", 0);
 	if (log_fd >= 0) {
 		char stamp[20];
 		time_t now = time(NULL);
