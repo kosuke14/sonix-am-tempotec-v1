@@ -1,5 +1,6 @@
 #include "amppage.h"
 
+#include "src/gui/board_profile.h"
 #include "src/gui/fonts/fonts.h"
 #include "src/gui/nowplaying/player.h"
 #include "src/gui/shell/icons.h"
@@ -9,6 +10,7 @@
 #include "src/gui/shell/switcher.h"
 #include "src/gui/shell/theme.h"
 #include "src/gui/shell/toast.h"
+#include "src/gui/streaming/qobuzart.h"
 #include "src/system/audio/audio.h"
 #include "src/system/core/config.h"
 #include "src/system/core/json.h"
@@ -26,6 +28,7 @@
 #include "src/system/net/http.h"
 
 #include <fcntl.h>
+#include <malloc.h>
 #include <pthread.h>
 #include <sys/statvfs.h>
 #include <stdint.h>
@@ -920,6 +923,237 @@ static void open_2fa_box(void) {
 
 static void rebuild_list(void);
 
+// ---------------------------------------------------------------------------
+// the list rows: cards in the other streaming pages' shape, covers included
+// ---------------------------------------------------------------------------
+
+// Side of a row thumbnail, in pixels: the V1's 240 px panel keeps the rows
+// tight, the wide boards let them breathe.
+#define AMP_ROW_THUMB bp_pick(40, 60)
+
+// Row cover art. The loader has twelve slots and a list holds AMP_PAGE rows,
+// so the slots are a pool serving the visible rows, moving as the list
+// scrolls -- qobuzpage's shape, fed from ampapi's artwork templates. Covers
+// land in .local/applemusic-cache and survive the page.
+static lv_obj_t *row_thumbs[AMP_PAGE];
+static char row_cover_url[AMP_PAGE][QOBUZART_URL_MAX];
+static cover_image_t row_images[AMP_PAGE];
+static bool row_has_image[AMP_PAGE];
+
+// This row already asked for its cover and did not get one: dead URL, image
+// that fails to decode, host that does not answer. The reload pass restarts
+// every time a slot frees up, so without this one broken row would be asked
+// for forever and keep a slot from the rows that can be served.
+static bool row_art_failed[AMP_PAGE];
+
+// The token that claims the cover slots: only its address matters, never its
+// value. See qobuzart.h.
+static const char amp_art_owner;
+
+// Which row occupies each slot right now, -1 = free.
+static int slot_owner[QOBUZART_SLOTS];
+
+// The timer that collects covers as they arrive. It lives exactly as long as
+// the requests do: started when a slot is taken (art_wake()) and pausing
+// itself when the last one frees up, so it costs nothing when no art is in
+// flight.
+static lv_timer_t *art_timer;
+static lv_timer_t *art_drop_timer;
+
+static bool art_any_pending(void) {
+	for (int i = 0; i < QOBUZART_SLOTS; i++) {
+		if (slot_owner[i] >= 0) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void art_wake(void) {
+	if (art_timer) {
+		lv_timer_resume(art_timer);
+	}
+}
+
+static void art_release_slot(int slot) {
+	if (slot < 0 || slot >= QOBUZART_SLOTS) {
+		return;
+	}
+	qobuzart_release(&amp_art_owner, slot);
+	slot_owner[slot] = -1;
+}
+
+static void art_request_visible(void);
+
+// Finished thumbnails are collected here periodically: the thread works, the
+// list draws, and whatever is ready shows up on the next pass.
+static void art_poll_cb(lv_timer_t *timer) {
+	bool freed = false;
+	if (!art_any_pending()) {
+		lv_timer_pause(timer); // nothing in flight: art_wake() restarts it
+		return;
+	}
+
+	for (int slot = 0; slot < QOBUZART_SLOTS; slot++) {
+		int row = slot_owner[slot];
+		if (row < 0 || row >= AMP_PAGE || !row_thumbs[row]) {
+			continue;
+		}
+		cover_image_t image;
+		bool finished = false;
+		if (!qobuzart_take(&amp_art_owner, slot, &image, &finished)) {
+			if (finished) {
+				row_art_failed[row] = true; // failed: never requested again
+				freed = true;
+				slot_owner[slot] = -1; // nothing to show: the slot goes back
+			}
+			continue;
+		}
+
+		cover_free(&row_images[row]);
+		row_images[row] = image;
+		row_has_image[row] = true;
+		// The grey note placeholder was recoloured by the theme: a real cover
+		// must keep its own colours, otherwise it turns into a flat square.
+		lv_obj_remove_style(row_thumbs[row], &theme_style_icon, 0);
+		lv_obj_set_style_image_recolor_opa(row_thumbs[row], LV_OPA_TRANSP, 0);
+		lv_obj_set_style_radius(row_thumbs[row], 6, 0);
+		lv_obj_set_style_clip_corner(row_thumbs[row], true, 0);
+		lv_image_set_src(row_thumbs[row], &row_images[row].dsc);
+
+		// Served: the slot goes back to the pool for the next row.
+		slot_owner[slot] = -1;
+		freed = true;
+	}
+
+	// A slot that just freed up must be handed out immediately: the rows
+	// beyond the first screenful would otherwise wait for the next scroll.
+	if (freed) {
+		art_request_visible();
+	}
+}
+
+// Requests covers for the visible rows, plus some margin above and below so
+// slow scrolling finds them already there. Called on fill and on every scroll.
+static void art_request_visible(void) {
+	if (!list_container) {
+		return;
+	}
+	lv_area_t view;
+	lv_obj_get_coords(list_container, &view);
+	int margin = lv_area_get_height(&view) / 2;
+
+	for (int row = 0; row < shown_count && row < AMP_PAGE; row++) {
+		if (!row_thumbs[row] || row_has_image[row] || row_art_failed[row] ||
+			!row_cover_url[row][0]) {
+			continue;
+		}
+		lv_area_t r;
+		lv_obj_get_coords(row_thumbs[row], &r);
+		if (r.y2 < view.y1 - margin || r.y1 > view.y2 + margin) {
+			continue; // too far off screen to be worth a request
+		}
+
+		bool queued = false;
+		for (int slot = 0; slot < QOBUZART_SLOTS && !queued; slot++) {
+			queued = slot_owner[slot] == row;
+		}
+		if (queued) {
+			continue;
+		}
+
+		int free_slot = -1;
+		for (int slot = 0; slot < QOBUZART_SLOTS && free_slot < 0; slot++) {
+			if (slot_owner[slot] < 0) {
+				free_slot = slot;
+			}
+		}
+		if (free_slot < 0) {
+			return; // all busy: the rest on the next pass
+		}
+
+		slot_owner[free_slot] = row;
+		art_wake();
+		qobuzart_request(&amp_art_owner, "applemusic-cache", free_slot, row_cover_url[row],
+						 AMP_ROW_THUMB);
+	}
+}
+
+static void list_scrolled_cb(lv_event_t *e) {
+	(void)e;
+	art_request_visible();
+}
+
+static void art_forget_rows(void);
+
+// Gives the pictures back: slots released, images freed, the rows that still
+// exist set back to their grey notes. The row widgets survive this -- only
+// their sources go.
+static void art_drop_pictures(void) {
+	for (int slot = 0; slot < QOBUZART_SLOTS; slot++) {
+		art_release_slot(slot);
+	}
+	for (int row = 0; row < AMP_PAGE; row++) {
+		if (row_thumbs[row] && row_has_image[row]) {
+			lv_image_set_src(row_thumbs[row], &icon_music_note);
+			lv_obj_add_style(row_thumbs[row], &theme_style_icon, 0);
+			lv_obj_set_style_image_recolor_opa(row_thumbs[row], LV_OPA_COVER, 0);
+			lv_obj_set_style_clip_corner(row_thumbs[row], false, 0);
+			lv_obj_set_style_radius(row_thumbs[row], 0, 0);
+		}
+		row_has_image[row] = false;
+		cover_free(&row_images[row]);
+	}
+}
+
+// The full reset, for a list that is being rebuilt: the widgets go with the
+// container, so the bookkeeping follows them out.
+static void art_forget_rows(void) {
+	art_drop_pictures();
+	for (int row = 0; row < AMP_PAGE; row++) {
+		row_thumbs[row] = NULL;
+		row_cover_url[row][0] = '\0';
+		row_art_failed[row] = false;
+	}
+}
+
+// Pictures are given back a while after the list page is left -- not the
+// moment it is left: tapping a row plays and coming straight back is the
+// ordinary way to use this page, and freeing on the way out would re-read and
+// re-decode a dozen pictures every time something is played.
+#define ART_DROP_DELAY_MS 20000
+
+static void art_drop_cb(lv_timer_t *timer) {
+	lv_timer_pause(timer);
+	art_drop_pictures();
+	// And back to the kernel, not merely back to the arena: the thumbnails
+	// come out of the heap, and freeing them alone leaves the arena holding
+	// the space.
+	malloc_trim(0);
+}
+
+static void list_loaded_cb(lv_event_t *e) {
+	(void)e;
+	if (art_drop_timer) {
+		lv_timer_pause(art_drop_timer); // back before the wait ran out
+	}
+	if (!list_container) {
+		return; // the screen exists before the page inside it does
+	}
+	// Whatever was given back while the page was away is asked for again.
+	art_wake();
+	lv_obj_update_layout(list_container);
+	art_request_visible();
+}
+
+static void list_unloaded_cb(lv_event_t *e) {
+	(void)e;
+	if (art_drop_timer) {
+		lv_timer_reset(art_drop_timer);
+		lv_timer_resume(art_drop_timer);
+	}
+}
+
 // The list screen starts over for a view: the rows go, the busy title goes
 // up. The caller submits the job.
 static void list_clear(list_view_t view) {
@@ -927,6 +1161,7 @@ static void list_clear(list_view_t view) {
 	shown = NULL;
 	shown_count = 0;
 	view_kind = view;
+	art_forget_rows();
 	lv_obj_clean(list_container);
 	lv_obj_scroll_to_y(list_container, 0, LV_ANIM_OFF);
 	lv_label_set_text(list_title, tr("applemusic_searching"));
@@ -1141,7 +1376,128 @@ static void back_cb(lv_event_t *e) {
 	}
 }
 
+// One list row, the streaming pages' card: title over detail, the artwork
+// where the catalog supplies a template and the kind's icon where it does
+// not. The two labels form a flex column with a declared gap, each exactly
+// one line high, so the ellipsis is the only outcome for over-long text.
+// Returns the row; the thumbnail widget (when a cover was asked for) is
+// remembered for the art pipeline.
+static lv_obj_t *make_list_row(const char *title_txt, const char *sub_txt,
+							   const lv_image_dsc_t *icon_src, theme_semantic_t tone,
+							   const char *cover_url, bool with_chevron, lv_event_cb_t click_cb,
+							   int index) {
+	bool compact = bp_is_tempotec_v1();
+	bool flat = compact && theme_uses_function_glyphs();
+
+	lv_obj_t *row = lv_btn_create(list_container);
+	lv_obj_set_width(row, lv_pct(100));
+	lv_obj_set_height(row, LV_SIZE_CONTENT);
+	lv_obj_set_style_min_height(row, (sub_txt && sub_txt[0]) ? (compact ? 54 : 84) : (compact ? 44 : 72),
+								0);
+	lv_obj_add_style(row, &theme_style_card, 0);
+	lv_obj_add_style(row, &theme_style_card_pressed, LV_STATE_PRESSED);
+	if (flat) {
+		lv_obj_set_style_bg_opa(row, LV_OPA_TRANSP, 0);
+		lv_obj_set_style_border_width(row, 0, 0);
+		lv_obj_set_style_radius(row, 8, 0);
+	}
+	lv_obj_set_style_pad_left(row, compact ? 8 : 18, 0);
+	lv_obj_set_style_pad_right(row, compact ? 8 : 18, 0);
+	lv_obj_set_style_pad_top(row, compact ? 5 : 12, 0);
+	lv_obj_set_style_pad_bottom(row, compact ? 5 : 12, 0);
+	lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+	lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+	lv_obj_set_style_pad_column(row, compact ? 8 : 14, 0);
+	lv_obj_set_user_data(row, (void *)(intptr_t)index);
+	lv_obj_set_scrollable(row, false);
+	// Gestures (back, and pulling in the player sheet) often start on a row,
+	// and a button keeps the press to itself: without this neither drag works
+	// on these lists.
+	lv_obj_set_event_bubble(row, true);
+
+	// The cover, where there is a URL for one. It starts as the grey note and
+	// becomes the real image once the thread has downloaded it: the list is
+	// readable immediately, without waiting for the network.
+	if (cover_url && cover_url[0]) {
+		lv_obj_t *ic = lv_image_create(row);
+		int sz = AMP_ROW_THUMB;
+		lv_obj_set_size(ic, sz, sz);
+		lv_image_set_inner_align(ic, LV_IMAGE_ALIGN_CENTER);
+		// The placeholder is always the grey note: the drop resets to it, and
+		// a real cover must keep its own colours once it arrives.
+		lv_image_set_src(ic, &icon_music_note);
+		lv_obj_add_style(ic, &theme_style_icon, 0);
+		lv_obj_set_style_image_recolor(ic, theme_semantic_color(tone), 0);
+		lv_obj_set_style_image_recolor_opa(ic, LV_OPA_COVER, 0);
+		lv_obj_set_event_bubble(ic, true);
+		row_thumbs[index] = ic;
+		snprintf(row_cover_url[index], sizeof(row_cover_url[0]), "%s", cover_url);
+	} else if (icon_src) {
+		lv_obj_t *ic = lv_image_create(row);
+		int sz = compact ? 20 : 28;
+		int max_side = LV_MAX((int)icon_src->header.w, (int)icon_src->header.h);
+		if (max_side > 0) {
+			lv_obj_set_size(ic, sz, sz);
+			lv_image_set_inner_align(ic, LV_IMAGE_ALIGN_CENTER);
+			lv_image_set_scale(ic, (uint32_t)(LV_SCALE_NONE * sz / max_side));
+		}
+		lv_obj_set_style_image_recolor(ic, theme_semantic_color(tone), 0);
+		lv_obj_set_style_image_recolor_opa(ic, LV_OPA_COVER, 0);
+	}
+
+	lv_obj_t *col = lv_obj_create(row);
+	lv_obj_remove_style_all(col);
+	lv_obj_set_flex_grow(col, 1);
+	lv_obj_set_width(col, 0);
+	lv_obj_set_height(col, LV_SIZE_CONTENT);
+	lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
+	lv_obj_set_style_pad_row(col, 2, 0);
+	lv_obj_set_clickable(col, false);
+
+	lv_obj_t *lbl = lv_label_create(col);
+	lv_label_set_text(lbl, title_txt ? title_txt : "");
+	lv_obj_set_width(lbl, lv_pct(100));
+	lv_label_set_long_mode(lbl, LV_LABEL_LONG_DOT);
+	lv_obj_set_style_max_height(lbl, lv_font_get_line_height(compact ? &font_ui_18 : &font_ui_24) * 2,
+								0);
+	lv_obj_set_style_text_font(lbl, compact ? &font_ui_18 : &font_ui_24, 0);
+	lv_obj_add_style(lbl, &theme_style_text, 0);
+
+	if (sub_txt && sub_txt[0]) {
+		lv_obj_t *sub = lv_label_create(col);
+		lv_label_set_text(sub, sub_txt);
+		lv_obj_set_width(sub, lv_pct(100));
+		lv_label_set_long_mode(sub, LV_LABEL_LONG_DOT);
+		lv_obj_set_style_text_font(sub, compact ? &font_ui_14 : &font_ui_18, 0);
+		lv_obj_add_style(sub, &theme_style_text_dim, 0);
+	}
+
+	if (with_chevron) {
+		lv_obj_t *chev = lv_image_create(row);
+		lv_image_set_src(chev, &icon_chevron_right);
+		lv_obj_set_style_image_recolor(chev, theme()->text_secondary, 0);
+		lv_obj_set_style_image_recolor_opa(chev, LV_OPA_COVER, 0);
+	}
+
+	if (click_cb) {
+		lv_obj_add_event_cb(row, click_cb, LV_EVENT_SHORT_CLICKED, (void *)(intptr_t)index);
+	}
+	return row;
+}
+
+// The artwork URL at the row thumbnail's size: the catalog's template carries
+// {w}x{h}; library entries may carry none at all.
+static void row_art_url(const ampapi_song_t *song, char *out, size_t size) {
+	if (!song->artwork[0]) {
+		out[0] = '\0';
+		return;
+	}
+	ampapi_artwork_url(song->artwork, AMP_ROW_THUMB, out, size);
+}
+
 static void rebuild_list(void) {
+	art_forget_rows();
+	lv_obj_clean(list_container);
 	lv_obj_clean(list_container);
 	lv_obj_scroll_to_y(list_container, 0, LV_ANIM_OFF);
 	// The header: the four kind pills under a search, the back row
@@ -1172,20 +1528,15 @@ static void rebuild_list(void) {
 	const lv_image_dsc_t *icon;
 	theme_semantic_t tone;
 	kind_row_look(look, &icon, &tone);
+	bool chevron = view_kind != VIEW_SEARCH_SONGS && view_kind != VIEW_LIBRARY_SONGS &&
+				   view_kind != VIEW_ALBUM_TRACKS && view_kind != VIEW_PLAYLIST_TRACKS;
 	for (int i = 0; i < shown_count; i++) {
-		lv_obj_t *row = settingsrow_add(list_container, "", NULL, row_cb, (void *)(intptr_t)i);
-		char text[512];
+		char art[QOBUZART_URL_MAX];
+		row_art_url(&shown[i], art, sizeof(art));
 		const char *sub = shown[i].artist[0] ? shown[i].artist : shown[i].album;
-		if (sub[0]) {
-			snprintf(text, sizeof(text), "%s\n%s", shown[i].title, sub);
-			lv_label_set_text(settingsrow_name_label(row), text); // data, not a key
-			settingsrow_name_lines(row, 2);
-		} else {
-			lv_label_set_text(settingsrow_name_label(row), shown[i].title);
-			settingsrow_name_lines(row, 1);
-		}
-		settingsrow_add_icon(row, icon, tone);
+		make_list_row(shown[i].title, sub, icon, tone, art, chevron, row_cb, i);
 	}
+	art_request_visible();
 }
 
 static lv_obj_t *screen(void) {
@@ -1231,15 +1582,96 @@ void amppage_init(gui_config_t *cfg) {
 	device_state_add_prepare_cb(ampstream_prepare);
 	streamturn_register_abandon(ampstream_cancel);
 	ampitunes_set_root(storage_sd_root());
+	qobuzart_set_root(storage_sd_root()); // list covers, cached on the card
+	art_timer = lv_timer_create(art_poll_cb, 200, NULL);
+	lv_timer_pause(art_timer); // art_wake() starts it when a slot is taken
+	art_drop_timer = lv_timer_create(art_drop_cb, ART_DROP_DELAY_MS, NULL);
+	lv_timer_pause(art_drop_timer);
 
 	amp_screen = screen();
 	lv_obj_t *home = settingsrow_page(amp_screen, cfg, "applemusic");
-	lv_obj_t *row = settingsrow_add(home, "amp_wrapper_settings", NULL, open_settings_cb, NULL);
-	settingsrow_add_icon(row, &icon_music_settings, THEME_SEMANTIC_BLUE);
-	row = settingsrow_action(home, "applemusic_search", search_cb, NULL);
-	settingsrow_add_icon(row, &icon_search, THEME_SEMANTIC_GREEN);
-	row = settingsrow_action(home, "applemusic_library", open_library_cb, NULL);
-	settingsrow_add_icon(row, &icon_list_music, THEME_SEMANTIC_PURPLE);
+	// The home is the official app's: two big tiles -- search and the
+	// library -- and the settings card under them. The tiles borrow the
+	// genre grid's geometry: two across, square-ish, icon over caption.
+	lv_obj_set_flex_flow(home, LV_FLEX_FLOW_ROW_WRAP);
+	lv_obj_set_flex_align(home, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_START);
+	lv_obj_set_style_pad_column(home, 4, 0);
+	lv_obj_set_style_pad_row(home, 4, 0);
+	lv_coord_t content_w = (lv_coord_t)(cfg->screen_width - 2 * cfg->padding);
+	struct {
+		const char *key;
+		const lv_image_dsc_t *icon;
+		theme_semantic_t tone;
+		lv_event_cb_t cb;
+	} tiles[] = {
+		{"applemusic_search", &icon_search, THEME_SEMANTIC_GREEN, search_cb},
+		{"applemusic_library", &icon_list_music, THEME_SEMANTIC_PURPLE, open_library_cb},
+	};
+	int tile_w = (int)content_w > 4 ? ((int)content_w - 4) / 2 : 1;
+	for (size_t i = 0; i < sizeof(tiles) / sizeof(tiles[0]); i++) {
+		lv_obj_t *tile = lv_btn_create(home);
+		lv_obj_set_size(tile, tile_w, bp_pick(74, 150));
+		lv_obj_add_style(tile, &theme_style_card, 0);
+		lv_obj_add_style(tile, &theme_style_card_pressed, LV_STATE_PRESSED);
+		lv_obj_set_style_radius(tile, bp_tile_radius(), 0);
+		lv_obj_set_style_border_width(tile, 0, 0);
+		lv_obj_set_style_shadow_width(tile, 0, 0);
+		lv_obj_set_style_pad_all(tile, bp_pick(4, 12), 0);
+		lv_obj_set_style_pad_row(tile, bp_pick(2, 8), 0);
+		lv_obj_set_scrollable(tile, false);
+		lv_obj_set_event_bubble(tile, true);
+		lv_obj_set_flex_flow(tile, LV_FLEX_FLOW_COLUMN);
+		lv_obj_set_flex_align(tile, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+		lv_obj_add_event_cb(tile, tiles[i].cb, LV_EVENT_SHORT_CLICKED, NULL);
+
+		lv_obj_t *icon = lv_image_create(tile);
+		lv_image_set_src(icon, tiles[i].icon);
+		lv_obj_set_size(icon, 32, 32);
+		lv_image_set_inner_align(icon, LV_IMAGE_ALIGN_CENTER);
+		lv_obj_add_style(icon, &theme_style_icon, 0);
+		lv_obj_set_style_image_recolor(icon, theme_semantic_color(tiles[i].tone), 0);
+		lv_obj_set_style_image_recolor_opa(icon, LV_OPA_COVER, 0);
+		lv_obj_set_event_bubble(icon, true);
+
+		lv_obj_t *label = lv_label_create(tile);
+		lv_label_set_text(label, tr(tiles[i].key));
+		lv_label_set_long_mode(label, LV_LABEL_LONG_DOT);
+		lv_obj_set_width(label, lv_pct(100));
+		int label_height = 2 * lv_font_get_line_height(&font_ui_14);
+		int available = bp_pick(32, 70);
+		lv_obj_set_height(label, label_height < available ? label_height : available);
+		lv_obj_add_style(label, &theme_style_text, 0);
+		lv_obj_set_style_text_font(label, &font_ui_14, 0);
+		lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, 0);
+		lv_obj_set_event_bubble(label, true);
+	}
+	lv_obj_t *row = lv_btn_create(home);
+	lv_obj_set_size(row, lv_pct(100), bp_pick(44, 72));
+	lv_obj_add_style(row, &theme_style_card, 0);
+	lv_obj_add_style(row, &theme_style_card_pressed, LV_STATE_PRESSED);
+	lv_obj_set_style_pad_hor(row, bp_pick(10, 18), 0);
+	lv_obj_set_scrollable(row, false);
+	lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+	lv_obj_set_flex_align(row, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+	lv_obj_set_style_pad_column(row, bp_pick(8, 14), 0);
+	lv_obj_add_event_cb(row, open_settings_cb, LV_EVENT_SHORT_CLICKED, NULL);
+	lv_obj_t *set_ic = lv_image_create(row);
+	lv_image_set_src(set_ic, &icon_music_settings);
+	lv_obj_set_size(set_ic, bp_pick(20, 28), bp_pick(20, 28));
+	lv_image_set_inner_align(set_ic, LV_IMAGE_ALIGN_CENTER);
+	lv_obj_set_style_image_recolor(set_ic, theme_semantic_color(THEME_SEMANTIC_BLUE), 0);
+	lv_obj_set_style_image_recolor_opa(set_ic, LV_OPA_COVER, 0);
+	lv_obj_t *set_lbl = lv_label_create(row);
+	lv_label_set_text(set_lbl, tr("amp_wrapper_settings"));
+	lv_label_set_long_mode(set_lbl, LV_LABEL_LONG_DOT);
+	lv_obj_set_flex_grow(set_lbl, 1);
+	lv_obj_set_width(set_lbl, 0);
+	lv_obj_set_style_text_font(set_lbl, bp_is_tempotec_v1() ? &font_ui_18 : &font_ui_24, 0);
+	lv_obj_add_style(set_lbl, &theme_style_text, 0);
+	lv_obj_t *chev = lv_image_create(row);
+	lv_image_set_src(chev, &icon_chevron_right);
+	lv_obj_set_style_image_recolor(chev, theme()->text_secondary, 0);
+	lv_obj_set_style_image_recolor_opa(chev, LV_OPA_COVER, 0);
 	player_sheet_attach_drag(home, true);
 
 	// The settings page, in two states the refresh switches between: the
@@ -1320,6 +1752,12 @@ void amppage_init(gui_config_t *cfg) {
 	list_container = settingsrow_page(list_screen, cfg, "applemusic");
 	list_title = settingsrow_page_title(list_screen);
 	player_sheet_attach_drag(list_container, true);
+	// Covers arrive while the list is on screen and are given back a while
+	// after it is left -- the drop delay keeps a tap-and-return from
+	// re-decoding a dozen pictures.
+	lv_obj_add_event_cb(list_container, list_scrolled_cb, LV_EVENT_SCROLL, NULL);
+	lv_obj_add_event_cb(list_screen, list_loaded_cb, LV_EVENT_SCREEN_LOADED, NULL);
+	lv_obj_add_event_cb(list_screen, list_unloaded_cb, LV_EVENT_SCREEN_UNLOADED, NULL);
 
 	// The library screen: one row per kind, each opening the account's own
 	// list on the shared list screen.
@@ -1327,13 +1765,53 @@ void amppage_init(gui_config_t *cfg) {
 	lv_obj_t *lib = settingsrow_page(library_screen, cfg, "applemusic_library");
 	player_sheet_attach_drag(lib, true);
 	for (int i = 0; i < 4; i++) {
-		lv_obj_t *kind_row = settingsrow_action(lib, view_kind_key(VIEW_LIBRARY_SONGS + i),
-												open_library_kind_cb,
-												(void *)(intptr_t)i);
 		const lv_image_dsc_t *icon;
 		theme_semantic_t tone;
 		kind_row_look(i, &icon, &tone);
-		settingsrow_add_icon(kind_row, icon, tone);
+		// The library's four kinds as cards, the list's shape already: the
+		// kind's icon, the kind's name, and a chevron for the list it opens.
+		lv_obj_t *card = lv_btn_create(lib);
+		lv_obj_set_width(card, lv_pct(100));
+		lv_obj_set_height(card, LV_SIZE_CONTENT);
+		lv_obj_set_style_min_height(card, bp_is_tempotec_v1() ? 44 : 72, 0);
+		lv_obj_add_style(card, &theme_style_card, 0);
+		lv_obj_add_style(card, &theme_style_card_pressed, LV_STATE_PRESSED);
+		if (bp_is_tempotec_v1() && theme_uses_function_glyphs()) {
+			lv_obj_set_style_bg_opa(card, LV_OPA_TRANSP, 0);
+			lv_obj_set_style_border_width(card, 0, 0);
+			lv_obj_set_style_radius(card, 8, 0);
+		}
+		lv_obj_set_style_pad_left(card, bp_is_tempotec_v1() ? 10 : 18, 0);
+		lv_obj_set_style_pad_right(card, bp_is_tempotec_v1() ? 10 : 18, 0);
+		lv_obj_set_style_pad_ver(card, bp_is_tempotec_v1() ? 6 : 12, 0);
+		lv_obj_set_flex_flow(card, LV_FLEX_FLOW_ROW);
+		lv_obj_set_flex_align(card, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+		lv_obj_set_style_pad_column(card, bp_is_tempotec_v1() ? 8 : 14, 0);
+		lv_obj_set_scrollable(card, false);
+		lv_obj_set_event_bubble(card, true);
+		lv_obj_add_event_cb(card, open_library_kind_cb, LV_EVENT_SHORT_CLICKED,
+							(void *)(intptr_t)i);
+		lv_obj_t *ic = lv_image_create(card);
+		int sz = bp_is_tempotec_v1() ? 20 : 28;
+		int max_side = LV_MAX((int)icon->header.w, (int)icon->header.h);
+		if (max_side > 0) {
+			lv_obj_set_size(ic, sz, sz);
+			lv_image_set_inner_align(ic, LV_IMAGE_ALIGN_CENTER);
+			lv_image_set_scale(ic, (uint32_t)(LV_SCALE_NONE * sz / max_side));
+		}
+		lv_obj_set_style_image_recolor(ic, theme_semantic_color(tone), 0);
+		lv_obj_set_style_image_recolor_opa(ic, LV_OPA_COVER, 0);
+		lv_obj_t *name = lv_label_create(card);
+		lv_label_set_text(name, tr(view_kind_key(VIEW_LIBRARY_SONGS + i)));
+		lv_label_set_long_mode(name, LV_LABEL_LONG_DOT);
+		lv_obj_set_flex_grow(name, 1);
+		lv_obj_set_width(name, 0);
+		lv_obj_set_style_text_font(name, bp_is_tempotec_v1() ? &font_ui_18 : &font_ui_24, 0);
+		lv_obj_add_style(name, &theme_style_text, 0);
+		lv_obj_t *chev = lv_image_create(card);
+		lv_image_set_src(chev, &icon_chevron_right);
+		lv_obj_set_style_image_recolor(chev, theme()->text_secondary, 0);
+		lv_obj_set_style_image_recolor_opa(chev, LV_OPA_COVER, 0);
 	}
 
 	edit_screen = screen();
