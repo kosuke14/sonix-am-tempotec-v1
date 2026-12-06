@@ -98,6 +98,13 @@ def fix(text: str) -> str:
             m = re.match(r"^  ((?:%v[0-9]+|%sext_[0-9]+)) =", line)
             if m:
                 defined.add(m.group(1))
+                # An assigned op whose OTHER inputs name values this function
+                # never defined dies with them (the load-from-nowhere class
+                # rides in on assigned lines too).
+                rest = line[m.end():]
+                inputs = re.findall(r"(?:ptr )?(%v[0-9]+)", rest)
+                if any(u not in defined for u in inputs):
+                    continue
                 body.append(line)
                 continue
             m = re.match(r"^  store \S+ (%v[0-9]+), ", line)
