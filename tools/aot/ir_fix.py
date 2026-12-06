@@ -56,11 +56,26 @@ def fix(text: str) -> str:
     # ARM code had an address-typed int; ptrtoint is the honest form.
     # The trunc-from-ptr: ptrtoint when the value really is a pointer
     # (produced by getelementptr/inttoptr), a plain i32 trunc otherwise.
-    ptr_typed2 = set()
+    # The per-function value types: ptr (getelementptr/inttoptr), i1
+    # (icmp, load i1), i32 (everything else). Keyed by the defining
+    # function's define line, since the numbering repeats across functions.
+    vtypes = {}
+    _vf = None
     for line3 in text.split("\n"):
-        m = re.match(r"^  (%\w+) = (?:getelementptr|inttoptr) ", line3)
-        if m:
-            ptr_typed2.add(m.group(1))
+        if line3.startswith("define "):
+            _vf = line3
+            continue
+        m = re.match(r"^  (%v[0-9]+) = ([a-z0-9]+)", line3)
+        if m and _vf is not None:
+            kind = m.group(2)
+            if kind in ("getelementptr", "inttoptr"):
+                vtypes[(_vf, m.group(1))] = "ptr"
+            elif kind == "call" and " ptr @" in line3:
+                vtypes[(_vf, m.group(1))] = "ptr"
+            elif kind in ("icmp", "load") and " i1," in line3:
+                vtypes[(_vf, m.group(1))] = "i1"
+            else:
+                vtypes[(_vf, m.group(1))] = "i32"
     # The strays from an earlier state: ptrtoint of an i32-typed value.
     def ptrtoint_fix(m):
         val = m.group(2)
@@ -70,15 +85,29 @@ def fix(text: str) -> str:
     text = re.sub(r"^(\s*%\w+ = )ptrtoint ptr (%[^,]+) to (i[0-9]+)$",
                   ptrtoint_fix, text, flags=re.M)
 
-    def trunc_fix(m):
-        val = m.group(2)
-        if val.startswith("%stack."):
-            return "%sptrtoint ptr %s to %s" % (m.group(1), val, m.group(3))
-        if val in ptr_typed2:
-            return "%sptrtoint ptr %s to %s" % (m.group(1), val, m.group(3))
-        return "%strunc i32 %s to %s" % (m.group(1), val, m.group(3))
-    text = re.sub(r"^(\s*%\w+ = )trunc ptr (%[^,]+) to (i[0-9]+)$",
-                  trunc_fix, text, flags=re.M)
+    # The trunc-from-ptr pass: per function (the vtypes key needs the
+    # enclosing define), i1 sources zext, i32 sources are copies, real
+    # pointers ptrtoint.
+    out3 = []
+    _tfn = None
+    for line3 in text.split("\n"):
+        if line3.startswith("define "):
+            _tfn = line3
+            out3.append(line3)
+            continue
+        m = re.match(r"^  (%v[0-9]+) = trunc ptr (%v[0-9]+) to (i[0-9]+)$", line3)
+        if m:
+            src = m.group(2)
+            ty = vtypes.get((_tfn, src), "i32")
+            if ty == "i1":
+                out3.append("  %s = zext i1 %s to %s" % (m.group(1), src, m.group(3)))
+            elif ty == "ptr":
+                out3.append("  %s = ptrtoint ptr %s to %s" % (m.group(1), src, m.group(3)))
+            else:
+                out3.append("  %s = add i32 %s, 0" % (m.group(1), src))
+            continue
+        out3.append(line3)
+    text = "\n".join(out3)
     # Pointer arithmetic the raiser emitted as add/sub on ptr: ptrtoint the
     # pointer, do the integer math, inttoptr back at the users that need a
     # pointer. The simplest well-formed form: ptrtoint into a fresh value.
@@ -104,9 +133,11 @@ def fix(text: str) -> str:
         if m:
             i32_typed.add(m.group(1))
     for line2 in text.split("\n"):
+        if line2.startswith("define "):
+            _p2i_fn = line2
         m3 = re.match(r"^(\s*%\w+) = (shl|lshr|ashr) ptr (\S+), i32 (\S+)$", line2)
         if m3:
-            if m3.group(3) in i32_typed:
+            if vtypes.get((_p2i_fn, m3.group(3)), "i32") == "i32":
                 out2.append("%s = %s i32 %s, %s"
                             % (m3.group(1), m3.group(2), m3.group(3), m3.group(4)))
                 continue
@@ -119,30 +150,30 @@ def fix(text: str) -> str:
                 out2.append("%s = %s i32 %s, %s"
                             % (m3.group(1), m3.group(2), m3.group(3), m3.group(4)))
             continue
-        m1 = re.match(r"^(\s*%\w+) = (add|sub|mul|and|or|xor) ptr (\S+), i32 (\S+)$", line2)
-        if m1:
-            if m1.group(3) in i32_typed:
-                # The pointer operand is already an i32 value: plain add.
-                out2.append("%s = %s i32 %s, %s"
-                            % (m1.group(1), m1.group(2), m1.group(3), m1.group(4)))
-                continue
-            p2i[0] += 1
-            out2.append("  %%p2i_%d = ptrtoint ptr %s to i32" % (p2i[0], m1.group(3)))
-            out2.append("%s = %s i32 %%p2i_%d, %s"
-                        % (m1.group(1), m1.group(2), p2i[0], m1.group(4)))
-            continue
-        m2 = re.match(r"^(\s*%\w+ = (?:add|sub|mul|and|or|xor) i32 [^,]+), ptr (\S+)$", line2)
-        if m2:
-            rhs = m2.group(2)
-            if rhs in i32_typed:
-                out2.append(m2.group(1) + ", " + rhs)
-                continue
-            if rhs.startswith("%stack."):
-                # A real pointer (the raiser's stack slot): ptrtoint it.
+            m1 = re.match(r"^(\s*%\w+) = (add|sub|mul|and|or|xor) ptr (\S+), i32 (\S+)$", line2)
+            if m1:
+                if vtypes.get((_p2i_fn, m1.group(3)), "i32") == "i32":
+                    # The pointer operand is already an i32 value: plain add.
+                    out2.append("%s = %s i32 %s, %s"
+                                % (m1.group(1), m1.group(2), m1.group(3), m1.group(4)))
+                    continue
                 p2i[0] += 1
-                out2.append("  %%p2i_%d = ptrtoint ptr %s to i32" % (p2i[0], rhs))
-                out2.append(m2.group(1) + ", %p2i_" + str(p2i[0]))
+                out2.append("  %%p2i_%d = ptrtoint ptr %s to i32" % (p2i[0], m1.group(3)))
+                out2.append("%s = %s i32 %%p2i_%d, %s"
+                            % (m1.group(1), m1.group(2), p2i[0], m1.group(4)))
                 continue
+            m2 = re.match(r"^(\s*%\w+ = (?:add|sub|mul|and|or|xor) i32 [^,]+), ptr (\S+)$", line2)
+            if m2:
+                rhs = m2.group(2)
+                if vtypes.get((_p2i_fn, rhs), "i32") == "i32":
+                    out2.append(m2.group(1) + ", " + rhs)
+                    continue
+                if rhs.startswith("%stack."):
+                    # A real pointer (the raiser's stack slot): ptrtoint it.
+                    p2i[0] += 1
+                    out2.append("  %%p2i_%d = ptrtoint ptr %s to i32" % (p2i[0], rhs))
+                    out2.append(m2.group(1) + ", %p2i_" + str(p2i[0]))
+                    continue
             else:
                 # An i32-valued name: the ARM code computed the address as an
                 # integer; the add is integer arithmetic on it.
@@ -223,6 +254,12 @@ def fix(text: str) -> str:
             body.append(line)
         flush_body()
         return "\n".join(out), ["scoped"]
+    for _ in range(8):
+        text, dropped = drop_undefined_uses(text)
+        if not dropped:
+            break
+    # The p2i/trunc passes can leave references to values the function
+    # never defined: the scoped DCE again, to a fixpoint.
     for _ in range(8):
         text, dropped = drop_undefined_uses(text)
         if not dropped:
