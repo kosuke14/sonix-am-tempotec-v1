@@ -173,6 +173,7 @@ struct AuthSymbols {
     // over-allocated and the library ctors/dtors run in place.
     void* (*PlaybackLeaseMessage_ctor)(void*, const long*);
     void (*PlaybackLeaseMessage_dtor)(void*);
+    void (*PlaybackLeaseMessage_dtor2)(void*);
     void (*PlaybackLeaseMessage_setInterruptsOtherDevices)(void*, bool);
     void (*PlaybackLeaseMessage_setParam_str)(void*, const void*, const void*);
     void* (*PlaybackLeaseSession_ctor)(void*, const void*);
@@ -292,6 +293,7 @@ bool AuthRuntime::initialize(Loader& loader, const std::string& libs_dir) {
     AMP_AUTHSYM(DeviceGUID_configure);
     AMP_AUTHSYM(PlaybackLeaseMessage_ctor);
     AMP_AUTHSYM(PlaybackLeaseMessage_dtor);
+    AMP_AUTHSYM(PlaybackLeaseMessage_dtor2);
     AMP_AUTHSYM(PlaybackLeaseMessage_setInterruptsOtherDevices);
     AMP_AUTHSYM(PlaybackLeaseMessage_setParam_str);
     AMP_AUTHSYM(PlaybackLeaseSession_ctor);
@@ -300,6 +302,11 @@ bool AuthRuntime::initialize(Loader& loader, const std::string& libs_dir) {
     AMP_AUTHSYM(PlaybackLeaseSession_cancelAll);
     AMP_AUTHSYM(PlaybackLeaseResponse_leaseDuration);
     AMP_AUTHSYM(PlaybackLeaseResponse_didEndLease);
+    // D1 and D2 are the same code in this library set; some builds export
+    // only the base-object form.
+    if (!g_auth.PlaybackLeaseMessage_dtor && g_auth.PlaybackLeaseMessage_dtor2) {
+        g_auth.PlaybackLeaseMessage_dtor = g_auth.PlaybackLeaseMessage_dtor2;
+    }
     AMP_AUTHSYM(SVFootHillSessionCtrl_instance);
     AMP_AUTHSYM(SVFootHillSessionCtrl_getPersistentKey);
     AMP_AUTHSYM(SVFootHillSessionCtrl_decryptContext);
@@ -309,6 +316,7 @@ bool AuthRuntime::initialize(Loader& loader, const std::string& libs_dir) {
     AMP_AUTHSYM(fp_sample_decrypt);
     AMP_AUTHSYM(PlaybackLeaseMessage_ctor);
     AMP_AUTHSYM(PlaybackLeaseMessage_dtor);
+    AMP_AUTHSYM(PlaybackLeaseMessage_dtor2);
     AMP_AUTHSYM(PlaybackLeaseMessage_setInterruptsOtherDevices);
     AMP_AUTHSYM(PlaybackLeaseMessage_setParam_str);
     AMP_AUTHSYM(PlaybackLeaseSession_ctor);
@@ -1769,6 +1777,12 @@ struct LeaseResponseOpaque;
 std::mutex g_lease_mu;
 void* g_lease_session = nullptr;   // placement LeaseSessionOpaque
 void* g_lease_msg_buf = nullptr;   // placement LeaseMsgOpaque buffer
+// The message's owning shared_ptr -- the SAME control block the library
+// holds a copy of. Whoever releases last runs the deleter exactly once;
+// freeing the raw buffer here as well was a double free that aborted the
+// daemon (bionic: "Invalid address passed to free") at every lease end --
+// the device's amp_guest_bad_frame.
+std::shared_ptr<LeaseMsgOpaque> g_lease_msg;
 bool g_lease_waiting = false;
 long g_lease_duration_secs = 0;
 bool g_lease_ended = false;
@@ -1827,8 +1841,10 @@ bool playback_lease_begin(const std::string& adam_id, std::string* error) {
 
     // beginLease takes the message by shared_ptr and a completion callback.
     // A custom-deleter shared_ptr keeps the library's dtor in charge; the
-    // layout is the same libc++ the library was built with.
-    std::shared_ptr<LeaseMsgOpaque> msg(
+    // layout is the same libc++ the library was built with. The shared_ptr
+    // lives in g_lease_msg -- the same control block the library copies --
+    // so the buffer is freed exactly once, by whoever releases last.
+    g_lease_msg = std::shared_ptr<LeaseMsgOpaque>(
         static_cast<LeaseMsgOpaque*>(g_lease_msg_buf), [](LeaseMsgOpaque* p) {
             if (g_auth.PlaybackLeaseMessage_dtor) {
                 g_auth.PlaybackLeaseMessage_dtor(p);
@@ -1843,7 +1859,7 @@ bool playback_lease_begin(const std::string& adam_id, std::string* error) {
         g_lease_duration_secs = 0;
         g_lease_ended = false;
     }
-    g_auth.PlaybackLeaseSession_beginLease(g_lease_session, &msg, &cb);
+    g_auth.PlaybackLeaseSession_beginLease(g_lease_session, &g_lease_msg, &cb);
 
     // The request runs on the library's own operation queue; the callback
     // signals us. The round trip is a TCG-speed network call: minutes of
@@ -1875,13 +1891,12 @@ void playback_lease_stop(void) {
     }
     ::operator delete(g_lease_session);
     g_lease_session = nullptr;
-    if (g_lease_msg_buf) {
-        if (g_auth.PlaybackLeaseMessage_dtor) {
-            g_auth.PlaybackLeaseMessage_dtor(g_lease_msg_buf);
-        }
-        ::operator delete(g_lease_msg_buf);
-        g_lease_msg_buf = nullptr;
-    }
+    // The message belongs to the shared_ptr: release ours, and the deleter
+    // runs when the library's copy goes too. Never free the raw buffer here
+    // -- the library may still hold its copy, and freeing under it aborted
+    // the daemon at every lease end.
+    g_lease_msg.reset();
+    g_lease_msg_buf = nullptr;
 }
 
 bool report_play_activity(const std::string& adam_id, std::string* error) {

@@ -530,6 +530,10 @@ inline constexpr const char* PlaybackLeaseMessage_ctor =
     "_ZN17storeservicescore20PlaybackLeaseMessageC1ERKx";
 inline constexpr const char* PlaybackLeaseMessage_dtor =
     "_ZN17storeservicescore20PlaybackLeaseMessageD1Ev";
+// The base-object destructor: same code as D1 in this library set, and the
+// only one of the pair some builds export.
+inline constexpr const char* PlaybackLeaseMessage_dtor2 =
+    "_ZN17storeservicescore20PlaybackLeaseMessageD2Ev";
 inline constexpr const char* PlaybackLeaseMessage_setInterruptsOtherDevices =
     "_ZN17storeservicescore20PlaybackLeaseMessage25setInterruptsOtherDevicesEb";
 inline constexpr const char* PlaybackLeaseMessage_setParam_str =

@@ -31,14 +31,23 @@ int main(void) {
 	unlink(ini);
 	(void)config_init(ini);
 	config_set_int("applemusic", "translate", 1);
-	config_set("applemusic", "translate_root", "/tmp/guest-fast/.ampguest");
+	// Overridable: AMP_HOST_TREE (the guest tree on this host),
+	// AMP_HOST_QUALITY (2 = Lossless, 3 = Hi-Res), AMP_HOST_ADAM (the track).
+	config_set("applemusic", "translate_root",
+			   getenv("AMP_HOST_TREE") ? getenv("AMP_HOST_TREE") : "/tmp/guest-host/.ampguest");
 	config_set_int("applemusic", "decrypt_port", 10020);
-	config_set_int("applemusic", "quality", 2); // Lossless (ALAC)
+	config_set_int("applemusic", "quality",
+				   getenv("AMP_HOST_QUALITY") ? atoi(getenv("AMP_HOST_QUALITY")) : 2);
 	config_set("applemusic", "storefront", "jp");
+	// The play report is refused by the feed today and the refusal aborts the
+	// daemon: AMP_HOST_REPORT=0 keeps the daemon alive across track ends.
+	config_set_int("applemusic", "report_playback",
+				   getenv("AMP_HOST_REPORT") ? atoi(getenv("AMP_HOST_REPORT")) : 1);
 	config_set_int("applemusic", "translate_debug", 0); // no -strace: speed
 
 	ampapi_song_t track = {0};
-	snprintf(track.id, sizeof(track.id), "1624611021"); // 忘れじの言の葉 (24/96)
+	snprintf(track.id, sizeof(track.id), "%s",
+			 getenv("AMP_HOST_ADAM") ? getenv("AMP_HOST_ADAM") : "1624611021"); // 24/96
 	snprintf(track.title, sizeof(track.title), "Wasureji no Kotonoha");
 	snprintf(track.artist, sizeof(track.artist), "Test");
 	snprintf(track.album, sizeof(track.album), "Test Album");
