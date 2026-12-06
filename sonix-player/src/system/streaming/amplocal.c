@@ -474,13 +474,17 @@ static const char *auth_error_text(const uint8_t *resp, size_t len) {
 }
 
 // Parses the OpMe field list (state=/apple_id=/storefront=/dsid=/...).
+// The reply carries the envelope's status byte at [0] -- daemon_round_trip's
+// `ok` has already checked it -- so the fields start at [1]. Every OpMe
+// parse failed while the parser demanded "state=" at [0]; the sign-in flow
+// never got past its first poll.
 static bool me_from_payload(const uint8_t *payload, size_t len, amplocal_me_t *out) {
 	memset(out, 0, sizeof(*out));
-	if (len < 7 || memcmp(payload, "state=", 6) != 0) {
+	if (len < 8 || memcmp(payload + 1, "state=", 6) != 0) {
 		return false;
 	}
-	const char *p = (const char *)payload;
-	const char *end = p + len;
+	const char *p = (const char *)payload + 1;
+	const char *end = p + len - 1;
 	while (p < end) {
 		const char *nl = memchr(p, '\n', (size_t)(end - p));
 		size_t line_len = nl ? (size_t)(nl - p) : (size_t)(end - p);
@@ -494,7 +498,7 @@ static bool me_from_payload(const uint8_t *payload, size_t len, amplocal_me_t *o
 				out->authenticated = strstr(out->state, "authenticated") != NULL;
 			} else if (key_len == 8 && !memcmp(p, "apple_id", 8)) {
 				snprintf(out->apple_id, sizeof(out->apple_id), "%.*s", (int)val_len, val);
-			} else if (key_len == 9 && !memcmp(p, "storefront", 9)) {
+			} else if (key_len == 10 && !memcmp(p, "storefront", 10)) {
 				snprintf(out->storefront, sizeof(out->storefront), "%.*s", (int)val_len, val);
 			} else if (key_len == 4 && !memcmp(p, "dsid", 4)) {
 				snprintf(out->dsid, sizeof(out->dsid), "%.*s", (int)val_len, val);
@@ -524,6 +528,14 @@ static amplocal_login_result_t auth_wait_settled(char *error, size_t error_size)
 							   30000, err, sizeof(err))) {
 			snprintf(error, error_size, "%s", err);
 			return AMPLOCAL_LOGIN_FAILED;
+		}
+		// The login worker runs at TCG speed: while it works, OpMe answers
+		// a one-byte "poll again" marker instead of a snapshot.
+		if (ok && resp_len == 2 && resp[1] == 'p') {
+			free(resp);
+			struct timespec t = {.tv_sec = 0, .tv_nsec = 300 * 1000 * 1000};
+			nanosleep(&t, NULL);
+			continue;
 		}
 		amplocal_me_t me;
 		bool parsed = ok && me_from_payload(resp, resp_len, &me);

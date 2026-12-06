@@ -523,6 +523,25 @@ AMPI_SRC = test_ampapi.c $(ROOT)/src/system/streaming/ampapi.c \
 ampapi: $(BUILD)/test_ampapi
 	$(BUILD)/test_ampapi
 
+# The daemon's reply envelope: the OpMe parser against the exact bytes the
+# auth daemon builds (status byte first, the poll-again marker while a login
+# runs). The sign-in died at its first poll while the parser demanded
+# "state=" inside the status byte.
+# amplocal.c is #included by the test (the parser under test is static).
+AMPL_SRC = test_amplocal.c $(ROOT)/src/system/streaming/ampguest.c \
+           $(ROOT)/src/system/image/tinfl.c \
+           $(ROOT)/src/system/net/http.c $(ROOT)/src/system/net/tls.c \
+           $(ROOT)/src/system/core/json.c $(ROOT)/src/system/core/config.c \
+           $(ROOT)/src/system/core/sha256.c
+.PHONY: amplocal
+amplocal: $(BUILD)/test_amplocal
+	$(BUILD)/test_amplocal
+
+$(BUILD)/test_amplocal: $(AMPL_SRC) $(ROOT)/src/system/streaming/amplocal.c \
+						$(ROOT)/src/system/streaming/amplocal.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DHOST_BUILD -o $@ $(AMPL_SRC) $(LDFLAGS) $(LDLIBS)
+
 $(BUILD)/test_ampapi: $(AMPI_SRC) $(ROOT)/src/system/streaming/ampapi.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(AMPI_SRC) $(LDFLAGS) $(LDLIBS)
