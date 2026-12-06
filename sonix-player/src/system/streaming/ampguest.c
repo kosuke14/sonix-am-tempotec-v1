@@ -107,13 +107,15 @@ bool ampguest_present(void) {
 		return false;
 	}
 	// The tree is whole only when every piece the spawn needs exists: the
-	// emulator (either build), the linker and both daemons. A partial tree --
-	// a broken MTP session, a half-refetch -- must read as absent, so the
-	// setup row returns and the fetch replaces the whole thing.
+	// emulator (either build), the linker and the auth daemon -- the only one
+	// the player starts. The 6.5.3 static daemon left the build, and trees
+	// fetched fresh carry none, so demanding it would read every new tree as
+	// absent. A partial tree -- a broken MTP session, a half-refetch -- must
+	// still read as absent, so the setup row returns and the fetch replaces
+	// the whole thing.
 	static const char *const parts[] = {
 		"system/bin/linker",
 		"system/bin/ampdaemon-auth",
-		"system/bin/ampdaemon-static",
 		"qemu-arm",
 	};
 	for (size_t i = 0; i < sizeof(parts) / sizeof(*parts); i++) {

@@ -37,9 +37,9 @@
 
 lv_obj_t *amp_screen;
 static lv_obj_t *settings_screen, *edit_screen, *list_screen, *login_screen;
-static lv_obj_t *list_container, *list_title, *store_value;
+static lv_obj_t *list_container, *list_title;
 static lv_obj_t *account_value;
-static lv_obj_t *login_row, *signout_row, *test_row, *store_row, *account_row;
+static lv_obj_t *login_row, *signout_row, *test_row, *account_row;
 static lv_obj_t *guest_row, *guest_value, *note_guest;
 static lv_obj_t *report_card, *report_switch;
 static lv_obj_t *quality_card, *lyrics_card, *lyrics_switch, *note_quality, *note_2fa,
@@ -50,7 +50,6 @@ static lv_obj_t *edit_field, *edit_title;
 static keyboard_t *keyboard, *login_keyboard;
 static gui_config_t *config;
 static bool busy;
-static int editing;
 static bool remember_checked; // the private file exists; the switch mirrors it
 static char pending_user[128], pending_pass[128]; // wiped once the outcome is in
 
@@ -416,7 +415,6 @@ static void page_left_cb(lv_event_t *e) {
 // when the Remember-password switch says so, in a private file of their own
 // ---------------------------------------------------------------------------
 
-static char draft_store[32];
 static char draft_user[128], draft_pass[128]; // the login screen's fields
 static char creds_path[600];
 
@@ -546,16 +544,11 @@ static void creds_forget(void) {
 }
 
 static void draft_load(void) {
-	ampstream_config(draft_store, sizeof(draft_store));
 	remember_checked = creds_load(draft_user, sizeof(draft_user), draft_pass, sizeof(draft_pass));
 	if (!remember_checked) {
 		draft_user[0] = '\0';
 		draft_pass[0] = '\0';
 	}
-}
-
-static void draft_save(void) {
-	config_set("applemusic", "storefront", draft_store);
 }
 
 static bool configured(void) {
@@ -619,7 +612,7 @@ static void guest_download_cb(lv_event_t *e) {
 static void settings_refresh(void) {
 	bool signed_in = session_signed_in;
 	lv_obj_t *const login_only[] = {login_row, note_2fa};
-	lv_obj_t *const always[] = {store_row, quality_card,
+	lv_obj_t *const always[] = {quality_card,
 								lyrics_card, test_row, note_settings,
 								note_quality, guest_row, note_guest,
 								report_card};
@@ -639,7 +632,6 @@ static void settings_refresh(void) {
 			lv_obj_set_hidden(signed_rows[i], !signed_in);
 		}
 	}
-	lv_label_set_text(store_value, draft_store[0] ? draft_store : tr("amp_not_set"));
 	// The account row mirrors the session as the last job saw it, the
 	// native one included: a sign-in that ran without the daemon still
 	// shows here.
@@ -686,7 +678,7 @@ static void apply_state(result_t *result) {
 }
 
 // ---------------------------------------------------------------------------
-// editing: one keyboard, one field, five destinations plus the 2FA hop
+// editing: one keyboard, one field -- the 2FA hop and the search term
 // ---------------------------------------------------------------------------
 
 static void run_search(const char *term);
@@ -701,25 +693,6 @@ static void poll_cb(lv_timer_t *timer);
 // config, the live module, and the row's own readout. The provisioned
 // identity that belonged to the old server is dropped by the module itself,
 // which re-provisions on the first OTP the new server refuses.
-static void edit_cb(lv_event_t *e) {
-	if (busy || switcher_back_drag_active()) {
-		return;
-	}
-	searching = false;
-	editing = (int)(intptr_t)lv_event_get_user_data(e);
-	lv_label_set_text(edit_title, tr("amp_storefront"));
-	lv_textarea_set_accepted_chars(edit_field, NULL);
-	lv_textarea_set_max_length(edit_field, 127);
-	lv_textarea_set_text(edit_field, draft_store);
-	// Readable, like the subsonic page's, so a mistyped password is seen
-	// before it is sent.
-	lv_textarea_set_password_mode(edit_field, false);
-	lv_textarea_set_placeholder_text(edit_field, tr("amp_storefront"));
-	keyboard_reset(keyboard);
-	keyboard_set_visible(keyboard, true);
-	switch_screen(edit_screen);
-}
-
 static void accept_cb(lv_event_t *e) {
 	(void)e;
 	const char *text = lv_textarea_get_text(edit_field);
@@ -749,21 +722,6 @@ static void accept_cb(lv_event_t *e) {
 		memset(&job, 0, sizeof(job));
 		return;
 	}
-	if (editing == 0) {
-		// The storefront is tiny ("jp", "us"): refuse overlong values rather
-		// than truncate them into a different store.
-		if (strlen(value) >= sizeof(draft_store)) {
-			toast_error("amp_bad_storefront");
-			return;
-		}
-		snprintf(draft_store, sizeof(draft_store), "%s", value);
-	} else if (editing == 1) {
-		snprintf(draft_user, sizeof(draft_user), "%s", value);
-	} else {
-		snprintf(draft_pass, sizeof(draft_pass), "%s", value);
-	}
-	settings_refresh();
-	switch_screen_return_to(settings_screen);
 }
 
 static void edit_left_cb(lv_event_t *e) {
@@ -823,7 +781,6 @@ static void test_cb(lv_event_t *e) {
 	if (busy) {
 		return;
 	}
-	draft_save();
 	job_t job = {.kind = JOB_ME};
 	submit(&job);
 }
@@ -1295,8 +1252,6 @@ void amppage_init(gui_config_t *cfg) {
 	settingsrow_toggle(container, "amp_remember_password", &remember_switch, remember_cb);
 	login_row = settingsrow_action(container, "amp_sign_in", open_login_cb, NULL);
 	settingsrow_add_icon(login_row, &icon_check, THEME_SEMANTIC_GREEN);
-	store_row = settingsrow_add(container, "amp_storefront", &store_value, edit_cb, (void *)(intptr_t)0);
-	settingsrow_add_icon(store_row, &icon_music_note, THEME_SEMANTIC_CYAN);
 	account_row = settingsrow_add(container, "amp_account", &account_value, NULL, NULL);
 	settingsrow_add_icon(account_row, &icon_artist, THEME_SEMANTIC_GREEN);
 

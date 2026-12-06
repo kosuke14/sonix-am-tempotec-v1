@@ -29,7 +29,7 @@ The tree keeps a `data/` folder: the ADI machine provisioning and the cached ses
 
 ## Browsing and playback
 
-- **Search** -- the Apple catalog (songs, albums, artists, playlists) and your own library (playlists, albums, artists, songs) once signed in. The storefront follows the player's language (Japanese → `jp`, English → `us`, and so on for all eleven) unless **Storefront** says otherwise.
+- **Search** -- the Apple catalog (songs, albums, artists, playlists) and your own library (playlists, albums, artists, songs) once signed in. The storefront follows the player's language (Japanese → `jp`, English → `us`, and so on for all eleven); there is nothing to type.
 - **Full tracks** stream through the playback dispatch and the FairPlay lease; without the card's engine, tracks play the thirty-second previews.
 - **Album downloads** -- the album page can download its tracks one at a time; each lands as a plain, seekable `.m4a` under `Music/Apple Music/<artist>/<album>/` with a `.tags` sidecar and artwork, so the library scan finds an ordinary track with an ordinary title and sleeve.
 - **Keep on card** -- the track menu's download for the track playing now. Downloaded tracks are ordinary files: they play offline, they seek, they appear in the library like anything else on the card, and **Delete track** removes them.
@@ -43,9 +43,9 @@ Three renditions under the quality pills on the settings page:
 |---|---|
 | **AAC 256 kbps** | the catalog's default AAC rendition |
 | **HE-AAC 64 kbps** | the data-saver rendition |
-| **Lossless (ALAC)** | the catalog's ALAC rendition, **up to 24-bit/96 kHz Hi-Res** |
+| **Lossless (ALAC)** | the catalog's ALAC rendition, **up to 24-bit/192 kHz Hi-Res** |
 
-Lossless picks the ALAC rendition and falls back AAC-ward when a track has none. A 24-bit/192 kHz rendition steps down to the 24-bit/96 kHz one: the device's 56 MB of RAM is shared with the playback engine, and the larger slices do not fit beside it. Every lossless stream (Apple's or a local FLAC) earns the now-playing badge -- **LOSSLESS**, rising to **HI-RES** above 16 bit or 48 kHz and on DSD.
+Lossless picks the ALAC rendition and falls back AAC-ward when a track has none. Hi-Res Lossless reaches the catalog's 24-bit/192 kHz masters. When the card is momentarily too full for a 192 kHz slice (a few seconds of it weighs ~12 MB), the pick settles for the 24-bit/96 kHz rendition under it rather than pressure the rest of the system. Every lossless stream (Apple's or a local FLAC) earns the now-playing badge -- **LOSSLESS**, rising to **HI-RES** above 16 bit or 48 kHz and on DSD.
 
 ## The playback lease and listening history
 
@@ -57,6 +57,6 @@ The official clients register every playback with the store -- the playback leas
 
 - Streamed tracks do not seek -- the ring has no index. **Keep on card** files are ordinary m4a files and seek normally.
 - Dolby Atmos is not offered.
-- The engine shares the device's RAM; a 24/192 rendition steps down to 24/96 rather than pressure the rest of the system.
+- The engine shares the device's RAM; when a 24/192 slice does not fit beside it at the moment, the pick steps down to 24/96 rather than pressure the rest of the system.
 - The playback engine runs Android libraries under qemu at TCG speed: the first seconds of a cold start (engine boot, sign-in harvest, dispatch) take longer than a Wi-Fi round trip, and `streambridge` holds the stream's window open while that happens.
 - The catalog's storefront steers what the search answers; the account's own country must match for the library tabs to fill.

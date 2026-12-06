@@ -5,8 +5,9 @@
 // walk -- plus the two ways a download can fail without touching the tree
 // that is already on the card.
 //
-// The fixture is a real gzip -9 of a real tar: .ampguest/ with the four
-// markers ampguest_present() demands (qemu-arm, the linker, both daemons)
+// The fixture is a real gzip -9 of a real tar: .ampguest/ with the markers
+// ampguest_present() demands (qemu-arm, the linker, the auth daemon; the
+// retired static daemon rides along harmlessly)
 // and a nested system/lib36/libfixture.so, the same shape the card's tree
 // has, shrunk to a few hundred bytes.
 #include "src/system/streaming/ampguest.h"

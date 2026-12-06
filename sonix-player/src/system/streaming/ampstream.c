@@ -28,18 +28,18 @@
 // variant's one line per fifteen-second fragment.
 #define AMP_TEXT_SIZE (512 * 1024)
 // One media segment is a few seconds of AAC -- a few hundred kilobytes -- or
-// fifteen seconds of 24-bit ALAC: 5.8 MB at 96 kHz, 11 at 192. The segment
-// buffer grows to exactly the fragment the playlist announced and is freed
-// the moment the fragment is spent, so nothing big is held between
-// fragments.
-#define AMP_FRAGMENT_MAX (8 * 1024 * 1024)
+// fifteen seconds of 24-bit ALAC: 5.8 MB at 96 kHz, 11 to 12.5 at 192 (the
+// masters declare 6.0 to 6.6 Mbps peak). The segment buffer grows to exactly
+// the fragment the playlist announced and is freed the moment the fragment
+// is spent, so nothing big is held between fragments. 14 MB carries every
+// 24/192 slice the catalog ships, with room to spare.
+#define AMP_FRAGMENT_MAX (14 * 1024 * 1024)
 // The fragment buffer across BOTH sources: the wanted track and the
 // prefetch never hold more than this together. The device has 56 MB for
 // everything -- the guest runtime included -- so the second producer waits
-// for a window rather than doubling the peak. It is also the variant pick's
-// fragment ceiling: a 24/192 slice weighs more than the device can spare,
-// and the 24/96 one under it plays instead.
-#define AMP_SCRATCH_BUDGET (8 * 1024 * 1024)
+// for a window rather than doubling the peak. The variant pick plans
+// against the same ceiling, cut down by what MemAvailable reports.
+#define AMP_SCRATCH_BUDGET (14 * 1024 * 1024)
 // A fragment this big also wants the system to have the room right now:
 // MemAvailable, page cache included, must cover it with change to spare.
 #define AMP_FRAGMENT_MARGIN (8 * 1024 * 1024)
@@ -420,6 +420,28 @@ static long mem_available_kb(void) {
 	return kb;
 }
 
+// The fragment ceiling the variant pick plans against: the budget, cut down
+// to what /proc says is free right now minus the margin the grow will demand
+// for a slice this size. A card that cannot host a 24/192 slice today picks
+// the 24/96 variant under it, and the tightest card still plays AAC's
+// few-hundred-kilobyte slices. Readable but useless (or absent) reads as the
+// full budget -- the grow stays the enforcer.
+#define AMP_FRAGMENT_MIN (1024 * 1024)
+static size_t pick_budget(void) {
+	long avail = mem_available_kb();
+	if (avail < 0) {
+		return AMP_SCRATCH_BUDGET;
+	}
+	long room = avail * 1024 - (long)AMP_FRAGMENT_MARGIN;
+	if (room < (long)AMP_FRAGMENT_MIN) {
+		room = AMP_FRAGMENT_MIN;
+	}
+	if (room > (long)AMP_SCRATCH_BUDGET) {
+		room = AMP_SCRATCH_BUDGET;
+	}
+	return (size_t)room;
+}
+
 // Grows this source's segment buffer to `bytes`, waiting while the two
 // producers together would hold more than the budget. A fragment bigger than
 // the budget itself can never fit; one that is merely big also asks the
@@ -609,7 +631,7 @@ static bool amp_source_open(streambridge_source_t *src, char *error, size_t erro
 	if (amphls_preferred_codec() == AMPHLS_CODEC_ALAC) {
 		char probe[640];
 		if (!amphls_pick_variant((const char *)st->text, master_url, AMPHLS_CODEC_ALAC, probe,
-								 sizeof(probe), AMP_SCRATCH_BUDGET, tier_cap, tier_floor)) {
+								 sizeof(probe), pick_budget(), tier_cap, tier_floor)) {
 			char alt[640];
 			if (default_master_url(master_url, alt, sizeof(alt))) {
 				if (fetch_text(src, alt, st->text, AMP_TEXT_SIZE, &len, error, error_size)) {
@@ -623,7 +645,7 @@ static bool amp_source_open(streambridge_source_t *src, char *error, size_t erro
 	}
 	char variant_url[640];
 	if (!amphls_pick_preferred((const char *)st->text, master_url, variant_url,
-							   sizeof(variant_url), AMP_SCRATCH_BUDGET, tier_cap, tier_floor)) {
+							   sizeof(variant_url), pick_budget(), tier_cap, tier_floor)) {
 		snprintf(error, error_size, "amp_no_variant");
 		return false;
 	}
@@ -1129,8 +1151,4 @@ bool ampstream_take_error(char *out, size_t size) {
 	}
 	pthread_mutex_unlock(&lock);
 	return have;
-}
-
-void ampstream_config(char *storefront, size_t store_size) {
-	snprintf(storefront, store_size, "%s", config_get("applemusic", "storefront", "jp"));
 }

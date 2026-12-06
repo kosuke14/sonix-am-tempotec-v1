@@ -382,10 +382,16 @@ static bool daemon_spawn_locked(amp_channel_t *ch, bool auth_mode) {
 
 // One WV2I round trip to a daemon. Returns the response payload or false
 // (daemon dead / bad frame / timeout), filling error.
+bool amplocal_init(void);
+
 static bool daemon_round_trip(amp_channel_t *ch, int opcode, const uint8_t *payload, size_t len,
 							  uint8_t **resp, size_t *resp_len, bool *ok, int timeout_ms,
 							  char *error, size_t error_size) {
 	if (ch->pid <= 0) {
+		// The GUI can reach the auth channel before anything queued a track
+		// (the sign-in is the first thing a fresh install does): make sure
+		// the guest root is resolved before the spawn reads it.
+		amplocal_init();
 		// Sign-in, tokens, playback and FairPlay decryption all live in the
 		// 3.6.0 auth daemon now; the 6.5.3 decrypt set is no longer built.
 		if (!daemon_spawn_locked(ch, true)) {

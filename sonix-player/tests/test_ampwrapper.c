@@ -83,13 +83,16 @@ static void *decrypt_serve(void *arg) {
 			free(payload);
 			continue;
 		}
+		// The frame is labels-first, the shape the real daemon parses: the
+		// label lengths, the labels themselves, then the count, the length
+		// table, and the samples back to back.
 		uint16_t adam_len = (uint16_t)((payload[0] << 8) | payload[1]);
 		uint16_t skd_len = (uint16_t)((payload[2] << 8) | payload[3]);
-		uint32_t count = ((uint32_t)payload[4] << 24) | ((uint32_t)payload[5] << 16) |
-						 ((uint32_t)payload[6] << 8) | payload[7];
-		const uint8_t *table = payload + 8;
-		const uint8_t *labels = table + (size_t)count * 4;
-		const uint8_t *data = labels + adam_len + skd_len;
+		size_t body = 4 + (size_t)adam_len + (size_t)skd_len;
+		uint32_t count = ((uint32_t)payload[body] << 24) | ((uint32_t)payload[body + 1] << 16) |
+						 ((uint32_t)payload[body + 2] << 8) | payload[body + 3];
+		const uint8_t *table = payload + body + 4;
+		const uint8_t *data = table + (size_t)count * 4;
 
 		// Reply: count, lengths, then each plaintext one byte over.
 		size_t rlen = 4 + (size_t)count * 4;

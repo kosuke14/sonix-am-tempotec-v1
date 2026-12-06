@@ -418,15 +418,20 @@ static void *decrypt_serve(void *arg) {
 // ---------------------------------------------------------------------------
 
 // The variant pick carries a fragment-size ceiling: a 24/96 rendition's
-// fifteen-second slice is 5.8 MB and plays, a 24/192 one is 11 MB and the
-// 24/96 under it is chosen instead. The numbers are the ones the real
-// 忘れじの言の葉 master carries.
+// fifteen-second slice is 5.8 MB and plays, a 24/192 one is 11 to 12.5 MB
+// and plays on the 14 MB scratch the firmware ships, while a smaller budget
+// steps down to the 24/96 under it. The numbers are the ones the real
+// 忘れじの言の葉 master carries, with the 192 group's bandwidth scaled the
+// way Apple's masters declare it.
 static void pick_filter_checks(void) {
 	const char *master =
 		"#EXTM3U\n"
 		"#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=258769,BANDWIDTH=270006,CODECS=\"mp4a.40.2\","
 		"AUDIO=\"audio-stereo-256\"\n"
 		"aac256.m3u8\n"
+		"#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=5887290,BANDWIDTH=6194276,CODECS=\"alac\","
+		"AUDIO=\"audio-alac-stereo-192000-24\"\n"
+		"alac192.m3u8\n"
 		"#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=2843645,BANDWIDTH=3097138,CODECS=\"alac\","
 		"AUDIO=\"audio-alac-stereo-96000-24\"\n"
 		"alac96.m3u8\n"
@@ -434,15 +439,22 @@ static void pick_filter_checks(void) {
 		"AUDIO=\"audio-alac-stereo-48000-24\"\n"
 		"alac48.m3u8\n";
 	char url[640];
-	// No ceiling: the hi-res rendition, the highest bandwidth, wins.
+	// No ceiling: the 24/192 rendition, the highest bandwidth, wins.
 	assert(amphls_pick_variant(master, "http://x/P_default.m3u8", AMPHLS_CODEC_ALAC, url,
 							   sizeof(url), 0, 0, 0) &&
-		   strstr(url, "alac96.m3u8"));
-	// The 24/96 slice fits the budget.
+		   strstr(url, "alac192.m3u8"));
+	// The firmware's scratch carries a 24/192 slice: 6.6 Mbps peak is 12.4 MB
+	// over fifteen seconds, inside the 14 MB budget.
+	assert(amphls_pick_variant(master, "http://x/P_default.m3u8", AMPHLS_CODEC_ALAC, url,
+							   sizeof(url), 14 * 1024 * 1024, 0, 0) &&
+		   strstr(url, "alac192.m3u8"));
+	// The old eight-megabyte scratch could not hold it: the 24/96 under it
+	// played, and a pick against that ceiling still asks for it.
 	assert(amphls_pick_variant(master, "http://x/P_default.m3u8", AMPHLS_CODEC_ALAC, url,
 							   sizeof(url), 8 * 1024 * 1024, 0, 0) &&
 		   strstr(url, "alac96.m3u8"));
-	// A four-megabyte scratch cannot hold it: the 24/48 under it plays.
+	// A four-megabyte scratch cannot hold even the 96: the 24/48 under it
+	// plays.
 	assert(amphls_pick_variant(master, "http://x/P_default.m3u8", AMPHLS_CODEC_ALAC, url,
 							   sizeof(url), 4 * 1024 * 1024, 0, 0) &&
 		   strstr(url, "alac48.m3u8"));
@@ -461,8 +473,12 @@ static void pick_filter_checks(void) {
 	assert(amphls_pick_variant(master, "http://x/P_default.m3u8", AMPHLS_CODEC_ALAC, url,
 							   sizeof(url), 8 * 1024 * 1024, 0, 48001) &&
 		   strstr(url, "alac96.m3u8"));
+	// On the scratch the firmware ships the Hi-Res tier reaches 192 kHz.
+	assert(amphls_pick_variant(master, "http://x/P_default.m3u8", AMPHLS_CODEC_ALAC, url,
+							   sizeof(url), 14 * 1024 * 1024, 0, 48001) &&
+		   strstr(url, "alac192.m3u8"));
 	assert(!amphls_pick_variant(master, "http://x/P_default.m3u8", AMPHLS_CODEC_ALAC, url,
-								sizeof(url), 8 * 1024 * 1024, 0, 96001)); // no 192 rendition
+								sizeof(url), 8 * 1024 * 1024, 0, 96001)); // 192 busts the budget
 	puts("PASS alac rate tiers pick the rendition the quality asks for");
 	puts("PASS variant pick keeps the hi-res rendition and drops what cannot fit");
 }
