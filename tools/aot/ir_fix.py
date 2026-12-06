@@ -384,6 +384,74 @@ def fix(text: str) -> str:
 # goes, its (absent) result was never read.
 
 
+
+    # The final type sweep: one source of truth for each value's type (from
+    # its defining line), rewriting every use to match. This replaces the
+    # per-construct ptr/i32 guessing that fights across runs.
+    sweep_n = [0]
+    def type_sweep(t):
+        lines_t = t.split("\n")
+        # pass 1: collect each %name's type per function
+        types = {}
+        fn = None
+        for l in lines_t:
+            if l.startswith("define "):
+                fn = l
+                continue
+            m = re.match(r"^  (%[\w.]+) = (getelementptr|inttoptr) ", l)
+            if m:
+                types[(fn, m.group(1))] = "ptr"
+            m2 = re.match(r"^  (%v[0-9]+) = (?:phi|add|sub|mul|and|or|xor|icmp|lshr|shl|trunc) ", l)
+            if m2:
+                types.setdefault((fn, m2.group(1)), "i32")
+        # pass 2: rewrite the ptr-typed operands of integer ops
+        out = []
+        fn = None
+        for l in lines_t:
+            if l.startswith("define "):
+                fn = l
+                out.append(l)
+                continue
+            m = re.match(r"^(  %[\w.]+ = )([a-z]+)( i32 )(.*)$", l)
+            if m and m.group(2) in ("add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr"):
+                changed = False
+                ops = l.split(", ")
+                newops = [ops[0]]
+                for o in ops[1:]:
+                    om = re.match(r"^(?:ptr )?(%[\w.]+)$", o)
+                    if om:
+                        name = om.group(1)
+                        ty = types.get((fn, name), "i32")
+                        if ty == "ptr":
+                            newops.append(name)  # the ptrtoint instr below
+                            changed = True
+                            continue
+                        newops.append(name)
+                        continue
+                    newops.append(o)
+                if changed:
+                    # The ptr-typed operands: real ptrtoint instructions
+                    # before the op (inline constant casts cannot name a
+                    # function-local value).
+                    seen = set()
+                    for o in newops:
+                        om = re.match(r"^(?:ptr )?(%[\w.]+)$", o.strip())
+                        if om and om.group(1) not in seen:
+                            seen.add(om.group(1))
+                            ty = types.get((fn, om.group(1)), "i32")
+                            if ty == "ptr":
+                                out.append("  %%sweep_%d = ptrtoint ptr %s to i32"
+                                           % (sweep_n[0], om.group(1)))
+                                newops = [o.replace(om.group(1), "%%sweep_%d" % sweep_n[0])
+                                          if om.group(1) in o else o for o in newops]
+                                sweep_n[0] += 1
+                    out.append(", ".join(newops))
+                    continue
+                out.append(l)
+                continue
+            out.append(l)
+        return "\n".join(out)
+    text = type_sweep(text)
     return text
 
 def main() -> int:
