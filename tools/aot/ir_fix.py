@@ -50,38 +50,6 @@ def fix(text: str) -> str:
         body = re.sub(r"%(\d+)", r"%v\1", body)
         return body
     text = re.sub(r"define [^\n]*\n(?:(?!define ).)*?\n}", rename_fn, text, flags=re.S)
-    if "%ec3_dropped" in text:
-        blocks = []
-        out_lines = []
-        current_fn = None
-        for line in text.split("\n"):
-            if line.startswith("define "):
-                if current_fn and current_fn.get("needs"):
-                    blocks.append(current_fn)
-                current_fn = {"label": None, "needs": False}
-                out_lines.append(line)
-                continue
-            if current_fn is not None and line.strip() == "br label %ec3_dropped":
-                current_fn["needs"] = True
-            if current_fn is not None and line.startswith("}"):
-                if current_fn.get("needs"):
-                    out_lines.append("")
-                    out_lines.append("ec3_dropped:")
-                    out_lines.append("  unreachable")
-                    out_lines.append("")
-                out_lines.append(line)
-                current_fn = None
-                continue
-            out_lines.append(line)
-        if current_fn and current_fn.get("needs"):
-            out_lines.append("")
-            out_lines.append("ec3_dropped:")
-            out_lines.append("  unreachable")
-            out_lines.append("")
-        text = "\n".join(out_lines)
-
-    # The raiser emits `and void` markers for dropped ops: the instruction
-    # goes, its (absent) result was never read.
     text = re.sub(r"^\s*(?:%\w+ = )?(?:and|or|xor|add|sub|mul|shl|lshr|ashr|icmp|load|store|trunc|sext|zext|inttoptr|ptrtoint|getelementptr|bitcast) void [^\n]*\n",
                   "", text, flags=re.M)
     # Calls with a trailing bare `undef` argument: type it as i32 (the
@@ -127,17 +95,26 @@ def fix(text: str) -> str:
                 flush_body()
                 out.append(line)
                 continue
-            m = re.match(r"^  (%v[0-9]+) =", line)
+            m = re.match(r"^  ((?:%v[0-9]+|%sext_[0-9]+)) =", line)
             if m:
                 defined.add(m.group(1))
                 body.append(line)
                 continue
-            m = re.match(r"^  (store i32 )(%v[0-9]+)(, )(?:ptr )?(%v[0-9]+)(,.*)$", line)
-            if m and (m.group(2) not in defined or m.group(4) not in defined):
-                continue  # a store of/into a value this function never defined
+            m = re.match(r"^  store \S+ (%v[0-9]+), ", line)
+            if m and m.group(1) not in defined:
+                continue  # a store of a value this function never defined
+            m = re.match(r"^  store \S+ \S+, (?:ptr )?(%v[0-9]+)", line)
+            if m and m.group(1) not in defined:
+                continue  # a store into a pointer this function never defined  # a store of/into a value this function never defined
             m = re.match(r"^  %\w+ = load [\w]+, (?:ptr )?(%v[0-9]+), ", line)
             if m and m.group(1) not in defined:
                 continue  # a load from a pointer this function never defined
+            # A branch on an undefined condition cannot be kept: route it to
+            # the function's dropped block.
+            m = re.match(r"^  br i1 (%v[0-9]+), ", line)
+            if m and m.group(1) not in defined:
+                body.append("  br label %ec3_dropped")
+                continue
             body.append(line)
         flush_body()
         return "\n".join(out), ["scoped"]
@@ -166,8 +143,43 @@ def fix(text: str) -> str:
             out_lines.append(re.sub(r", i8 %v[0-9]+$", ", %%sext_%d" % sext_id[0], line))
             continue
         out_lines.append(line)
-    return "\n".join(out_lines)
+    text = "\n".join(out_lines)
 
+    if "%ec3_dropped" in text:
+        blocks = []
+        out_lines = []
+        current_fn = None
+        for line in text.split("\n"):
+            if line.startswith("define "):
+                if current_fn and current_fn.get("needs"):
+                    blocks.append(current_fn)
+                current_fn = {"label": None, "needs": False}
+                out_lines.append(line)
+                continue
+            if current_fn is not None and line.strip() == "br label %ec3_dropped":
+                current_fn["needs"] = True
+            if current_fn is not None and line.startswith("}"):
+                if current_fn.get("needs"):
+                    out_lines.append("")
+                    out_lines.append("ec3_dropped:")
+                    out_lines.append("  unreachable")
+                    out_lines.append("")
+                out_lines.append(line)
+                current_fn = None
+                continue
+            out_lines.append(line)
+        if current_fn and current_fn.get("needs"):
+            out_lines.append("")
+            out_lines.append("ec3_dropped:")
+            out_lines.append("  unreachable")
+            out_lines.append("")
+        text = "\n".join(out_lines)
+
+# The raiser emits `and void` markers for dropped ops: the instruction
+# goes, its (absent) result was never read.
+
+
+    return text
 
 def main() -> int:
     src, dst = sys.argv[1], sys.argv[2]
