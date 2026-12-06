@@ -1260,3 +1260,34 @@ index 89ad36d..ac0d978 100644
        assert(false &&
               "*** Abstraction of CF for the instruction not handled yet");
      }
+
+# ---- fix 9 (2026-12-06): buildCFG empty-MachineFunction guard -------------
+# libstoreservicescore.so crashed mctoll in
+# ilist_traits<MachineInstr>::addNodeToList (SEGV at 0x24) from
+# MCInstRaiser::buildCFG: the raised function region began with an
+# instruction that was never recorded as a branch target, so the loop
+# reached "MF.back().push_back(RaiseMCInst(...))" on an EMPTY
+# MachineFunction and handed RaiseMCInst a parentless MBB. Guard: open the
+# first basic block when MF is empty.
+# Applied in Raiser/MCInstRaiser.cpp buildCFG:
+#     if (MCInstorData.isMCInst()) {
+# +     if (MF.empty()) {
+# +       MF.push_back(MF.CreateMachineBasicBlock());
+# +       CurMBBEntryInstIndex = MCInstIndex;
+# +     }
+#       MF.back().push_back(RaiseMCInst(...));
+#     }
+
+# ---- fix 10 (2026-12-06): getPointerElementType hardening -----------------
+# libstoreservicescore.so crashed the IR-emission phase in
+# MachineInstructionRaiser::getPointerElementType: values reach it that the
+# isa-chain does not model (and non-pointer types), and the NDEBUG build
+# dereferenced the nullptr result. Raiser/MachineInstructionRaiser.h now
+# returns nullptr for null/non-pointer/unhandled values, and IREmitter.h's
+# callCreateAlignedLoad raises an untyped reference as an opaque i8 load.
+
+# ---- fix 11 (2026-12-06): epilog double-erase guard -----------------------
+# libstoreservicescore.so crashed ARMEliminatePrologEpilog::eliminateEpilog:
+# one instruction satisfied two epilog patterns, sat in EpilogInstrs twice,
+# and the second MBB.erase() called getMF() on a parentless instruction.
+# Skip instructions whose getParent() is null (already erased).

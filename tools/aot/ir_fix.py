@@ -1,0 +1,179 @@
+#!/usr/bin/env python3
+"""Sanitises mctoll's lifted IR for llc.
+
+The ARM raiser emits constructs llc rejects on real binaries:
+- indirectbr with an i32 operand and no successors -> unreachable;
+- indirectbr with an i32 operand and successors -> the operand cast to ptr.
+
+The list grows as llc names the next construct. Run between mctoll and llc.
+"""
+import re
+import sys
+
+
+def fix(text: str) -> str:
+    # indirectbr i32 <any>, []  -- no destinations: the block cannot branch.
+    text = re.sub(r"^(\s*)indirectbr i32 [^,]+, \[\]\s*$",
+                  r"\1unreachable", text, flags=re.M)
+    # indirectbr i32 <operand>, [labels] -- the operand must be a pointer.
+    text = re.sub(r"indirectbr i32 (%[^\s,]+), \[",
+                  r"indirectbr ptr (inttoptr (i32 \1 to ptr)), [", text)
+    text = re.sub(r"indirectbr i32 (undef), \[", r"indirectbr ptr undef, [", text)
+    # mctoll's unmapped values raise as <badref> operands; undef keeps the
+    # dataflow and the executed paths re-define them.
+    text = text.replace("<badref>", "undef")
+    # mctoll's dropped operands print as <null operand!> in phi lists; undef
+    # keeps the block join well-formed.
+    text = text.replace("<null operand!>", "undef")
+    # A phi over a void-producing region is a dropped dataflow: route it to
+    # a fresh unreachable block instead of asking llc to type a void phi.
+    text = re.sub(r"phi void [^\n]*(?:\n\s*\[ [^\n]*\])*",
+                  "br label %ec3_dropped", text)
+    # Malformed returns the raiser left behind.
+    text = re.sub(r"^\s*ret void [^\n]*\n", "\n", text, flags=re.M)
+    # Stores to an undefined pointer: the value is dropped, the store with
+    # it (the pointer is never dereferenceable).
+    text = re.sub(r"^(\s*)store [^\n]*, (ptr )?undef, align \d+\n", r"\1", text, flags=re.M)
+    # The dropped-phi target block: one per function that needs it, appended
+    # before the next "define" (or at the end of the file).
+    # The implicit counter breaks on forward block references; naming every
+    # entity (values v<N>, blocks b<N>) removes the shared counter entirely.
+    def rename_fn(match):
+        body = match.group(0)
+        # label definitions first
+        body = re.sub(r"^(\d+):", r"b\1:", body, flags=re.M)
+        # branch targets
+        body = re.sub(r"label %(\d+)", r"label %b\1", body)
+        # phi predecessors: the trailing %N of each incoming pair
+        body = re.sub(r"(\[ [^,\]]+, )%(\d+)( ?\])", r"\1%b\2\3", body)
+        # every remaining numbered token is a value
+        body = re.sub(r"%(\d+)", r"%v\1", body)
+        return body
+    text = re.sub(r"define [^\n]*\n(?:(?!define ).)*?\n}", rename_fn, text, flags=re.S)
+    if "%ec3_dropped" in text:
+        blocks = []
+        out_lines = []
+        current_fn = None
+        for line in text.split("\n"):
+            if line.startswith("define "):
+                if current_fn and current_fn.get("needs"):
+                    blocks.append(current_fn)
+                current_fn = {"label": None, "needs": False}
+                out_lines.append(line)
+                continue
+            if current_fn is not None and line.strip() == "br label %ec3_dropped":
+                current_fn["needs"] = True
+            if current_fn is not None and line.startswith("}"):
+                if current_fn.get("needs"):
+                    out_lines.append("")
+                    out_lines.append("ec3_dropped:")
+                    out_lines.append("  unreachable")
+                    out_lines.append("")
+                out_lines.append(line)
+                current_fn = None
+                continue
+            out_lines.append(line)
+        if current_fn and current_fn.get("needs"):
+            out_lines.append("")
+            out_lines.append("ec3_dropped:")
+            out_lines.append("  unreachable")
+            out_lines.append("")
+        text = "\n".join(out_lines)
+
+    # The raiser emits `and void` markers for dropped ops: the instruction
+    # goes, its (absent) result was never read.
+    text = re.sub(r"^\s*(?:%\w+ = )?(?:and|or|xor|add|sub|mul|shl|lshr|ashr|icmp|load|store|trunc|sext|zext|inttoptr|ptrtoint|getelementptr|bitcast) void [^\n]*\n",
+                  "", text, flags=re.M)
+    # Calls with a trailing bare `undef` argument: type it as i32 (the
+    # raiser's working type) so the call is well-formed.
+    text = re.sub(r"(call void @[^(]+\([^)]*), undef\)", r"\1, i32 undef)", text)
+    # Shift/rotate with a dropped operand: the shift amount is undefined,
+    # the mipsel code keeps the operation with an undef amount.
+    text = re.sub(r"^(\s*%\w+ = (?:shl|lshr|ashr) i32 [^,]+), void undef$",
+                  r"\1, undef", text, flags=re.M)
+    text = re.sub(r"^(\s*%\w+ = (?:and|or|xor|add|sub|mul) i32 [^,]+), void undef$",
+                  r"\1, undef", text, flags=re.M)
+    # Stores of values the dropped instructions used to define: the store
+    # goes with its (now undefined) source.
+    # The general case: a store whose source value no longer exists (the
+    # dropped instruction was its only producer). Run AFTER the numbering
+    # pass and repeat until stable, collecting the dead def-use chains.
+    def drop_undefined_uses(t):
+        # The numbering is per-function: v<N> in one function has nothing to
+        # do with v<N> in another, so the defined/used walk is scoped to each
+        # define-block.
+        out = []
+        defined = set()
+        body = []
+
+        def flush_body():
+            nonlocal defined, body
+            if body:
+                out.extend(body)
+            body = []
+            defined = set()
+
+        for line in t.splitlines():
+            if line.startswith("define "):
+                flush_body()
+                out.append(line)
+                continue
+            if line.startswith("}"):
+                flush_body()
+                out.append(line)
+                continue
+            m = re.match(r"^  (%v[0-9]+) =", line)
+            if m:
+                defined.add(m.group(1))
+                body.append(line)
+                continue
+            m = re.match(r"^  (store i32 )(%v[0-9]+)(, )(%v[0-9]+)(,.*)$", line)
+            if m and (m.group(2) not in defined or m.group(4) not in defined):
+                continue  # a store of/into a value this function never defined
+            m = re.match(r"^  (\w+ i[0-9]+ )(%v[0-9]+)(, .*)$", line)
+            if m and m.group(2) not in defined:
+                continue  # a load from a pointer this function never defined
+            body.append(line)
+        flush_body()
+        return "\n".join(out), ["scoped"]
+    for _ in range(8):
+        text, dropped = drop_undefined_uses(text)
+        if not dropped:
+            break
+    # The raiser's operand types do not always line up: insert a real sext
+    # instruction before the consumer (inline casts are constants-only).
+    sext_id = [0]
+    out_lines = []
+    opset = {"add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr"}
+    for line in text.split("\n"):
+        m = re.match(r"^  %\w+ = (\w+) i32 [^,]+, i8 (%v[0-9]+)$", line)
+        if m and m.group(1) in opset:
+            src = m.group(2)
+            sext_id[0] += 1
+            out_lines.append("  %%sext_%d = sext i8 %s to i32" % (sext_id[0], src))
+            out_lines.append(re.sub(r", i8 %v[0-9]+$", ", %%sext_%d" % sext_id[0], line))
+            continue
+        m = re.match(r"^  %\w+ = icmp (\w+) i32 [^,]+, i8 (%v[0-9]+)$", line)
+        if m:
+            src = m.group(2)
+            sext_id[0] += 1
+            out_lines.append("  %%sext_%d = sext i8 %s to i32" % (sext_id[0], src))
+            out_lines.append(re.sub(r", i8 %v[0-9]+$", ", %%sext_%d" % sext_id[0], line))
+            continue
+        out_lines.append(line)
+    return "\n".join(out_lines)
+
+
+def main() -> int:
+    src, dst = sys.argv[1], sys.argv[2]
+    with open(src) as f:
+        text = f.read()
+    fixed = fix(text)
+    with open(dst, "w") as f:
+        f.write(fixed)
+    print("ir_fix: %d -> %d bytes" % (len(text), len(fixed)))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
