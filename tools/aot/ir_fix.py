@@ -52,6 +52,104 @@ def fix(text: str) -> str:
     text = re.sub(r"define [^\n]*\n(?:(?!define ).)*?\n}", rename_fn, text, flags=re.S)
     text = re.sub(r"^\s*(?:%\w+ = )?(?:and|or|xor|add|sub|mul|shl|lshr|ashr|icmp|load|store|trunc|sext|zext|inttoptr|ptrtoint|getelementptr|bitcast) void [^\n]*\n",
                   "", text, flags=re.M)
+    # A trunc of a pointer value: the raised code kept a pointer where the
+    # ARM code had an address-typed int; ptrtoint is the honest form.
+    # The trunc-from-ptr: ptrtoint when the value really is a pointer
+    # (produced by getelementptr/inttoptr), a plain i32 trunc otherwise.
+    ptr_typed2 = set()
+    for line3 in text.split("\n"):
+        m = re.match(r"^  (%\w+) = (?:getelementptr|inttoptr) ", line3)
+        if m:
+            ptr_typed2.add(m.group(1))
+    # The strays from an earlier state: ptrtoint of an i32-typed value.
+    def ptrtoint_fix(m):
+        val = m.group(2)
+        if val.startswith("%stack.") or val in ptr_typed2:
+            return m.group(0)
+        return "%strunc i32 %s to %s" % (m.group(1), val, m.group(3))
+    text = re.sub(r"^(\s*%\w+ = )ptrtoint ptr (%[^,]+) to (i[0-9]+)$",
+                  ptrtoint_fix, text, flags=re.M)
+
+    def trunc_fix(m):
+        val = m.group(2)
+        if val.startswith("%stack."):
+            return "%sptrtoint ptr %s to %s" % (m.group(1), val, m.group(3))
+        if val in ptr_typed2:
+            return "%sptrtoint ptr %s to %s" % (m.group(1), val, m.group(3))
+        return "%strunc i32 %s to %s" % (m.group(1), val, m.group(3))
+    text = re.sub(r"^(\s*%\w+ = )trunc ptr (%[^,]+) to (i[0-9]+)$",
+                  trunc_fix, text, flags=re.M)
+    # Pointer arithmetic the raiser emitted as add/sub on ptr: ptrtoint the
+    # pointer, do the integer math, inttoptr back at the users that need a
+    # pointer. The simplest well-formed form: ptrtoint into a fresh value.
+    def ptr_arith(m):
+        op, lhs, rhs = m.group(2), m.group(3), m.group(4)
+        return ("%s.p = ptrtoint ptr %s to i32\n  %s = %s i32 %s.p, %s"
+                % (m.group(1).strip().lstrip("%").replace(" = ", ""), lhs,
+                   m.group(1).strip().split(" = ")[0], op, lhs, rhs))
+    # The consumer of the ptrtoint'd value typed as ptr on the right side.
+    # The right-side pointer: the stack slot the raiser models, addressed as
+    # an integer offset in the ARM code.
+    # The right-side pointer, addressed as an integer: a real ptrtoint
+    # instruction before the consumer. The pointer itself may be a value
+    # mctoll defined as i32 (the ARM code treated it as an address); the
+    # i32 form is already correct, so only true ptr values need the cast.
+    p2i = [0]
+    out2 = []
+    # The values ALREADY typed as i32 by their own definitions: the p2i pass
+    # must not re-cast them.
+    i32_typed = set()
+    for line3 in text.split("\n"):
+        m = re.match(r"^  (%v[0-9]+) = (?:phi|add|sub|mul|and|or|xor|icmp|load i1|load i32|lshr|shl|trunc) ", line3)
+        if m:
+            i32_typed.add(m.group(1))
+    for line2 in text.split("\n"):
+        m3 = re.match(r"^(\s*%\w+) = (shl|lshr|ashr) ptr (\S+), i32 (\S+)$", line2)
+        if m3:
+            if m3.group(3) in i32_typed:
+                out2.append("%s = %s i32 %s, %s"
+                            % (m3.group(1), m3.group(2), m3.group(3), m3.group(4)))
+                continue
+            if m3.group(3).startswith("%stack."):
+                p2i[0] += 1
+                out2.append("  %%p2i_%d = ptrtoint ptr %s to i32" % (p2i[0], m3.group(3)))
+                out2.append("%s = %s i32 %%p2i_%d, %s"
+                            % (m3.group(1), m3.group(2), p2i[0], m3.group(4)))
+            else:
+                out2.append("%s = %s i32 %s, %s"
+                            % (m3.group(1), m3.group(2), m3.group(3), m3.group(4)))
+            continue
+        m1 = re.match(r"^(\s*%\w+) = (add|sub|mul|and|or|xor) ptr (\S+), i32 (\S+)$", line2)
+        if m1:
+            if m1.group(3) in i32_typed:
+                # The pointer operand is already an i32 value: plain add.
+                out2.append("%s = %s i32 %s, %s"
+                            % (m1.group(1), m1.group(2), m1.group(3), m1.group(4)))
+                continue
+            p2i[0] += 1
+            out2.append("  %%p2i_%d = ptrtoint ptr %s to i32" % (p2i[0], m1.group(3)))
+            out2.append("%s = %s i32 %%p2i_%d, %s"
+                        % (m1.group(1), m1.group(2), p2i[0], m1.group(4)))
+            continue
+        m2 = re.match(r"^(\s*%\w+ = (?:add|sub|mul|and|or|xor) i32 [^,]+), ptr (\S+)$", line2)
+        if m2:
+            rhs = m2.group(2)
+            if rhs in i32_typed:
+                out2.append(m2.group(1) + ", " + rhs)
+                continue
+            if rhs.startswith("%stack."):
+                # A real pointer (the raiser's stack slot): ptrtoint it.
+                p2i[0] += 1
+                out2.append("  %%p2i_%d = ptrtoint ptr %s to i32" % (p2i[0], rhs))
+                out2.append(m2.group(1) + ", %p2i_" + str(p2i[0]))
+                continue
+            else:
+                # An i32-valued name: the ARM code computed the address as an
+                # integer; the add is integer arithmetic on it.
+                out2.append(m2.group(1) + ", " + rhs)
+            continue
+        out2.append(line2)
+    text = "\n".join(out2)
     # Calls with a trailing bare `undef` argument: type it as i32 (the
     # raiser's working type) so the call is well-formed.
     text = re.sub(r"(call void @[^(]+\([^)]*), undef\)", r"\1, i32 undef)", text)
@@ -220,6 +318,14 @@ def fix(text: str) -> str:
     while dropped_now[0]:
         dropped_now[0] = 0
         text = drop_dead_use_lines(text)
+
+    # A second scoped pass after the renumber: the cross-function numbering
+    # reuse can leave a store whose source is undefined under the FINAL
+    # names; the DCE above ran under the pre-rename ones.
+    for _ in range(8):
+        text, dropped = drop_undefined_uses(text)
+        if not dropped:
+            break
 
     # The raiser's operand types do not always line up: insert a real sext
     # instruction before the consumer (inline casts are constants-only).
