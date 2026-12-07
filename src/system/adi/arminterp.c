@@ -262,7 +262,7 @@ static void ai_step_thumb(arm_interp_t *ai) {
 	uint32_t next = pc0 + ((hw & 0xE000) == 0xE000 &&
 			       (hw & 0x1800) != 0x0000
 			       ? 4 : 2); /* 32-bit T2 instructions */
-	uint32_t nextpc = pc0 + 2;
+	uint32_t nextpc = next;
 
 	/* the IT condition for this instruction */
 	uint32_t cond = 0xe;
@@ -273,7 +273,7 @@ static void ai_step_thumb(arm_interp_t *ai) {
 	}
 	if (cond != 0xf && !ai_cond(ai, cond)) {
 		/* a conditional-fail still consumes 32-bit forms */
-		ai->r[15] = nextpc;
+		ai->r[15] = nextpc | 1u;
 		return;
 	}
 
@@ -290,32 +290,27 @@ static void ai_step_thumb(arm_interp_t *ai) {
 		uint32_t rn = (w >> 16) & 0xf;
 		uint32_t rd = (w >> 8) & 0xf;
 		uint32_t rm = w & 0xf;
-		/* the branch family (hw2 bits 15..14 = 11) */
-		if ((hw2 & 0xD000) == 0xD000) {
-			if ((hw2 & 0x1000) == 0) {
-				if ((hw2 & 0x8000) == 0) {
-					/* B<cc>.W (T3) */
-					uint32_t c = (hw >> 6) & 0xf;
-					int32_t off = ((w >> 26) & 1)
-						      << 20; /* S */
-					off |= ((~((hw2 >> 13) & 1) ^
-						 ((w >> 26) & 1)) & 1)
-						       << 19; /* J1 */
-					off |= ((~((hw2 >> 11) & 1) ^
-						 ((w >> 26) & 1)) & 1)
-						       << 18; /* J2 */
-					off |= ((hw >> 0) & 0x3f) << 12;
-					off |= ((hw2 >> 0) & 0x7ff) << 1;
-					if (off & 0x100000)
-						off -= 0x200000;
-					if (ai_cond(ai, c)) {
-						ai->r[15] = pc0 + off;
-						return;
-					}
-					ai->r[15] = nextpc;
-					return;
-				}
-				/* BL/BLX (T1) */
+		/* the branch family: hw2 bits 15..14 = 11 (BL/BLX) or
+		 * 10 (B.W T3/T4); the DP/load-store use 00/01 */
+		if ((hw2 & 0xC000) == 0xC000) {
+			/* BL (bit 12 = 1, the Thumb target) / BLX (bit
+			 * 12 = 0, the ARM target) */
+			int32_t off = ((w >> 26) & 1) << 24;
+			off |= ((~((hw2 >> 13) & 1) ^ ((w >> 26) & 1)) & 1)
+				       << 23;
+			off |= ((~((hw2 >> 11) & 1) ^ ((w >> 26) & 1)) & 1)
+				       << 22;
+			off |= (hw & 0x3ff) << 12;
+			off |= ((hw2 >> 1) & 0x7ff) << 1;
+			if (off & 0x1000000)
+				off -= 0x2000000;
+			ai->r[14] = nextpc | 1u;
+			ai->r[15] = (pc0 + off) | ((hw2 & 0x1000) ? 1u : 0u);
+			return;
+		}
+		if ((hw2 & 0xC000) == 0x8000) {
+			if (hw2 & 0x1000) {
+				/* B.W (T4) */
 				int32_t off = ((w >> 26) & 1) << 24;
 				off |= ((~((hw2 >> 13) & 1) ^
 					 ((w >> 26) & 1)) & 1)
@@ -323,31 +318,29 @@ static void ai_step_thumb(arm_interp_t *ai) {
 				off |= ((~((hw2 >> 11) & 1) ^
 					 ((w >> 26) & 1)) & 1)
 					       << 22;
-				off |= ((hw & 0x3ff)) << 12;
-				off |= ((hw2 >> 1) & 0x7ff) << 1;
+				off |= (hw & 0x3ff) << 12;
+				off |= (hw2 & 0x7ff) << 1;
 				if (off & 0x1000000)
 					off -= 0x2000000;
-				ai->r[14] = (nextpc + 1) & ~1u;
-				ai->r[15] = (pc0 + off) & ~1u;
-				if (hw2 & 1)
-					ai->r[15] = pc0 + off; /* stay Thumb?? */
-				/* BLX: bit0 of hw2 selects the target
-				 * state (1 = Thumb, 0 = ARM) */
-				if (hw2 & 1)
-					ai->r[15] |= 1u;
+				ai->r[15] = (pc0 + off) | 1u;
 				return;
 			}
-			/* B.W (T4) */
-			int32_t off = ((w >> 26) & 1) << 24;
+			/* B<cc>.W (T3) */
+			uint32_t c = (hw >> 6) & 0xf;
+			int32_t off = ((w >> 26) & 1) << 20;
 			off |= ((~((hw2 >> 13) & 1) ^ ((w >> 26) & 1)) & 1)
-				       << 23;
+				       << 19;
 			off |= ((~((hw2 >> 11) & 1) ^ ((w >> 26) & 1)) & 1)
-				       << 22;
-			off |= (hw & 0x3ff) << 12;
+				       << 18;
+			off |= (hw & 0x3f) << 12;
 			off |= (hw2 & 0x7ff) << 1;
-			if (off & 0x1000000)
-				off -= 0x2000000;
-			ai->r[15] = (pc0 + off) | 1u;
+			if (off & 0x100000)
+				off -= 0x200000;
+			if (ai_cond(ai, c)) {
+				ai->r[15] = (pc0 + off) | 1u;
+				return;
+			}
+			ai->r[15] = nextpc | 1u;
 			return;
 		}
 		/* LDM / STM (T2) */
@@ -367,10 +360,7 @@ static void ai_step_thumb(arm_interp_t *ai) {
 					continue;
 				if (L) {
 					uint32_t v = ai_ld(ai, addr);
-					if (i == 15)
-						ai->r[15] = v & ~1u;
-					else
-						ai->r[i] = v;
+					ai->r[i] = v; /* pc keeps bit 0 */
 				} else {
 					ai_st(ai, addr, i == 15 ? pc0 + 4
 								: ai->r[i]);
@@ -380,7 +370,7 @@ static void ai_step_thumb(arm_interp_t *ai) {
 			if (Wb && rn != 15)
 				ai->r[rn] = (!P && U) ? wb + cnt * 4 : wb;
 			if (!(list & 0x8000))
-				ai->r[15] = nextpc;
+				ai->r[15] = nextpc | 1u;
 			return;
 		}
 		/* LDRD / STRD (T1) */
@@ -404,7 +394,7 @@ static void ai_step_thumb(arm_interp_t *ai) {
 			}
 			if (Wb)
 				ai->r[rn] = ai->r[rn] + (U ? imm : -imm);
-			ai->r[15] = nextpc;
+			ai->r[15] = nextpc | 1u;
 			return;
 		}
 		/* load/store single (T2/T3): 0xf8xx */
@@ -457,10 +447,7 @@ static void ai_step_thumb(arm_interp_t *ai) {
 						  (int16_t)h
 						: h;
 				}
-				if (rd == 15)
-					ai->r[15] = v & ~1u;
-				else
-					ai->r[rd] = v;
+				ai->r[rd] = v; /* pc keeps bit 0 */
 			} else {
 				uint32_t v = ai->r[rd];
 				if (size == 4)
@@ -487,7 +474,7 @@ static void ai_step_thumb(arm_interp_t *ai) {
 							(U ? off : -off)
 					      : ai->r[rn] +
 							(U ? off : -off);
-			ai->r[15] = nextpc;
+			ai->r[15] = nextpc | 1u;
 			return;
 		}
 		/* data processing (shifted register, T2): 0xea00-0xebff */
@@ -517,7 +504,7 @@ static void ai_step_thumb(arm_interp_t *ai) {
 			if (S)
 				ai_setnz(ai, res);
 			ai->r[rd] = res;
-			ai->r[15] = nextpc;
+			ai->r[15] = nextpc | 1u;
 			return;
 		}
 		/* data processing (modified immediate, T2): 0xf000-0xf3ff */
@@ -550,7 +537,7 @@ static void ai_step_thumb(arm_interp_t *ai) {
 			case 2: res = a ^ b; break;      /* EOR */
 			case 4: res = a + b; break;      /* ADD */
 			case 8: ai_setnz(ai, a & b);     /* TST */
-				ai->r[15] = nextpc;
+				ai->r[15] = nextpc | 1u;
 				return;
 			case 10: {                       /* CMP */
 				int32_t d = (int64_t)a - (int64_t)b >
@@ -566,7 +553,7 @@ static void ai_step_thumb(arm_interp_t *ai) {
 						? 1u
 						: 0u)
 						   << 28;
-				ai->r[15] = nextpc;
+				ai->r[15] = nextpc | 1u;
 				return;
 			}
 			case 11: res = a | ~b; break;    /* CMN via ORN?? */
@@ -580,7 +567,7 @@ static void ai_step_thumb(arm_interp_t *ai) {
 			if (S)
 				ai_setnz(ai, res);
 			ai->r[rd] = res;
-			ai->r[15] = nextpc;
+			ai->r[15] = nextpc | 1u;
 			return;
 		}
 		ai_thumb_undef(ai, pc0, hw, hw2);
@@ -692,9 +679,10 @@ static void ai_step_thumb(arm_interp_t *ai) {
 		}
 		if ((hw & 0x8700) == 0x4700) { /* BX/BLX reg */
 			uint32_t target = ai->r[(hw >> 3) & 0xf];
-			if ((hw & 0x80) && (hw & 0x40) == 0)
-				ai->r[14] = nextpc | 1u; /* BLX */
-			ai->r[15] = target;
+			if ((hw & 0x80) && !(hw & 0x40))
+				ai->r[14] = nextpc | 1u; /* BLX: the
+							  * return = Thumb */
+			ai->r[15] = target; /* bit 0 = the state */
 			return;
 		}
 		if ((hw & 0x8000) == 0x4000 && (hw & 0x0c00) == 0x0400) {
@@ -858,7 +846,7 @@ static void ai_step_thumb(arm_interp_t *ai) {
 			uint32_t i = (hw >> 9) & 1;
 			uint32_t imm = ((i << 6) | ((hw >> 3) & 0x1f)) << 1;
 			if (ai->r[rn] == 0) {
-				ai->r[15] = (pc0 + 4 + imm) & ~3u;
+				ai->r[15] = ((pc0 + 4 + imm) & ~3u) | 1u;
 				return;
 			}
 			break;
@@ -868,7 +856,7 @@ static void ai_step_thumb(arm_interp_t *ai) {
 			uint32_t i = (hw >> 9) & 1;
 			uint32_t imm = ((i << 6) | ((hw >> 3) & 0x1f)) << 1;
 			if (ai->r[rn] != 0) {
-				ai->r[15] = (pc0 + 4 + imm) & ~3u;
+				ai->r[15] = ((pc0 + 4 + imm) & ~3u) | 1u;
 				return;
 			}
 			break;
@@ -898,15 +886,12 @@ static void ai_step_thumb(arm_interp_t *ai) {
 				if (!(list & (1u << i)))
 					continue;
 				uint32_t v = ai_ld(ai, addr);
-				if (i == 15)
-					ai->r[15] = v & ~1u;
-				else
-					ai->r[i] = v;
+				ai->r[i] = v; /* pc keeps bit 0 */
 				addr += 4;
 			}
 			ai->r[13] = ai->r[13] + cnt * 4;
 			if (!(list & 0x8000))
-				ai->r[15] = nextpc;
+				ai->r[15] = nextpc | 1u;
 			return;
 		}
 		if ((hw & 0xFF00) == 0xBF00) { /* IT / NOP / hints */
@@ -961,7 +946,7 @@ static void ai_step_thumb(arm_interp_t *ai) {
 		if (off & 0x80)
 			off -= 0x100;
 		if (ai_cond(ai, c)) {
-			ai->r[15] = pc0 + off * 2;
+			ai->r[15] = (pc0 + off * 2) | 1u;
 			return;
 		}
 		break;
@@ -971,7 +956,7 @@ static void ai_step_thumb(arm_interp_t *ai) {
 			int32_t off = hw & 0x7ff;
 			if (off & 0x400)
 				off -= 0x800;
-			ai->r[15] = pc0 + off * 2;
+			ai->r[15] = (pc0 + off * 2) | 1u;
 			return;
 		}
 		ai_thumb_undef(ai, pc0, hw, 0);
@@ -982,7 +967,7 @@ static void ai_step_thumb(arm_interp_t *ai) {
 		ai_thumb_undef(ai, pc0, hw, 0);
 		return;
 	}
-	ai->r[15] = nextpc;
+	ai->r[15] = nextpc | 1u;
 }
 
 static int g_trace = -1;
@@ -1384,13 +1369,14 @@ static void ai_step(arm_interp_t *ai) {
 			ai->r[15] = next;
 			return;
 		}
-		/* BX/BLX (register) */
+		/* BX/BLX (register): the target's bit 0 carries the
+		 * Thumb state -- keep it */
 		if ((w & 0x0FFFFFF0) == 0x012FFF10 ||
 		    (w & 0x0FFFFFF0) == 0x012FFF30) {
 			uint32_t target = ai->r[rm];
 			if ((w >> 5) & 1)
 				ai->r[14] = pc + 4;
-			ai->r[15] = target & ~1u;
+			ai->r[15] = target;
 			return;
 		}
 		/* CLZ */
@@ -2459,9 +2445,9 @@ static int run_init(arm_interp_t *ai, const void *elf, size_t len,
 					break;
 				/* the array entries are R_ARM_RELATIVE-
 				 * relocated already (no extra bias); the
-				 * Thumb ones (bit 0) need the Thumb
-				 * decoder — skipped loudly for now */
-				if (fn && !(fn & 1)) {
+				 * Thumb ones (bit 0) run through the
+				 * Thumb decoder */
+				if (fn) {
 					if (getenv("AI_RELOC_DEBUG") && j < 16)
 						fprintf(stderr,
 							"  ctor[%u] = %#x\n",
