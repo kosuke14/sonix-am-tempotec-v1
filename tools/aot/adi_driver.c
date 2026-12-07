@@ -60,6 +60,14 @@ static void bkpt_handler(int sig, siginfo_t *si, void *uc) {
 		*((unsigned *)((char *)uc + 20 + 48)),
 		UC_SP(uc),
 		g_ssc_base ? *(unsigned *)(UC_R4(uc) + 8) : 0);
+	{
+		unsigned r4 = UC_R4(uc);
+		if (r4 > 0x1000 && r4 < 0xfffff000) {
+			for (unsigned k = 0; k < 16; k++)
+				fprintf(stderr, "  [r4+%02x] = %08x\n",
+					k * 4, *(unsigned *)(r4 + k * 4));
+		}
+	}
 	if (kind == 1)
 		UC_PC(uc) = *((unsigned *)((char *)uc + 20 + 12 +
 					   4 * g_probes_pi->reg)) & ~1u;
