@@ -431,6 +431,25 @@ static void register_exts(arm_interp_t *ai) {
 	arm_interp_set_ext(ai, "__cxa_throw", h_noop, 0);
 	arm_interp_set_ext(ai, "__gxx_personality_v0", h_noop, 0);
 	arm_interp_set_ext(ai, "_ZSt9terminatev", h_abort, 0);
+	/* the bionic strays the core's PLT reaches */
+	arm_interp_set_ext(ai, "__errno", h_noop1, 0);
+	arm_interp_set_ext(ai, "arc4random", h_noop, 0);
+	arm_interp_set_ext(ai, "gettimeofday", h_noop, 0);
+	arm_interp_set_ext(ai, "__system_property_get", h_noop, 0);
+	arm_interp_set_ext(ai, "pthread_rwlock_destroy", h_noop, 0);
+	arm_interp_set_ext(ai, "pthread_rwlock_init", h_noop, 0);
+	arm_interp_set_ext(ai, "pthread_rwlock_rdlock", h_noop, 0);
+	arm_interp_set_ext(ai, "pthread_rwlock_unlock", h_noop, 0);
+	arm_interp_set_ext(ai, "pthread_rwlock_wrlock", h_noop, 0);
+	arm_interp_set_ext(ai, "chmod", h_noop, 0);
+	arm_interp_set_ext(ai, "mkdir", h_noop, 0);
+	arm_interp_set_ext(ai, "fstat", h_noop, 0);
+	arm_interp_set_ext(ai, "ftruncate", h_noop, 0);
+	arm_interp_set_ext(ai, "lstat", h_noop, 0);
+	arm_interp_set_ext(ai, "umask", h_noop, 0);
+	arm_interp_set_ext(ai, "strncpy", h_strcpy, 0);
+	arm_interp_set_ext(ai, "__gnu_Unwind_Find_exidx", h_noop, 0);
+	arm_interp_set_ext(ai, "__cxa_call_unexpected", h_noop, 0);
 }
 
 int armbridge_core_lookup(const char *name, uint32_t *out) {
@@ -456,18 +475,16 @@ static void adi_ensure(void) {
 		abort();
 	}
 	register_exts(g_ai);
-	/* the core first (its relocations bind against the registered
-	 * stations), then the SSC image, then the C++ runtime closure
-	 * the obfuscated frames carry pointers into */
-	arm_interp_activate(g_ai, 0);
+	/* map EVERYTHING first (no relocations), then activate in the
+	 * dependency order -- the cross-image symbol resolution only
+	 * sees the images mapped before the relocation pass, and the
+	 * stations freeze there */
 	size_t slen = (size_t)(adi_ssc_elf_end - adi_ssc_elf_data);
 	if (slen) {
 		if (arm_interp_map_image(g_ai, adi_ssc_elf_data, slen,
 					 AI_SSC_BASE))
 			fprintf(stderr,
 				"arminterp: ssc image map failed\n");
-		else
-			arm_interp_activate(g_ai, 1);
 	}
 	static const struct {
 		const unsigned char *data, *end;
@@ -486,13 +503,17 @@ static void adi_ensure(void) {
 		if (!clen)
 			continue;
 		if (arm_interp_map_image(g_ai, closure[ci].data, clen,
-					 closure[ci].bias)) {
+					 closure[ci].bias))
 			fprintf(stderr, "arminterp: %s map failed\n",
 				closure[ci].name);
-			continue;
-		}
-		arm_interp_activate(g_ai, 2 + ci);
 	}
+	/* the activation order: the core, the runtime closure, the SSC
+	 * last (its imports resolve against everything) */
+	arm_interp_activate(g_ai, 0);
+	for (unsigned ci = 0; ci < sizeof(closure) / sizeof(closure[0]);
+	     ci++)
+		arm_interp_activate(g_ai, 2 + ci);
+	arm_interp_activate(g_ai, 1);
 	g_inited = 1;
 }
 
