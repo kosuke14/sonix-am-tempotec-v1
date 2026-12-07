@@ -481,21 +481,24 @@ static void ai_step_thumb(arm_interp_t *ai) {
 		if ((hw & 0xFE00) == 0xEA00) {
 			uint32_t op = (hw >> 5) & 0xf;
 			uint32_t S = (hw >> 4) & 1;
+			int carry = (int)((ai->cpsr >> 29) & 1);
 			uint32_t imm3 = (hw2 >> 12) & 7;
 			uint32_t imm2 = (hw2 >> 6) & 3;
 			uint32_t sh_t = (hw2 >> 4) & 3;
-			int carry = (int)((ai->cpsr >> 29) & 1);
 			uint32_t b = ai_shf(ai, ai->r[rm], sh_t,
 					    (imm3 << 2) | imm2, &carry);
 			uint32_t a = rn == 15 ? pc0 + 4 : ai->r[rn];
 			uint32_t res = 0;
 			switch (op) {
-			case 0: res = a & b; break;
-			case 1: res = a | b; break;
-			case 2: res = a ^ b; break;
-			case 3: res = b; break; /* ORN?? */
-			case 6: res = a + b; break; /* ADC?? */
-			case 13: res = a - b; break; /* SUB */
+			case 0: res = a & b; break;      /* AND */
+			case 1: res = a & ~b; break;     /* BIC */
+			case 2: res = a | b; break;      /* ORR */
+			case 3: res = a | ~b; break;     /* ORN */
+			case 4: res = a ^ b; break;      /* EOR */
+			case 8: res = a + b; break;      /* ADD */
+			case 9: res = a + b + (uint32_t)carry; break; /* ADC */
+			case 11: res = a - b - (1 - (uint32_t)carry); break; /* SBC */
+			case 13: res = a - b; break;     /* SUB */
 			case 14: res = a + ~b + 1; break; /* RSB */
 			default:
 				ai_thumb_undef(ai, pc0, hw, hw2);
@@ -509,6 +512,7 @@ static void ai_step_thumb(arm_interp_t *ai) {
 		}
 		/* data processing (modified immediate, T2): 0xf000-0xf3ff */
 		if ((hw & 0xFB00) == 0xF000 || (hw & 0xFB80) == 0xF080) {
+			int carry = (int)((ai->cpsr >> 29) & 1);
 			/* the imm12: i:imm3:imm8 rotate-expansion */
 			uint32_t i = (hw >> 10) & 1;
 			uint32_t imm3 = (hw2 >> 12) & 7;
@@ -532,33 +536,46 @@ static void ai_step_thumb(arm_interp_t *ai) {
 			uint32_t a = rn == 15 ? pc0 + 4 : ai->r[rn];
 			uint32_t res = 0;
 			switch (op) {
-			case 0: res = a & b; break;      /* AND */
-			case 1: res = a | b; break;      /* ORR */
-			case 2: res = a ^ b; break;      /* EOR */
-			case 4: res = a + b; break;      /* ADD */
-			case 8: ai_setnz(ai, a & b);     /* TST */
-				ai->r[15] = nextpc | 1u;
-				return;
-			case 10: {                       /* CMP */
-				int32_t d = (int64_t)a - (int64_t)b >
-						    0x7fffffffLL ?
-						   0 : 0;
-				(void)d;
-				uint32_t r = a - b;
-				ai_setnz(ai, r);
-				ai->cpsr = (ai->cpsr & ~(1u << 29)) |
-					   (a >= b ? 1u : 0u) << 29;
-				ai->cpsr = (ai->cpsr & ~(1u << 28)) |
-					   (((a ^ b) & (a ^ r)) & 0x80000000u
-						? 1u
-						: 0u)
-						   << 28;
-				ai->r[15] = nextpc | 1u;
-				return;
-			}
-			case 11: res = a | ~b; break;    /* CMN via ORN?? */
-			case 12: res = a | b; break;     /* ORR dup */
-			case 13: res = a - b; break;     /* SUB */
+			case 0:                          /* AND / TST */
+				res = a & b;
+				if (rd == 15) {
+					ai_setnz(ai, res);
+					ai->r[15] = nextpc | 1u;
+					return;
+				}
+				break;
+			case 1: res = a & ~b; break;     /* BIC */
+			case 2: res = a | b; break;      /* ORR */
+			case 3: res = a | ~b; break;     /* ORN */
+			case 4:                          /* EOR / TEQ */
+				res = a ^ b;
+				if (rd == 15) {
+					ai_setnz(ai, res);
+					ai->r[15] = nextpc | 1u;
+					return;
+				}
+				break;
+			case 8:                          /* ADD / CMN */
+				res = a + b;
+				if (rd == 15) {
+					ai_setnz(ai, res);
+					ai->r[15] = nextpc | 1u;
+					return;
+				}
+				break;
+			case 9: res = a + b + (uint32_t)carry; break; /* ADC */
+			case 11: res = a - b - (1 - (uint32_t)carry); break; /* SBC */
+			case 13:                         /* SUB / CMP */
+				res = a - b;
+				if (rd == 15) {
+					ai_setnz(ai, res);
+					ai->cpsr = (ai->cpsr & ~(1u << 29)) |
+						   (a >= b ? 1u : 0u) << 29;
+					ai->r[15] = nextpc | 1u;
+					return;
+				}
+				break;
+			case 14: res = a + ~b + 1; break; /* RSB */
 			case 15: res = ~b; break;        /* MVN */
 			default:
 				ai_thumb_undef(ai, pc0, hw, hw2);
@@ -708,7 +725,19 @@ static void ai_step_thumb(arm_interp_t *ai) {
 				ai->r[rd] = ai->r[rm];
 			break;
 		}
-		if ((hw & 0xFE00) == 0x5C00 || (hw & 0xFE00) == 0x5600) {
+		if ((hw & 0xF800) == 0xB000) { /* SXTH/SXTB/UXTH/UXTB */
+			uint32_t rd = hw & 7, rm = (hw >> 3) & 7;
+			uint32_t op = (hw >> 6) & 3;
+			uint32_t v = ai->r[rm] & 0xffff;
+			switch (op) {
+			case 0: ai->r[rd] = (uint32_t)(int32_t)(int16_t)v; break;
+			case 1: ai->r[rd] = (uint32_t)(int32_t)(int8_t)v; break;
+			case 2: ai->r[rd] = v; break;
+			case 3: ai->r[rd] = v & 0xff; break;
+			}
+			break;
+		}
+		if ((hw & 0xFE00) == 0x5600) {
 			/* LDRSB/LDRSH reg */
 			uint32_t rd = hw & 7, rn = (hw >> 3) & 7;
 			uint32_t rm = (hw >> 6) & 7;
@@ -776,9 +805,55 @@ static void ai_step_thumb(arm_interp_t *ai) {
 		ai_thumb_undef(ai, pc0, hw, 0);
 		return;
 	}
-	case 0x5: /* handled above */
-		ai_thumb_undef(ai, pc0, hw, 0);
-		return;
+	case 0x5: { /* load/store register-offset (the op = bits 11..9) */
+		uint32_t op = (hw >> 9) & 7;
+		uint32_t rd = hw & 7, rn = (hw >> 3) & 7;
+		uint32_t rm = (hw >> 6) & 7;
+		uint32_t addr = ai->r[rn] + ai->r[rm];
+		uint8_t *q;
+		switch (op) {
+		case 0: ai_st(ai, addr, ai->r[rd]); break;
+		case 1: { /* STRH */
+			q = ai_mem(ai, addr, 2);
+			if (!q) { ai->running = 0; return; }
+			q[0] = ai->r[rd] & 0xff;
+			q[1] = (ai->r[rd] >> 8) & 0xff;
+			break;
+		}
+		case 2: { /* STRB */
+			q = ai_mem(ai, addr, 1);
+			if (!q) { ai->running = 0; return; }
+			*q = ai->r[rd] & 0xff;
+			break;
+		}
+		case 3: { /* LDRSB */
+			q = ai_mem(ai, addr, 1);
+			if (!q) { ai->running = 0; return; }
+			ai->r[rd] = (uint32_t)(int32_t)(int8_t)*q;
+			break;
+		}
+		case 4: ai->r[rd] = ai_ld(ai, addr); break;
+		case 5: { /* LDRH */
+			uint16_t h = ai_ldh(ai, addr);
+			if (!ai->running) return;
+			ai->r[rd] = h;
+			break;
+		}
+		case 6: { /* LDRB */
+			q = ai_mem(ai, addr, 1);
+			if (!q) { ai->running = 0; return; }
+			ai->r[rd] = *q;
+			break;
+		}
+		case 7: { /* LDRSH */
+			uint16_t h = ai_ldh(ai, addr);
+			if (!ai->running) return;
+			ai->r[rd] = (uint32_t)(int32_t)(int16_t)h;
+			break;
+		}
+		}
+		break;
+	}
 	case 0x6: case 0x7: { /* STR/LDR imm (word/byte) */
 		uint32_t L = (hw >> 11) & 1;
 		uint32_t B = (hw >> 12) & 1;
@@ -832,7 +907,19 @@ static void ai_step_thumb(arm_interp_t *ai) {
 		ai->r[rd] = ((hw & 0x800) ? ai->r[13] : pc0 + 4) + off;
 		break;
 	}
-	case 0xb: { /* misc: add/sub sp, cbz/cbnz, push/pop, it */
+	case 0xb: { /* misc: extends, add/sub sp, cbz/cbnz, push/pop, it */
+		if ((hw & 0xF800) == 0xB000) { /* SXTH/SXTB/UXTH/UXTB */
+			uint32_t rd = hw & 7, rm = (hw >> 3) & 7;
+			uint32_t op = (hw >> 6) & 3;
+			uint32_t v = ai->r[rm] & 0xffff;
+			switch (op) {
+			case 0: ai->r[rd] = (uint32_t)(int32_t)(int16_t)v; break;
+			case 1: ai->r[rd] = (uint32_t)(int32_t)(int8_t)v; break;
+			case 2: ai->r[rd] = v; break;
+			case 3: ai->r[rd] = v & 0xff; break;
+			}
+			break;
+		}
 		if ((hw & 0xFF00) == 0xB000) { /* ADD sp, imm7 */
 			ai->r[13] += ((hw & 0x7f)) * 4;
 			break;
@@ -1113,7 +1200,9 @@ static void ai_step(arm_interp_t *ai) {
 			if (Wb && rn != 15)
 				ai->r[rn] = P ? addr
 					      : rnv + (U ? off : -off);
-			ai->r[15] = next;
+			/* a pc load carries the target (the PLT jump) */
+			if (rd != 15)
+				ai->r[15] = next;
 			return;
 		}
 		if (!(w & 0x10)) { /* the 011 space: register offset */
@@ -1990,7 +2079,8 @@ static void ai_ext_call(arm_interp_t *ai) {
 			ai->r[14]);
 	uint32_t ret = e->fn(ai, e->ud);
 	ai->r[0] = ret;
-	ai->r[15] = ai->r[14] & ~1u;
+	/* the lr bit 0 carries the return state (Thumb/ARM) */
+	ai->r[15] = ai->r[14];
 }
 
 uint32_t arm_interp_arg(arm_interp_t *ai, int n) {
