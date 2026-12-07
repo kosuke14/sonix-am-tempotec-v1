@@ -61,15 +61,16 @@ static uint8_t *ai_ptr(arm_interp_t *ai, uint32_t addr, uint32_t len) {
 		if (off < ai->imgs[i].len && len <= ai->imgs[i].len - off)
 			return ai->imgs[i].base + off;
 	}
-	if (addr >= AI_HEAP_BASE &&
-	    addr + len <= AI_HEAP_BASE + AI_HEAP_SIZE)
+	if (addr >= AI_HEAP_BASE && addr - AI_HEAP_BASE < AI_HEAP_SIZE &&
+	    len <= AI_HEAP_SIZE - (addr - AI_HEAP_BASE))
 		return ai->imgs[0].base + ai->imgs[0].len + AI_STACK_SIZE +
 		       (addr - AI_HEAP_BASE);
 	return NULL;
 }
 
 static uint8_t *ai_stack_ptr(arm_interp_t *ai, uint32_t addr, uint32_t len) {
-	if (addr >= AI_STACK_BASE && addr + len <= AI_STACK_BASE + AI_STACK_SIZE)
+	if (addr >= AI_STACK_BASE && addr - AI_STACK_BASE < AI_STACK_SIZE &&
+	    len <= AI_STACK_SIZE - (addr - AI_STACK_BASE))
 		return ai->imgs[0].base + ai->imgs[0].len +
 		       (addr - AI_STACK_BASE);
 	return NULL;
@@ -343,8 +344,8 @@ static void ai_step_thumb(arm_interp_t *ai) {
 			ai->r[15] = nextpc | 1u;
 			return;
 		}
-		/* LDM / STM (T2) */
-		if ((hw & 0xFE50) == 0xE800) {
+		/* LDM / STM (T2): bit 6 = 0 (the dual forms have 1) */
+		if ((hw & 0xFE40) == 0xE800) {
 			uint32_t P = (hw >> 8) & 1, U = (hw >> 7) & 1;
 			uint32_t Wb = (hw >> 5) & 1, L = (hw >> 4) & 1;
 			uint32_t list = hw2;
@@ -510,8 +511,23 @@ static void ai_step_thumb(arm_interp_t *ai) {
 			ai->r[15] = nextpc | 1u;
 			return;
 		}
-		/* data processing (modified immediate, T2): 0xf000-0xf3ff */
-		if ((hw & 0xFB00) == 0xF000 || (hw & 0xFB80) == 0xF080) {
+		/* MOVW / MOVT (T2): hw1 = 11110 i 0 11 00 Rd */
+		if ((hw & 0xFBF0) == 0xF240 || (hw & 0xFBF0) == 0xF2C0) {
+			uint32_t rdt = (hw2 >> 8) & 0xf;
+			uint32_t imm16 = (((hw >> 0) & 0xf) << 12) |
+					 (hw2 & 0xfff);
+			if ((hw & 0xFBF0) == 0xF240)
+				ai->r[rdt] = imm16;
+			else
+				ai->r[rdt] = (imm16 << 16) |
+					     (ai->r[rdt] & 0xffff);
+			ai->r[15] = nextpc | 1u;
+			return;
+		}
+		/* data processing (modified immediate, T2): hw1 =
+		 * 11110xxx with hw2 bits 15..14 < 10 (the branches are
+		 * handled above) */
+		if ((hw & 0xF800) == 0xF000) {
 			int carry = (int)((ai->cpsr >> 29) & 1);
 			/* the imm12: i:imm3:imm8 rotate-expansion */
 			uint32_t i = (hw >> 10) & 1;
