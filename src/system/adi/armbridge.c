@@ -482,9 +482,24 @@ int JNI_OnLoad(void *vm, void *reserved) {
 #define SSC_PROV_DESTROY     0x139510u
 #define SSC_DISPOSE          0x138fbcu
 
+/* The string arguments ride in the interpreter's stack window (below
+ * the call frames, above the guard): the obfuscated dispatch mixes the
+ * pointer VALUES into its frame math, and the real process hands stack
+ * pointers — a heap pointer shifts the mixed values into a different
+ * class. A static bump in [0x7fff0000, 0x7fff0000 + 0xe000) keeps them
+ * clear of the call frames that grow down from 0x7ffff000. */
+#define SSC_STR_BASE 0x7fff0000u
+#define SSC_STR_SIZE 0x0000e000u
+
+static uint32_t g_str_top = SSC_STR_BASE;
+
 static uint32_t ssc_str_in(arm_interp_t *ai, const char *s) {
-	uint32_t p = arm_interp_alloc(ai, strlen(s) + 1);
-	arm_interp_write(ai, p, s, (uint32_t)strlen(s) + 1);
+	uint32_t len = (uint32_t)strlen(s) + 1;
+	if (g_str_top + len > SSC_STR_BASE + SSC_STR_SIZE)
+		g_str_top = SSC_STR_BASE; /* wrap for the next run */
+	uint32_t p = g_str_top;
+	g_str_top = (p + len + 15u) & ~15u;
+	arm_interp_write(ai, p, s, len);
 	return p;
 }
 

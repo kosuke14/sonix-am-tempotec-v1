@@ -214,12 +214,32 @@ static int g_trace = -1;
 static long g_steps;
 
 static int g_pctrace = -1;
+static uint32_t g_watch_pc = 0;
+static int g_watch_init = 0;
 
 static void ai_step(arm_interp_t *ai) {
 	uint32_t pc = ai->r[15];
 	uint32_t w = ai_ld(ai, pc);
 	if (!ai->running)
 		return;
+	if (!g_watch_init) {
+		g_watch_init = 1;
+		const char *e = getenv("AI_WATCH_PC");
+		if (e)
+			g_watch_pc = (uint32_t)strtoul(e, NULL, 16);
+	}
+	if (g_watch_pc && pc == g_watch_pc) {
+		fprintf(stderr,
+			"WATCH pc=%08x: r0=%08x r1=%08x r2=%08x r3=%08x "
+			"r4=%08x r5=%08x r7=%08x r9=%08x sp=%08x\n",
+			pc, ai->r[0], ai->r[1], ai->r[2], ai->r[3], ai->r[4],
+			ai->r[5], ai->r[7], ai->r[9], ai->r[13]);
+		for (int k = 0; k < 16; k++) {
+			uint32_t v = 0;
+			arm_interp_read(ai, ai->r[4] + (uint32_t)k * 4, &v, 4);
+			fprintf(stderr, "  [r4+%02x] = %08x\n", k * 4, v);
+		}
+	}
 	if (g_pctrace < 0)
 		g_pctrace = getenv("ARMINT_PCTRACE") ? 1 : 0;
 	if (g_pctrace)
