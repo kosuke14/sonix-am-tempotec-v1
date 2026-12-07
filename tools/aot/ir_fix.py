@@ -14,7 +14,7 @@ import sys
 
 # The value-name families the passes introduce; the DCE tracks them like
 # the raiser's own %v values.
-DCE_VAL = r"(?:%v[0-9]+|%sext_[0-9]+|%p2i_[0-9]+|%sweep_[0-9]+|%itp_[0-9]+|%pcast_[0-9]+|%icast_[0-9]+|%sp_[0-9]+|%su_[0-9]+|%cst_[0-9]+)"
+DCE_VAL = r"(?:%v[0-9]+|%sext_[0-9]+|%p2i_[0-9]+|%sweep_[0-9]+|%itp_[0-9]+|%pcast_[0-9]+|%icast_[0-9]+|%sp_[0-9]+|%su_[0-9]+|%cst_[0-9]+|%ul_[0-9a-z_]+)"
 
 
 def fix(text: str) -> str:
@@ -309,6 +309,72 @@ def fix(text: str) -> str:
         return "\n".join(out_pp)
 
     text = phi_pred_fix(text)
+
+    # The under-aligned load expansion: an i32/ptr/i64 load with align <
+    # its natural width makes llc emit the lwl/lwr pair, whose register
+    # allocator may coalesce the address into the destination register --
+    # the pair's second half then reads the clobbered base. The honest,
+    # hazard-free form on little-endian mips: explicit byte loads and
+    # shifts.
+    ul_n = [0]
+    out_ul = []
+    _ul_fn = None
+    for line_ul in text.split("\n"):
+        if line_ul.startswith("define "):
+            _ul_fn = line_ul
+            out_ul.append(line_ul)
+            continue
+        mul = re.match(r"^  (%[\w.]+) = load (i16|i32|i64|ptr), ptr (\S+), align ([0-9]+)$",
+                       line_ul)
+        if mul:
+            ty, base, align = mul.group(2), mul.group(3), int(mul.group(4))
+            natural = {"i16": 2, "i32": 4, "i64": 8, "ptr": 4}[ty]
+            if align >= natural:
+                out_ul.append(line_ul)
+                continue
+            if base in ("undef", "null"):
+                # An undef-based load: the value is undef and the original
+                # lowering never touched memory. Materializing byte loads
+                # from address 0 would fault.
+                if ty == "ptr":
+                    out_ul.append("  %s = inttoptr i32 undef to ptr" % mul.group(1))
+                    vtypes[(_ul_fn, mul.group(1))] = "ptr"
+                else:
+                    out_ul.append("  %s = add %s undef, 0" % (mul.group(1), ty))
+                    vtypes[(_ul_fn, mul.group(1))] = "i32"
+                continue
+            ul_n[0] += 1
+            tag = "%d" % ul_n[0]
+            wide = "i64" if ty == "i64" else "i32"
+            parts = []
+            for k in range(natural):
+                if k == 0:
+                    parts.append("  %%ul_%s_b0 = load i8, ptr %s, align 1" % (tag, base))
+                else:
+                    parts.append("  %%ul_%s_p%d = getelementptr i8, ptr %s, i64 %d"
+                                 % (tag, k, base, k))
+                    parts.append("  %%ul_%s_b%d = load i8, ptr %%ul_%s_p%d, align 1"
+                                 % (tag, k, tag, k))
+            # zext each byte, shift, or-combine (little-endian).
+            parts.append("  %%ul_%s_z0 = zext i8 %%ul_%s_b0 to %s" % (tag, tag, wide))
+            acc = "%%ul_%s_z0" % tag
+            for k in range(1, natural):
+                parts.append("  %%ul_%s_z%d = zext i8 %%ul_%s_b%d to %s"
+                             % (tag, k, tag, k, wide))
+                parts.append("  %%ul_%s_s%d = shl %s %%ul_%s_z%d, %d"
+                             % (tag, k, wide, tag, k, 8 * k))
+                parts.append("  %%ul_%s_o%d = or %s %s, %%ul_%s_s%d"
+                             % (tag, k, wide, acc, tag, k))
+                acc = "%%ul_%s_o%d" % (tag, k)
+            out_ul.extend(parts)
+            out_ul.append("  %s = add %s %s, 0" % (mul.group(1), wide, acc))
+            if ty == "ptr":
+                vtypes[(_ul_fn, mul.group(1))] = "ptr"
+            else:
+                vtypes[(_ul_fn, mul.group(1))] = "i32"
+            continue
+        out_ul.append(line_ul)
+    text = "\n".join(out_ul)
 
     def vt(name, fn):
         # The operand's honest type: allocas (stack slots) and globals are
@@ -764,6 +830,19 @@ def fix(text: str) -> str:
             return m.group(1) if m.group(3) == "0" else m.group(2)
         return "i32"  # the raiser's working type
 
+    def type_align(ty):
+        # The natural alignment: an under-aligned memory access on mips32
+        # becomes an lwl/lwr pair, and the register allocator may coalesce
+        # the address into the destination register, which the pair's
+        # second half then reads clobbered. Keep the natural alignment.
+        if re.match(r"^i(1|8)$", ty):
+            return 1
+        if ty == "i16":
+            return 2
+        if re.match(r"^i(32|64)$", ty) or ty in ("ptr", "float", "double"):
+            return {"i32": 4, "ptr": 4, "float": 4}.get(ty, 8)
+        return 4
+
     spill_n = [0]
     out_dr = []
     _dr_lines = text.split("\n")
@@ -881,8 +960,8 @@ def fix(text: str) -> str:
                                  if re.match(r"^  " + re.escape(u) + r" =",
                                              body[i_])), None)
                 tys[u] = def_type(body[di_of[u]]) if di_of[u] is not None else "i32"
-            store_after = {di_of[u]: "  store %s %s, ptr %s, align 1"
-                           % (tys[u], u, sp_of[u])
+            store_after = {di_of[u]: "  store %s %s, ptr %s, align %d"
+                           % (tys[u], u, sp_of[u], type_align(tys[u]))
                            for u in all_v if di_of[u] is not None}
             loads_before = {}
             for u, uses in viol.items():
@@ -912,7 +991,8 @@ def fix(text: str) -> str:
                         term_loads.setdefault(t_idx, []).append(
                             (su, tys[u], sp_of[u]))
                     phi_subs.setdefault(phi_idx, []).append((u, phi_done[key]))
-            allocas = ["  %s = alloca %s, align 4" % (sp_of[u], tys[u])
+            allocas = ["  %s = alloca %s, align %d"
+                       % (sp_of[u], tys[u], type_align(tys[u]))
                        for u in all_v]
             final = []
             for i_, line_ in enumerate(body):
@@ -921,10 +1001,12 @@ def fix(text: str) -> str:
                 for u, sp, ty in loads_before.get(i_, []):
                     spill_n[0] += 1
                     su = "%%su_%d" % spill_n[0]
-                    final.append("  %s = load %s, ptr %s, align 1" % (su, ty, sp))
+                    final.append("  %s = load %s, ptr %s, align %d"
+                                 % (su, ty, sp, type_align(ty)))
                     line_ = re.sub(r"%s\b" % re.escape(u), su, line_)
                 for su, ty, sp in term_loads.get(i_, []):
-                    final.append("  %s = load %s, ptr %s, align 1" % (su, ty, sp))
+                    final.append("  %s = load %s, ptr %s, align %d"
+                                 % (su, ty, sp, type_align(ty)))
                 for u, su in phi_subs.get(i_, []):
                     line_ = re.sub(r"\[ %s," % re.escape(u),
                                    "[ %s," % su, line_)
