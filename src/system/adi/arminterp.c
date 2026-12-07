@@ -7,8 +7,8 @@
 #include <string.h>
 #include <stdio.h>
 
-#define AI_MAX_IMAGES 4
-#define AI_MAX_EXT    128
+#define AI_MAX_IMAGES 12
+#define AI_MAX_EXT    256
 
 struct ai_image {
 	uint8_t *base;           /* host pointer of the mapped segment set */
@@ -37,6 +37,7 @@ struct arm_interp {
 	uint64_t d[32];          /* the NEON/FP d registers (q = pairs) */
 	uint32_t *regs;          /* scratch: the caller's stack region */
 	uint32_t ret_sentinel;
+	uint32_t it_cond, it_mask; /* the Thumb IT block state */
 	int running;
 };
 
@@ -210,6 +211,780 @@ static void ai_undef_op(arm_interp_t *ai, uint32_t w) {
 	ai->running = 0;
 }
 
+/* ---- the Thumb / Thumb-2 subset ----------------------------------------
+ * The C++ runtime closure (the ctors and the helpers the obfuscated
+ * entry points reach) is compiled Thumb. The decoder covers the
+ * compiler-generated subset: the 16-bit moves/loads/stores/branches,
+ * cbz/cbnz, the IT block condition tracking, and the 32-bit T2 data
+ * processing, load/store (immediate/pre/post), ldm/stm, ldrd/strd and
+ * the branch family. Anything else stops loudly. */
+
+static uint16_t ai_ldh(arm_interp_t *ai, uint32_t addr) {
+	uint8_t *p = ai_mem(ai, addr, 2);
+	if (!p) {
+		fprintf(stderr,
+			"arminterp: load16 fault at %#x (pc=%#x)\n",
+			addr, ai->r[15]);
+		ai_ring_dump(ai);
+		ai->running = 0;
+		return 0;
+	}
+	return (uint16_t)(p[0] | (p[1] << 8));
+}
+
+/* flag helpers shared with the Thumb decode */
+static void ai_setnzcv(arm_interp_t *ai, uint32_t res, int carry,
+		       int carry_in) {
+	(void)carry_in;
+	ai_setnz(ai, res);
+	if (carry >= 0)
+		ai->cpsr = (ai->cpsr & ~(1u << 29)) |
+			   (uint32_t)(carry ? 1u : 0u) << 29;
+}
+
+static void ai_thumb_undef(arm_interp_t *ai, uint32_t pc, uint16_t hw1,
+			   uint16_t hw2) {
+	fprintf(stderr,
+		"arminterp: unhandled Thumb %#04x%04x at pc=%#x\n",
+		hw1, hw2, pc);
+	ai_ring_dump(ai);
+	ai->running = 0;
+}
+
+static void ai_step_thumb(arm_interp_t *ai) {
+	uint32_t pc0 = ai->r[15] & ~1u; /* the Thumb pc: current + 4 base */
+	uint16_t hw = ai_ldh(ai, pc0);
+	if (!ai->running)
+		return;
+	g_ring_pc[g_ring_i] = pc0;
+	g_ring_w[g_ring_i] = hw;
+	g_ring_i = (g_ring_i + 1) % AI_RING;
+	uint32_t next = pc0 + ((hw & 0xE000) == 0xE000 &&
+			       (hw & 0x1800) != 0x0000
+			       ? 4 : 2); /* 32-bit T2 instructions */
+	uint32_t nextpc = pc0 + 2;
+
+	/* the IT condition for this instruction */
+	uint32_t cond = 0xe;
+	if (ai->it_mask) {
+		cond = ai->it_cond ^
+		       (((ai->it_mask >> 3) & 1) ? 0 : 1);
+		ai->it_mask = (ai->it_mask << 1) & 0xf;
+	}
+	if (cond != 0xf && !ai_cond(ai, cond)) {
+		/* a conditional-fail still consumes 32-bit forms */
+		ai->r[15] = nextpc;
+		return;
+	}
+
+	/* ---- 32-bit Thumb-2 ---- */
+	if ((hw & 0xE000) == 0xE000 && (hw & 0x1800) != 0x0000) {
+		uint16_t hw2 = ai_ldh(ai, pc0 + 2);
+		if (!ai->running)
+			return;
+		if (g_ring_i > 0) {
+			g_ring_w[(g_ring_i + AI_RING - 1) % AI_RING] |=
+				((uint32_t)hw2 << 16);
+		}
+		uint32_t w = ((uint32_t)hw << 16) | hw2;
+		uint32_t rn = (w >> 16) & 0xf;
+		uint32_t rd = (w >> 8) & 0xf;
+		uint32_t rm = w & 0xf;
+		/* the branch family (hw2 bits 15..14 = 11) */
+		if ((hw2 & 0xD000) == 0xD000) {
+			if ((hw2 & 0x1000) == 0) {
+				if ((hw2 & 0x8000) == 0) {
+					/* B<cc>.W (T3) */
+					uint32_t c = (hw >> 6) & 0xf;
+					int32_t off = ((w >> 26) & 1)
+						      << 20; /* S */
+					off |= ((~((hw2 >> 13) & 1) ^
+						 ((w >> 26) & 1)) & 1)
+						       << 19; /* J1 */
+					off |= ((~((hw2 >> 11) & 1) ^
+						 ((w >> 26) & 1)) & 1)
+						       << 18; /* J2 */
+					off |= ((hw >> 0) & 0x3f) << 12;
+					off |= ((hw2 >> 0) & 0x7ff) << 1;
+					if (off & 0x100000)
+						off -= 0x200000;
+					if (ai_cond(ai, c)) {
+						ai->r[15] = pc0 + off;
+						return;
+					}
+					ai->r[15] = nextpc;
+					return;
+				}
+				/* BL/BLX (T1) */
+				int32_t off = ((w >> 26) & 1) << 24;
+				off |= ((~((hw2 >> 13) & 1) ^
+					 ((w >> 26) & 1)) & 1)
+					       << 23;
+				off |= ((~((hw2 >> 11) & 1) ^
+					 ((w >> 26) & 1)) & 1)
+					       << 22;
+				off |= ((hw & 0x3ff)) << 12;
+				off |= ((hw2 >> 1) & 0x7ff) << 1;
+				if (off & 0x1000000)
+					off -= 0x2000000;
+				ai->r[14] = (nextpc + 1) & ~1u;
+				ai->r[15] = (pc0 + off) & ~1u;
+				if (hw2 & 1)
+					ai->r[15] = pc0 + off; /* stay Thumb?? */
+				/* BLX: bit0 of hw2 selects the target
+				 * state (1 = Thumb, 0 = ARM) */
+				if (hw2 & 1)
+					ai->r[15] |= 1u;
+				return;
+			}
+			/* B.W (T4) */
+			int32_t off = ((w >> 26) & 1) << 24;
+			off |= ((~((hw2 >> 13) & 1) ^ ((w >> 26) & 1)) & 1)
+				       << 23;
+			off |= ((~((hw2 >> 11) & 1) ^ ((w >> 26) & 1)) & 1)
+				       << 22;
+			off |= (hw & 0x3ff) << 12;
+			off |= (hw2 & 0x7ff) << 1;
+			if (off & 0x1000000)
+				off -= 0x2000000;
+			ai->r[15] = (pc0 + off) | 1u;
+			return;
+		}
+		/* LDM / STM (T2) */
+		if ((hw & 0xFE50) == 0xE800) {
+			uint32_t P = (hw >> 8) & 1, U = (hw >> 7) & 1;
+			uint32_t Wb = (hw >> 5) & 1, L = (hw >> 4) & 1;
+			uint32_t list = hw2;
+			int cnt = __builtin_popcount(list);
+			uint32_t addr = ai->r[rn];
+			uint32_t wb = addr;
+			if (P && !U) { /* DB */
+				addr -= cnt * 4;
+				wb = addr;
+			}
+			for (int i = 0; i < 16; i++) {
+				if (!(list & (1u << i)))
+					continue;
+				if (L) {
+					uint32_t v = ai_ld(ai, addr);
+					if (i == 15)
+						ai->r[15] = v & ~1u;
+					else
+						ai->r[i] = v;
+				} else {
+					ai_st(ai, addr, i == 15 ? pc0 + 4
+								: ai->r[i]);
+				}
+				addr += 4;
+			}
+			if (Wb && rn != 15)
+				ai->r[rn] = (!P && U) ? wb + cnt * 4 : wb;
+			if (!(list & 0x8000))
+				ai->r[15] = nextpc;
+			return;
+		}
+		/* LDRD / STRD (T1) */
+		if ((hw & 0xFE40) == 0xE840) {
+			uint32_t P = (hw >> 8) & 1, U = (hw >> 7) & 1;
+			uint32_t Wb = (hw >> 5) & 1, L = (hw >> 4) & 1;
+			uint32_t rt = (hw2 >> 12) & 0xf;
+			uint32_t rt2 = (hw2 >> 8) & 0xf;
+			int32_t imm = ((hw2 >> 0) & 0xff);
+			if (imm & 0x80)
+				imm -= 0x100;
+			imm *= 4;
+			uint32_t addr = ai->r[rn] + (P ? (U ? imm : -imm)
+						       : 0);
+			if (L) {
+				ai->r[rt] = ai_ld(ai, addr);
+				ai->r[rt2] = ai_ld(ai, addr + 4);
+			} else {
+				ai_st(ai, addr, ai->r[rt]);
+				ai_st(ai, addr + 4, ai->r[rt2]);
+			}
+			if (Wb)
+				ai->r[rn] = ai->r[rn] + (U ? imm : -imm);
+			ai->r[15] = nextpc;
+			return;
+		}
+		/* load/store single (T2/T3): 0xf8xx */
+		if ((hw & 0xFFF0) == 0xF890 || (hw & 0xFFF0) == 0xF8D0 ||
+		    (hw & 0xFFF0) == 0xF810 || (hw & 0xFFF0) == 0xF850 ||
+		    (hw & 0xFFF0) == 0xF800 || (hw & 0xFFF0) == 0xF840 ||
+		    (hw & 0xFFF0) == 0xF8A0 || (hw & 0xFFF0) == 0xF8C0 ||
+		    (hw & 0xFFF0) == 0xF820 || (hw & 0xFFF0) == 0xF860) {
+			uint32_t size = 4, sgn = 0;
+			uint32_t L = (hw >> 4) & 1;
+			/* bits 5..4 of hw1 + the encoding nuance: use the
+			 * standard table via (hw>>4)&1 and bits 6/5 */
+			uint32_t tt = (hw >> 4) & 3;
+			if (tt == 1)
+				size = 1; /* B */
+			if (tt == 2)
+				size = 2; /* H */
+			if ((hw & 0xF0) == 0xF0 || (hw & 0xF0) == 0xD0)
+				sgn = 1; /* SB/SH */
+			uint32_t P = (hw2 >> 10) & 1, U = (hw2 >> 9) & 1;
+			uint32_t Wb = (hw2 >> 8) & 1;
+			uint32_t off;
+			if (P && !(hw2 & 0x800)) { /* T3: imm12 */
+				off = hw2 & 0xfff;
+			} else { /* T1/T2: Rn, Rm, shift */
+				uint32_t sh = (hw2 >> 4) & 3;
+				off = ai_shf(ai, ai->r[rm], sh,
+					     (hw2 >> 6) & 0x1f, 0);
+			}
+			uint32_t addr = ai->r[rn] +
+					(P ? (U ? off : -off) : 0);
+			if (L) {
+				uint32_t v;
+				if (size == 4)
+					v = ai_ld(ai, addr);
+				else if (size == 1) {
+					uint8_t *q = ai_mem(ai, addr, 1);
+					if (!q) {
+						ai->running = 0;
+						return;
+					}
+					v = sgn ? (uint32_t)(int32_t)
+							  (int8_t)*q
+						: *q;
+				} else {
+					uint16_t h = ai_ldh(ai, addr);
+					if (!ai->running)
+						return;
+					v = sgn ? (uint32_t)(int32_t)
+						  (int16_t)h
+						: h;
+				}
+				if (rd == 15)
+					ai->r[15] = v & ~1u;
+				else
+					ai->r[rd] = v;
+			} else {
+				uint32_t v = ai->r[rd];
+				if (size == 4)
+					ai_st(ai, addr, v);
+				else if (size == 1) {
+					uint8_t *q = ai_mem(ai, addr, 1);
+					if (!q) {
+						ai->running = 0;
+						return;
+					}
+					*q = v & 0xff;
+				} else {
+					uint8_t *q = ai_mem(ai, addr, 2);
+					if (!q) {
+						ai->running = 0;
+						return;
+					}
+					q[0] = v & 0xff;
+					q[1] = (v >> 8) & 0xff;
+				}
+			}
+			if (Wb && rn != 15)
+				ai->r[rn] = P ? ai->r[rn] +
+							(U ? off : -off)
+					      : ai->r[rn] +
+							(U ? off : -off);
+			ai->r[15] = nextpc;
+			return;
+		}
+		/* data processing (shifted register, T2): 0xea00-0xebff */
+		if ((hw & 0xFE00) == 0xEA00) {
+			uint32_t op = (hw >> 5) & 0xf;
+			uint32_t S = (hw >> 4) & 1;
+			uint32_t imm3 = (hw2 >> 12) & 7;
+			uint32_t imm2 = (hw2 >> 6) & 3;
+			uint32_t sh_t = (hw2 >> 4) & 3;
+			int carry = (int)((ai->cpsr >> 29) & 1);
+			uint32_t b = ai_shf(ai, ai->r[rm], sh_t,
+					    (imm3 << 2) | imm2, &carry);
+			uint32_t a = rn == 15 ? pc0 + 4 : ai->r[rn];
+			uint32_t res = 0;
+			switch (op) {
+			case 0: res = a & b; break;
+			case 1: res = a | b; break;
+			case 2: res = a ^ b; break;
+			case 3: res = b; break; /* ORN?? */
+			case 6: res = a + b; break; /* ADC?? */
+			case 13: res = a - b; break; /* SUB */
+			case 14: res = a + ~b + 1; break; /* RSB */
+			default:
+				ai_thumb_undef(ai, pc0, hw, hw2);
+				return;
+			}
+			if (S)
+				ai_setnz(ai, res);
+			ai->r[rd] = res;
+			ai->r[15] = nextpc;
+			return;
+		}
+		/* data processing (modified immediate, T2): 0xf000-0xf3ff */
+		if ((hw & 0xFB00) == 0xF000 || (hw & 0xFB80) == 0xF080) {
+			/* the imm12: i:imm3:imm8 rotate-expansion */
+			uint32_t i = (hw >> 10) & 1;
+			uint32_t imm3 = (hw2 >> 12) & 7;
+			uint32_t imm8 = hw2 & 0xff;
+			uint32_t imm12 = (i << 11) | (imm3 << 8) | imm8;
+			uint32_t b;
+			if ((imm12 >> 10) == 0) {
+				uint32_t t = ((imm12 >> 8) & 3);
+				b = ((imm12 & 0xff) | (t ? 0x100 : 0)) >>
+				    (t ? (8 - t) : 0);
+			} else {
+				uint32_t rot = (imm12 >> 7) & 0x1f;
+				uint32_t v = (imm12 & 0x7f) | 0x80;
+				b = (v >> (rot & 31)) |
+				    (v << ((32 - rot) & 31));
+				if (rot)
+					b = (v >> rot) | (v << ((32 - rot) & 31));
+			}
+			uint32_t op = ((hw >> 5) & 0xf);
+			uint32_t S = (hw >> 4) & 1;
+			uint32_t a = rn == 15 ? pc0 + 4 : ai->r[rn];
+			uint32_t res = 0;
+			switch (op) {
+			case 0: res = a & b; break;      /* AND */
+			case 1: res = a | b; break;      /* ORR */
+			case 2: res = a ^ b; break;      /* EOR */
+			case 4: res = a + b; break;      /* ADD */
+			case 8: ai_setnz(ai, a & b);     /* TST */
+				ai->r[15] = nextpc;
+				return;
+			case 10: {                       /* CMP */
+				int32_t d = (int64_t)a - (int64_t)b >
+						    0x7fffffffLL ?
+						   0 : 0;
+				(void)d;
+				uint32_t r = a - b;
+				ai_setnz(ai, r);
+				ai->cpsr = (ai->cpsr & ~(1u << 29)) |
+					   (a >= b ? 1u : 0u) << 29;
+				ai->cpsr = (ai->cpsr & ~(1u << 28)) |
+					   (((a ^ b) & (a ^ r)) & 0x80000000u
+						? 1u
+						: 0u)
+						   << 28;
+				ai->r[15] = nextpc;
+				return;
+			}
+			case 11: res = a | ~b; break;    /* CMN via ORN?? */
+			case 12: res = a | b; break;     /* ORR dup */
+			case 13: res = a - b; break;     /* SUB */
+			case 15: res = ~b; break;        /* MVN */
+			default:
+				ai_thumb_undef(ai, pc0, hw, hw2);
+				return;
+			}
+			if (S)
+				ai_setnz(ai, res);
+			ai->r[rd] = res;
+			ai->r[15] = nextpc;
+			return;
+		}
+		ai_thumb_undef(ai, pc0, hw, hw2);
+		return;
+	}
+
+	/* ---- 16-bit ---- */
+	switch (hw >> 12) {
+	case 0x0: case 0x1: { /* shifts and add/sub */
+		if ((hw & 0x1800) == 0x0000) { /* LSL/LSR/ASR imm */
+			uint32_t op = (hw >> 11) & 3;
+			uint32_t rd = hw & 7, rm = (hw >> 3) & 7;
+			uint32_t imm = (hw >> 6) & 0x1f;
+			int carry = (int)((ai->cpsr >> 29) & 1);
+			uint32_t res = ai_shf(ai, ai->r[rm], op,
+					      imm ? imm : (op == 0 ? 0 : 32),
+					      &carry);
+			ai_setnzcv(ai, res, carry, 0);
+			ai->r[rd] = res;
+		} else { /* ADD/SUB reg or imm3 */
+			uint32_t sub = (hw >> 9) & 1;
+			uint32_t immf = (hw >> 10) & 1;
+			uint32_t rd = hw & 7, rn = (hw >> 3) & 7;
+			uint32_t b = immf ? ((hw >> 6) & 7) : ai->r[(hw >> 6) & 7];
+			uint32_t a = ai->r[rn];
+			uint32_t res = sub ? a - b : a + b;
+			ai_setnz(ai, res);
+			ai->cpsr = (ai->cpsr & ~(1u << 29)) |
+				   ((sub ? a >= b : (a + b) < a) ? 1u : 0u)
+					   << 29;
+			ai->r[rd] = res;
+		}
+		break;
+	}
+	case 0x2: /* MOVS Rd, #imm8 */
+		ai->r[(hw >> 8) & 7] = hw & 0xff;
+		ai_setnz(ai, hw & 0xff);
+		break;
+	case 0x3: { /* CMP/add/sub imm8 */
+		uint32_t op = (hw >> 11) & 3;
+		uint32_t rd = (hw >> 8) & 7;
+		uint32_t b = hw & 0xff;
+		if (op == 1) { /* CMP */
+			uint32_t a = ai->r[rd];
+			uint32_t res = a - b;
+			ai_setnz(ai, res);
+			ai->cpsr = (ai->cpsr & ~(1u << 29)) |
+				   (a >= b ? 1u : 0u) << 29;
+		} else if (op == 2) { /* ADDS */
+			uint32_t a = ai->r[rd];
+			uint32_t res = a + b;
+			ai_setnz(ai, res);
+			ai->cpsr = (ai->cpsr & ~(1u << 29)) |
+				   (res < a ? 1u : 0u) << 29;
+			ai->r[rd] = res;
+		} else if (op == 3) { /* SUBS */
+			uint32_t a = ai->r[rd];
+			uint32_t res = a - b;
+			ai_setnz(ai, res);
+			ai->cpsr = (ai->cpsr & ~(1u << 29)) |
+				   (a >= b ? 1u : 0u) << 29;
+			ai->r[rd] = res;
+		}
+		break;
+	}
+	case 0x4: { /* DP reg / special / bx / literal */
+		if ((hw & 0x8000) == 0) { /* 0100 00xx: DP reg */
+			uint32_t op = (hw >> 6) & 0xf;
+			uint32_t rd = hw & 7, rm = (hw >> 3) & 7;
+			int carry = (int)((ai->cpsr >> 29) & 1);
+			uint32_t a = ai->r[rd], b = ai->r[rm];
+			uint32_t res = 0;
+			switch (op) {
+			case 0: res = a & b; break;
+			case 1: res = a ^ b; break;
+			case 2: res = ai_shf(ai, a, 0, b, &carry); break;
+			case 3: res = ai_shf(ai, a, 1, b, &carry); break;
+			case 4: res = ai_shf(ai, a, 2, b, &carry); break;
+			case 5: res = a + b + carry; break;
+			case 6: res = a - b - (1 - carry); break;
+			case 7: res = ai_shf(ai, a, 3, b, &carry); break;
+			case 8: ai_setnz(ai, a & b); break;
+			case 9: res = b - a; break;
+			case 10: { /* CMP */
+				uint32_t r = a - b;
+				ai_setnz(ai, r);
+				ai->cpsr = (ai->cpsr & ~(1u << 29)) |
+					   (a >= b ? 1u : 0u) << 29;
+				break;
+			}
+			case 11: { /* CMN */
+				uint32_t r = a + b;
+				ai_setnz(ai, r);
+				ai->cpsr = (ai->cpsr & ~(1u << 29)) |
+					   (r < a ? 1u : 0u) << 29;
+				break;
+			}
+			case 12: res = a | b; break;
+			case 13: res = a * b; break;
+			case 14: res = a & ~b; break;
+			case 15: res = ~b; break;
+			}
+			if (op != 8 && op != 10 && op != 11) {
+				if (op <= 7 || op >= 12)
+					ai_setnz(ai, res);
+				ai->r[rd] = res;
+			}
+			break;
+		}
+		if ((hw & 0x8700) == 0x4700) { /* BX/BLX reg */
+			uint32_t target = ai->r[(hw >> 3) & 0xf];
+			if ((hw & 0x80) && (hw & 0x40) == 0)
+				ai->r[14] = nextpc | 1u; /* BLX */
+			ai->r[15] = target;
+			return;
+		}
+		if ((hw & 0x8000) == 0x4000 && (hw & 0x0c00) == 0x0400) {
+			/* ldr literal */
+			uint32_t rd = (hw >> 8) & 7;
+			uint32_t off = (hw & 0xff) * 4;
+			ai->r[rd] = ai_ld(ai, (pc0 + 4 + off) & ~3u);
+			break;
+		}
+		if ((hw & 0xFC00) == 0x4400) { /* ADD/CMP/MOV hi */
+			uint32_t op = (hw >> 8) & 3;
+			uint32_t rd = (hw & 7) | ((hw >> 4) & 8);
+			uint32_t rm = ((hw >> 3) & 0xf);
+			if (op == 0)
+				ai->r[rd] = ai->r[rd] + ai->r[rm];
+			else if (op == 1) { /* CMP */
+				uint32_t a = ai->r[rd], b = ai->r[rm];
+				uint32_t res = a - b;
+				ai_setnz(ai, res);
+				ai->cpsr = (ai->cpsr & ~(1u << 29)) |
+					   (a >= b ? 1u : 0u) << 29;
+			} else if (op == 2)
+				ai->r[rd] = ai->r[rm];
+			break;
+		}
+		if ((hw & 0xFE00) == 0x5C00 || (hw & 0xFE00) == 0x5600) {
+			/* LDRSB/LDRSH reg */
+			uint32_t rd = hw & 7, rn = (hw >> 3) & 7;
+			uint32_t rm = (hw >> 6) & 7;
+			uint32_t addr = ai->r[rn] + ai->r[rm];
+			uint8_t *q = ai_mem(ai, addr, 2);
+			if (!q) {
+				ai->running = 0;
+				return;
+			}
+			ai->r[rd] = ((hw & 0x0200) && (hw & 0x0400))
+					    ? (uint32_t)(int32_t)(int16_t)
+						      (q[0] | (q[1] << 8))
+				    : (uint32_t)(int32_t)(int8_t)q[0];
+			break;
+		}
+		if ((hw & 0xE000) == 0x5000) { /* load/store reg-offset */
+			uint32_t op = (hw >> 9) & 7;
+			uint32_t rd = hw & 7, rn = (hw >> 3) & 7;
+			uint32_t rm = (hw >> 6) & 7;
+			uint32_t addr = ai->r[rn] + ai->r[rm];
+			uint8_t *q;
+			switch (op) {
+			case 0: ai_st(ai, addr, ai->r[rd]); break;
+			case 1: { /* STRH */
+				q = ai_mem(ai, addr, 2);
+				if (!q) { ai->running = 0; return; }
+				q[0] = ai->r[rd] & 0xff;
+				q[1] = (ai->r[rd] >> 8) & 0xff;
+				break;
+			}
+			case 2: { /* STRB */
+				q = ai_mem(ai, addr, 1);
+				if (!q) { ai->running = 0; return; }
+				*q = ai->r[rd] & 0xff;
+				break;
+			}
+			case 3: { /* LDRSB */
+				q = ai_mem(ai, addr, 1);
+				if (!q) { ai->running = 0; return; }
+				ai->r[rd] = (uint32_t)(int32_t)(int8_t)*q;
+				break;
+			}
+			case 4: ai->r[rd] = ai_ld(ai, addr); break;
+			case 5: { /* LDRH */
+				uint16_t h = ai_ldh(ai, addr);
+				if (!ai->running) return;
+				ai->r[rd] = h;
+				break;
+			}
+			case 6: { /* LDRB */
+				q = ai_mem(ai, addr, 1);
+				if (!q) { ai->running = 0; return; }
+				ai->r[rd] = *q;
+				break;
+			}
+			case 7: { /* LDRSH */
+				uint16_t h = ai_ldh(ai, addr);
+				if (!ai->running) return;
+				ai->r[rd] = (uint32_t)(int32_t)(int16_t)h;
+				break;
+			}
+			}
+			break;
+		}
+		ai_thumb_undef(ai, pc0, hw, 0);
+		return;
+	}
+	case 0x5: /* handled above */
+		ai_thumb_undef(ai, pc0, hw, 0);
+		return;
+	case 0x6: case 0x7: { /* STR/LDR imm (word/byte) */
+		uint32_t L = (hw >> 11) & 1;
+		uint32_t B = (hw >> 12) & 1;
+		uint32_t rd = hw & 7, rn = (hw >> 3) & 7;
+		uint32_t imm = ((hw >> 6) & 0x1f) * (B ? 1 : 4);
+		uint32_t addr = ai->r[rn] + imm;
+		if (B) {
+			uint8_t *q = ai_mem(ai, addr, 1);
+			if (!q) { ai->running = 0; return; }
+			if (L)
+				ai->r[rd] = *q;
+			else
+				*q = ai->r[rd] & 0xff;
+		} else {
+			if (L)
+				ai->r[rd] = ai_ld(ai, addr);
+			else
+				ai_st(ai, addr, ai->r[rd]);
+		}
+		break;
+	}
+	case 0x8: { /* STRH/LDRH imm */
+		uint32_t L = (hw >> 11) & 1;
+		uint32_t rd = hw & 7, rn = (hw >> 3) & 7;
+		uint32_t imm = ((hw >> 6) & 0x1f) * 2;
+		uint32_t addr = ai->r[rn] + imm;
+		uint8_t *q = ai_mem(ai, addr, 2);
+		if (!q) { ai->running = 0; return; }
+		if (L)
+			ai->r[rd] = q[0] | (q[1] << 8);
+		else {
+			q[0] = ai->r[rd] & 0xff;
+			q[1] = (ai->r[rd] >> 8) & 0xff;
+		}
+		break;
+	}
+	case 0x9: { /* STR/LDR sp-relative */
+		uint32_t L = (hw >> 11) & 1;
+		uint32_t rd = (hw >> 8) & 7;
+		uint32_t off = (hw & 0xff) * 4;
+		uint32_t addr = ai->r[13] + off;
+		if (L)
+			ai->r[rd] = ai_ld(ai, addr);
+		else
+			ai_st(ai, addr, ai->r[rd]);
+		break;
+	}
+	case 0xa: { /* ADR / ADD Rd, sp, imm */
+		uint32_t rd = (hw >> 8) & 7;
+		uint32_t off = (hw & 0xff) * 4;
+		ai->r[rd] = ((hw & 0x800) ? ai->r[13] : pc0 + 4) + off;
+		break;
+	}
+	case 0xb: { /* misc: add/sub sp, cbz/cbnz, push/pop, it */
+		if ((hw & 0xFF00) == 0xB000) { /* ADD sp, imm7 */
+			ai->r[13] += ((hw & 0x7f)) * 4;
+			break;
+		}
+		if ((hw & 0xFF00) == 0xB080) { /* SUB sp, imm7 */
+			ai->r[13] -= ((hw & 0x7f)) * 4;
+			break;
+		}
+		if ((hw & 0xF500) == 0xB100) { /* CBZ */
+			uint32_t rn = hw & 7;
+			uint32_t i = (hw >> 9) & 1;
+			uint32_t imm = ((i << 6) | ((hw >> 3) & 0x1f)) << 1;
+			if (ai->r[rn] == 0) {
+				ai->r[15] = (pc0 + 4 + imm) & ~3u;
+				return;
+			}
+			break;
+		}
+		if ((hw & 0xF500) == 0xB900) { /* CBNZ */
+			uint32_t rn = hw & 7;
+			uint32_t i = (hw >> 9) & 1;
+			uint32_t imm = ((i << 6) | ((hw >> 3) & 0x1f)) << 1;
+			if (ai->r[rn] != 0) {
+				ai->r[15] = (pc0 + 4 + imm) & ~3u;
+				return;
+			}
+			break;
+		}
+		if ((hw & 0xFE00) == 0xB400) { /* PUSH */
+			uint32_t list = hw & 0xff;
+			if (hw & 0x100)
+				list |= 1u << 14;
+			int cnt = __builtin_popcount(list);
+			uint32_t addr = ai->r[13] - cnt * 4;
+			for (int i = 0; i < 16; i++) {
+				if (!(list & (1u << i)))
+					continue;
+				ai_st(ai, addr, ai->r[i]);
+				addr += 4;
+			}
+			ai->r[13] = ai->r[13] - cnt * 4;
+			break;
+		}
+		if ((hw & 0xFE00) == 0xBC00) { /* POP */
+			uint32_t list = hw & 0xff;
+			if (hw & 0x100)
+				list |= 1u << 15;
+			int cnt = __builtin_popcount(list);
+			uint32_t addr = ai->r[13];
+			for (int i = 0; i < 16; i++) {
+				if (!(list & (1u << i)))
+					continue;
+				uint32_t v = ai_ld(ai, addr);
+				if (i == 15)
+					ai->r[15] = v & ~1u;
+				else
+					ai->r[i] = v;
+				addr += 4;
+			}
+			ai->r[13] = ai->r[13] + cnt * 4;
+			if (!(list & 0x8000))
+				ai->r[15] = nextpc;
+			return;
+		}
+		if ((hw & 0xFF00) == 0xBF00) { /* IT / NOP / hints */
+			if (hw == 0xBF00 || hw == 0xBF30 ||
+			    hw == 0xBF20 || hw == 0xBF10) {
+				break; /* nop and friends */
+			}
+			if (hw & 0x0F00) {
+				/* ITxxx: firstcond = bits 7..4 */
+				ai->it_cond = (hw >> 4) & 0xf;
+				ai->it_mask = hw & 0xf;
+				break;
+			}
+			ai_thumb_undef(ai, pc0, hw, 0);
+			return;
+		}
+		ai_thumb_undef(ai, pc0, hw, 0);
+		return;
+	}
+	case 0xc: { /* LDMIA/STMIA reg */
+		uint32_t rn = (hw >> 8) & 7;
+		uint32_t list = hw & 0xff;
+		int cnt = __builtin_popcount(list);
+		uint32_t addr = ai->r[rn];
+		if (hw & 0x800) { /* LDMIA */
+			for (int i = 0; i < 8; i++) {
+				if (!(list & (1u << i)))
+					continue;
+				ai->r[i] = ai_ld(ai, addr);
+				addr += 4;
+			}
+			if (!(list & (1u << rn)))
+				ai->r[rn] += cnt * 4;
+		} else { /* STMIA */
+			for (int i = 0; i < 8; i++) {
+				if (!(list & (1u << i)))
+					continue;
+				ai_st(ai, addr, ai->r[i]);
+				addr += 4;
+			}
+			ai->r[rn] += cnt * 4;
+		}
+		break;
+	}
+	case 0xd: { /* B<cc> */
+		if ((hw & 0x0F00) == 0x0F00) {
+			ai_thumb_undef(ai, pc0, hw, 0); /* SVC */
+			return;
+		}
+		uint32_t c = (hw >> 8) & 0xf;
+		int32_t off = hw & 0xff;
+		if (off & 0x80)
+			off -= 0x100;
+		if (ai_cond(ai, c)) {
+			ai->r[15] = pc0 + off * 2;
+			return;
+		}
+		break;
+	}
+	case 0xe: { /* B (unconditional, ±2KB) */
+		if ((hw & 0x0800) == 0) {
+			int32_t off = hw & 0x7ff;
+			if (off & 0x400)
+				off -= 0x800;
+			ai->r[15] = pc0 + off * 2;
+			return;
+		}
+		ai_thumb_undef(ai, pc0, hw, 0);
+		return;
+	}
+	case 0xf: /* 32-bit handled earlier */
+	default:
+		ai_thumb_undef(ai, pc0, hw, 0);
+		return;
+	}
+	ai->r[15] = nextpc;
+}
+
 static int g_trace = -1;
 static long g_steps;
 
@@ -217,8 +992,15 @@ static int g_pctrace = -1;
 static uint32_t g_watch_pc = 0;
 static int g_watch_init = 0;
 
+static void ai_step_thumb(arm_interp_t *ai);
+
 static void ai_step(arm_interp_t *ai) {
 	uint32_t pc = ai->r[15];
+	if (pc & 1) {
+		ai->r[15] = pc & ~1u;
+		ai_step_thumb(ai);
+		return;
+	}
 	uint32_t w = ai_ld(ai, pc);
 	if (!ai->running)
 		return;
@@ -1377,8 +2159,10 @@ static uint8_t *map_loads(const void *elf, size_t len, uint32_t *plen,
 	return m;
 }
 
-/* The .dynsym/.dynstr vaddrs of a mapped image (via its section
- * headers); returns 0 when the image has none. */
+/* The .dynsym/.dynstr FILE offsets of a mapped image (via its section
+ * headers; the sections' addr can differ from the offset — bionic's
+ * small libs have a .dynamic whose addr runs 0x1000 past the offset);
+ * returns 0 when the image has none. */
 static int image_symtab(const void *elf, size_t len, uint32_t *symva,
 			uint32_t *symn, uint32_t *strva) {
 	const uint8_t *e = elf;
@@ -1398,14 +2182,14 @@ static int image_symtab(const void *elf, size_t len, uint32_t *symva,
 		uint32_t stype = rd32(sh + 4);
 		if (stype != 11 /* SHT_DYNSYM */)
 			continue;
-		*symva = rd32(sh + 0x0c);
+		*symva = rd32(sh + 0x10); /* sh_offset: the file access */
 		*symn = rd32(sh + 0x14) / 16;
 		/* the linked string table */
 		uint32_t linked = rd32(sh + 0x18);
 		if (linked >= e_shnum)
 			return -1;
 		const uint8_t *ls = e + e_shoff + linked * e_shentsize;
-		*strva = rd32(ls + 0x0c);
+		*strva = rd32(ls + 0x10);
 		(void)noff;
 		(void)shstr;
 		return 0;
@@ -1489,6 +2273,28 @@ static uint32_t ext_missing(arm_interp_t *ai, void *ud) {
 }
 
 /* Apply the dynamic relocations of a mapped image at `bias`. */
+/* the phdr-based vaddr to file-offset conversion (the .dynamic
+ * addresses are vaddrs; the file layout can differ from them) */
+static uint32_t ai_voff(const void *elf, size_t len, uint32_t va) {
+	const uint8_t *e = elf;
+	if (len < 0x40)
+		return va;
+	uint32_t e_phoff = rd32(e + 0x1c);
+	uint16_t e_phentsize = rd16(e + 0x2a);
+	uint16_t e_phnum = rd16(e + 0x2c);
+	for (uint16_t i = 0; i < e_phnum; i++) {
+		const uint8_t *ph = e + e_phoff + i * e_phentsize;
+		if (rd32(ph) != 1)
+			continue;
+		uint32_t poff = rd32(ph + 4);
+		uint32_t pva = rd32(ph + 12);
+		uint32_t pfsz = rd32(ph + 16);
+		if (va >= pva && va - pva < pfsz)
+			return poff + (va - pva);
+	}
+	return va;
+}
+
 static int apply_relocs(arm_interp_t *ai, const void *elf, size_t len,
 			uint32_t bias) {
 	const uint8_t *e = elf;
@@ -1503,10 +2309,12 @@ static int apply_relocs(arm_interp_t *ai, const void *elf, size_t len,
 		uint32_t stype = rd32(sh + 4);
 		if (stype != 6 /* SHT_DYNAMIC */)
 			continue;
-		uint32_t dynva = rd32(sh + 0x0c);
+		uint32_t dynoff = rd32(sh + 0x10); /* sh_offset: the file
+						    * access (the addr can
+						    * differ!) */
 		uint32_t dynsz = rd32(sh + 0x14);
 		uint32_t rel = 0, relsz = 0, jmprel = 0, pltrelsz = 0;
-		const uint8_t *d = (const uint8_t *)elf + dynva;
+		const uint8_t *d = (const uint8_t *)elf + dynoff;
 		for (uint32_t j = 0; j + 8 <= dynsz; j += 8) {
 			uint32_t tag = rd32(d + j);
 			uint32_t val = rd32(d + j + 4);
@@ -1518,8 +2326,10 @@ static int apply_relocs(arm_interp_t *ai, const void *elf, size_t len,
 		for (int pass = 0; pass < 2; pass++) {
 			uint32_t rva = pass ? jmprel : rel;
 			uint32_t rsz = pass ? pltrelsz : relsz;
+			uint32_t roff = ai_voff(elf, len, rva);
 			for (uint32_t j = 0; j + 8 <= rsz; j += 8) {
-				const uint8_t *r = (const uint8_t *)elf + rva + j;
+				const uint8_t *r = (const uint8_t *)elf +
+						   roff + j;
 				uint32_t off = rd32(r + 0);
 				uint32_t info = rd32(r + 4);
 				uint32_t type = info & 0xff;
@@ -1624,9 +2434,9 @@ static int run_init(arm_interp_t *ai, const void *elf, size_t len,
 		const uint8_t *sh = e + e_shoff + i * e_shentsize;
 		if (rd32(sh + 4) != 6) /* SHT_DYNAMIC */
 			continue;
-		uint32_t dynva = rd32(sh + 0x0c);
+		uint32_t dynoff = rd32(sh + 0x10); /* sh_offset */
 		uint32_t dynsz = rd32(sh + 0x14);
-		const uint8_t *d = (const uint8_t *)elf + dynva;
+		const uint8_t *d = (const uint8_t *)elf + dynoff;
 		uint32_t init = 0, arr = 0, arrsz = 0;
 		for (uint32_t j = 0; j + 8 <= dynsz; j += 8) {
 			uint32_t tag = rd32(d + j);

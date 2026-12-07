@@ -20,6 +20,18 @@ extern const unsigned char adi_arm_elf_data[];
 extern const unsigned char adi_arm_elf_end[];
 extern const unsigned char adi_ssc_elf_data[];
 extern const unsigned char adi_ssc_elf_end[];
+/* the C++ runtime closure (the DT_NEEDED set the obfuscated frames
+ * carry pointers into) */
+extern const unsigned char adi_libcxx_data[];
+extern const unsigned char adi_libcxx_end[];
+extern const unsigned char adi_mp_data[];
+extern const unsigned char adi_mp_end[];
+extern const unsigned char adi_cf_data[];
+extern const unsigned char adi_cf_end[];
+extern const unsigned char adi_log_data[];
+extern const unsigned char adi_log_end[];
+extern const unsigned char adi_z_data[];
+extern const unsigned char adi_z_end[];
 
 static arm_interp_t *g_ai;
 static int g_inited;
@@ -263,6 +275,24 @@ static uint32_t h_aeabi_memclr(arm_interp_t *ai, void *ud) {
 	return 0;
 }
 
+/* the C++ runtime hooks the interpreted libs import */
+static uint32_t h_op_new(arm_interp_t *ai, void *ud) {
+	(void)ud;
+	return arm_interp_alloc(ai, arm_interp_arg(ai, 0));
+}
+
+static uint32_t h_op_delete(arm_interp_t *ai, void *ud) {
+	(void)ai;
+	(void)ud;
+	return 0;
+}
+
+static uint32_t h_cxa_atexit(arm_interp_t *ai, void *ud) {
+	(void)ai;
+	(void)ud;
+	return 0;
+}
+
 static uint32_t h_abort(arm_interp_t *ai, void *ud) {
 	(void)ud;
 	fprintf(stderr, "armbridge: abort() from the interpreted image "
@@ -386,6 +416,21 @@ static void register_exts(arm_interp_t *ai) {
 	arm_interp_set_ext(ai, "jni_GetEnv", h_jni_getenv, 0);
 	arm_interp_set_ext(ai, "jni_AttachCurrentThread", h_jni_attach, 0);
 	arm_interp_set_ext(ai, "jni_env_generic", h_jni_env_generic, 0);
+	/* the C++ runtime */
+	arm_interp_set_ext(ai, "_Znwj", h_op_new, 0);
+	arm_interp_set_ext(ai, "_ZnwjSt11align_val_t", h_op_new, 0);
+	arm_interp_set_ext(ai, "_Znwm", h_op_new, 0);
+	arm_interp_set_ext(ai, "_ZdlPv", h_op_delete, 0);
+	arm_interp_set_ext(ai, "_ZdlPvm", h_op_delete, 0);
+	arm_interp_set_ext(ai, "_ZdaPv", h_op_delete, 0);
+	arm_interp_set_ext(ai, "__cxa_atexit", h_cxa_atexit, 0);
+	arm_interp_set_ext(ai, "__cxa_finalize", h_noop, 0);
+	arm_interp_set_ext(ai, "__cxa_begin_catch", h_noop, 0);
+	arm_interp_set_ext(ai, "__cxa_end_catch", h_noop, 0);
+	arm_interp_set_ext(ai, "__cxa_allocate_exception", h_malloc, 0);
+	arm_interp_set_ext(ai, "__cxa_throw", h_noop, 0);
+	arm_interp_set_ext(ai, "__gxx_personality_v0", h_noop, 0);
+	arm_interp_set_ext(ai, "_ZSt9terminatev", h_abort, 0);
 }
 
 int armbridge_core_lookup(const char *name, uint32_t *out) {
@@ -412,7 +457,8 @@ static void adi_ensure(void) {
 	}
 	register_exts(g_ai);
 	/* the core first (its relocations bind against the registered
-	 * stations), then the SSC image */
+	 * stations), then the SSC image, then the C++ runtime closure
+	 * the obfuscated frames carry pointers into */
 	arm_interp_activate(g_ai, 0);
 	size_t slen = (size_t)(adi_ssc_elf_end - adi_ssc_elf_data);
 	if (slen) {
@@ -422,6 +468,30 @@ static void adi_ensure(void) {
 				"arminterp: ssc image map failed\n");
 		else
 			arm_interp_activate(g_ai, 1);
+	}
+	static const struct {
+		const unsigned char *data, *end;
+		uint32_t bias;
+		const char *name;
+	} closure[] = {
+		{adi_libcxx_data, adi_libcxx_end, 0x20000000, "libc++_shared"},
+		{adi_mp_data, adi_mp_end, 0x21000000, "mediaplatform"},
+		{adi_cf_data, adi_cf_end, 0x22000000, "CoreFoundation"},
+		{adi_log_data, adi_log_end, 0x23000000, "log"},
+		{adi_z_data, adi_z_end, 0x24000000, "z"},
+	};
+	for (unsigned ci = 0; ci < sizeof(closure) / sizeof(closure[0]);
+	     ci++) {
+		size_t clen = (size_t)(closure[ci].end - closure[ci].data);
+		if (!clen)
+			continue;
+		if (arm_interp_map_image(g_ai, closure[ci].data, clen,
+					 closure[ci].bias)) {
+			fprintf(stderr, "arminterp: %s map failed\n",
+				closure[ci].name);
+			continue;
+		}
+		arm_interp_activate(g_ai, 2 + ci);
 	}
 	g_inited = 1;
 }
