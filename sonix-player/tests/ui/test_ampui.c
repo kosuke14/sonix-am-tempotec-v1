@@ -343,6 +343,9 @@ static void collect_labels(lv_obj_t *root, char out[][128], int max, int *count)
 	uint32_t n = lv_obj_get_child_count(root);
 	for (uint32_t i = 0; i < n && *count < max; i++) {
 		lv_obj_t *child = lv_obj_get_child(root, i);
+		if (lv_obj_is_hidden(child)) {
+			continue; // hidden: the whole subtree is off the page
+		}
 		if (lv_obj_check_type(child, &lv_label_class)) {
 			snprintf(out[*count], 128, "%s", lv_label_get_text(child));
 			(*count)++;
@@ -432,10 +435,13 @@ static lv_obj_t *settings_guest_row;
 static void test_settings_signed_out(void) {
 	press(home_settings_card);
 
+	// The test card has no guest tree, so the page offers the setup row
+	// only: the sign-in waits until the tree is on the card, because the
+	// auth daemon it drives lives inside that tree.
 	char labels[64][128];
 	int count = 0;
 	collect_labels(lv_screen_active(), labels, 64, &count);
-	assert(has_text(labels, count, tr("amp_sign_in")));
+	assert(!has_text(labels, count, tr("amp_sign_in")));
 	assert(has_text(labels, count, tr("amp_guest")));
 	assert(has_text(labels, count, tr("amp_quality")));
 	// The guest row, captured before the draw dots its label text.
@@ -443,7 +449,7 @@ static void test_settings_signed_out(void) {
 	assert(settings_guest_row);
 	lv_timer_handler();
 	assert_inside_panel(lv_screen_active());
-	printf("PASS settings (signed out): sign-in, quality, guest rows present\n");
+	printf("PASS settings (signed out, no tree): setup + quality rows, no sign-in yet\n");
 }
 
 static void test_guest_prompt(void) {

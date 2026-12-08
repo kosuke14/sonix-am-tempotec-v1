@@ -602,11 +602,13 @@ static void guest_download_cb(lv_event_t *e) {
 }
 
 // The page shows only what the state can use: before the guest tree exists,
-// nothing but the setup row; with the tree but no session, nothing but the
-// sign-in; signed in, the settings themselves. The rows are all built once
-// and the refresh decides who is on the page.
+// nothing but the setup row (a sign-in form here would only fail at tap
+// time -- the auth daemon it needs lives in the tree); with the tree but no
+// session, the sign-in; signed in, the settings themselves. The rows are
+// all built once and the refresh decides who is on the page.
 static void settings_refresh(void) {
 	bool signed_in = session_signed_in;
+	bool guest_ready = ampguest_present();
 	lv_obj_t *const login_only[] = {login_row, note_2fa};
 	lv_obj_t *const always[] = {quality_card,
 								lyrics_card, test_row, note_settings,
@@ -615,7 +617,7 @@ static void settings_refresh(void) {
 	lv_obj_t *const signed_rows[] = {account_row, signout_row};
 	for (size_t i = 0; i < sizeof(login_only) / sizeof(*login_only); i++) {
 		if (login_only[i]) {
-			lv_obj_set_hidden(login_only[i], signed_in);
+			lv_obj_set_hidden(login_only[i], signed_in || !guest_ready);
 		}
 	}
 	for (size_t i = 0; i < sizeof(always) / sizeof(*always); i++) {
@@ -1907,7 +1909,9 @@ static void poll_cb(lv_timer_t *timer) {
 	}
 
 	// The guest tree's fetch reports here: the row is its progress bar, and
-	// a finished run toasts either way.
+	// a finished run toasts either way. A finished run also changes who
+	// belongs on the page -- the sign-in rows wait for the tree -- so the
+	// refresh runs again, not just the row's value label.
 	char guest_error[96];
 	if (ampguest_take_result(guest_error, sizeof(guest_error))) {
 		if (guest_error[0]) {
@@ -1915,6 +1919,7 @@ static void poll_cb(lv_timer_t *timer) {
 		} else {
 			toast_success("amp_guest_ready");
 		}
+		settings_refresh();
 	}
 	guest_refresh();
 	if (audio_get_status() == AUDIO_STATUS_PLAYING) {
