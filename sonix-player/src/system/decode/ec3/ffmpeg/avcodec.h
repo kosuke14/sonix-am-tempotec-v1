@@ -36,12 +36,9 @@ enum AVAudioServiceType {
 	AV_AUDIO_SERVICE_TYPE_NB
 };
 
-enum AVDiscard { AVDISCARD_DEFAULT = -16, AVDISCARD_NONE = 0 };
+enum AVDiscard; /* the full enum comes from the vendored defs.h */
 
 #define AV_CODEC_FLAG_BITEXACT (1 << 23)
-#define AV_EF_CRCCHECK (1 << 0)
-#define AV_EF_CAREFUL (1 << 16)
-#define AV_EF_EXPLODE (1 << 17)
 
 typedef struct AVOption AVOption;
 

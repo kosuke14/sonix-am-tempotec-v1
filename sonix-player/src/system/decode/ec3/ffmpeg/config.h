@@ -37,6 +37,52 @@
 #define HAVE_SIMD_ALIGN_128 0
 #define HAVE_SIMD_ALIGN_512 0
 #define HAVE_FAST_UNALIGNED 1
+
+/* the math funcs the host libc provides (the libm.h static wrappers off) */
+#define HAVE_ATANF 1
+#define HAVE_ATAN2F 1
+#define HAVE_POWF 1
+#define HAVE_CBRT 1
+#define HAVE_CBRTF 1
+#define HAVE_COPYSIGN 1
+#define HAVE_EXPF 1
+#define HAVE_FMAF 1
+#define HAVE_FMA 1
+#define HAVE_HYPOT 1
+#define HAVE_ISFINITE 1
+#define HAVE_ISINF 1
+#define HAVE_ISNAN 1
+#define HAVE_LDEXPF 1
+#define HAVE_LOG2 1
+#define HAVE_LOG2F 1
+#define HAVE_LOG10F 1
+#define HAVE_SINF 1
+#define HAVE_RINT 1
+#define HAVE_LRINT 1
+#define HAVE_LRINTF 1
+#define HAVE_ERF 1
+#define HAVE_ERFF 1
+#define HAVE_EXP2 1
+#define HAVE_EXP2F 1
+#define HAVE_LOG 1
+#define HAVE_LOGF 1
+#define HAVE_SQRTF 1
+#define HAVE_TAN 1
+#define HAVE_TANF 1
+
+#define HAVE_ROUND 1
+#define HAVE_ROUNDF 1
+#define HAVE_TRUNCF 1
+#define HAVE_TRUNC 1
+#define HAVE_FAST_UNALIGNED 1
+#define HAVE_SIMD_ALIGN_32 0
+#define HAVE_SIMD_ALIGN_64 0
+#define HAVE_SIMD_ALIGN_16 1
+#define HAVE_THREADS 1
+#define HAVE_PTHREADS 1
+#define HAVE_W32THREADS 0
+#define HAVE_OS2THREADS 0
+
 #define HAVE_FAST_64BIT 1
 #define HAVE_THREADS 1
 #define HAVE_PTHREADS 1
