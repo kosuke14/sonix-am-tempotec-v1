@@ -208,7 +208,12 @@ AUDIO_LIBS = $(OPUSFILE_LIB) $(OPUS_LIB) $(OGG_LIB) $(WAVPACK_LIB)
 
 # Source files. src/gb holds a .c as well (the miniz shell) alongside the C++
 # core, so both searches reach into it.
-APP_SRCS := $(shell find src -name '*.c')
+#
+# The vendored E-AC-3 decoder (src/system/decode/ec3/ffmpeg) is in the tree
+# ahead of its wiring: the compat layer is still being built out, and the
+# decoder is not reachable from decode.c yet. Keep it out of the object
+# lists until ec3dec.c lands -- see HANDOVER 83.
+APP_SRCS := $(shell find src -name '*.c' -not -path 'src/system/decode/ec3/*')
 LVGL_SRCS = $(shell find $(LVGL_DIR)/src -type f -name '*.c')
 
 # The C++ here is the Game Boy core under src/gb/core plus its facade. Separate
