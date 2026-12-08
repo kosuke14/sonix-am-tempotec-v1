@@ -8,7 +8,7 @@
 #include <stdio.h>
 
 #define AI_MAX_IMAGES 12
-#define AI_MAX_EXT    256
+#define AI_MAX_EXT    2048
 
 struct ai_image {
 	uint8_t *base;           /* host pointer of the mapped segment set */
@@ -2197,6 +2197,9 @@ uint32_t arm_interp_call(arm_interp_t *ai, uint32_t func,
 			break;
 		}
 	}
+	if (g_trace)
+		fprintf(stderr, "call done: pc=%#x steps=%ld r0=%#x\n",
+			ai->r[15], steps, ai->r[0]);
 	return ai->r[0];
 }
 
@@ -2493,7 +2496,14 @@ static int apply_relocs(arm_interp_t *ai, const void *elf, size_t len,
 					}
 					if (xi < 0)
 						continue;
+					/* a station is an absolute jump
+					 * target: it replaces the slot
+					 * outright for every reloc type --
+					 * adding it to the REL addend would
+					 * corrupt the address */
 					v = AI_EXT_BASE + (uint32_t)xi * 4;
+					memcpy(slot, &v, 4);
+					continue;
 				}
 				if (type == 22) { /* JUMP_SLOT: replace */
 					memcpy(slot, &v, 4);
