@@ -384,13 +384,13 @@ static bool daemon_spawn_locked(amp_channel_t *ch, bool auth_mode) {
 	return true;
 }
 
-// One WV2I round trip to a daemon. Returns the response payload or false
-// (daemon dead / bad frame / timeout), filling error.
+// One WV2I round trip to a daemon, no recovery. Returns the response payload
+// or false (daemon dead / bad frame / timeout), filling error.
 bool amplocal_init(void);
 
-static bool daemon_round_trip(amp_channel_t *ch, int opcode, const uint8_t *payload, size_t len,
-							  uint8_t **resp, size_t *resp_len, bool *ok, int timeout_ms,
-							  char *error, size_t error_size) {
+static bool daemon_round_trip_once(amp_channel_t *ch, int opcode, const uint8_t *payload,
+								   size_t len, uint8_t **resp, size_t *resp_len, bool *ok,
+								   int timeout_ms, char *error, size_t error_size) {
 	if (ch->pid <= 0) {
 		// The GUI can reach the auth channel before anything queued a track
 		// (the sign-in is the first thing a fresh install does): make sure
@@ -459,6 +459,46 @@ static bool daemon_round_trip(amp_channel_t *ch, int opcode, const uint8_t *payl
 	*resp = body;
 	*resp_len = rlen;
 	ch->used_ms = now_ms();
+	return true;
+}
+
+// The round trip a caller actually uses. A daemon can die between round
+// trips -- the idle reaper, an OOM kill on a tight card, a crash -- and the
+// first request after that reads as a broken pipe or a garbled frame, which
+// the user would see as amp_guest_write_failed / amp_guest_bad_frame. Those
+// are transport failures, not answers: kill whatever is left of the channel,
+// spawn a fresh daemon, and ask once more before giving up. Genuine answers
+// (daemon-reported errors, timeouts while the daemon is alive working) do
+// not retry -- a slow op must not run twice.
+static bool daemon_round_trip(amp_channel_t *ch, int opcode, const uint8_t *payload, size_t len,
+							  uint8_t **resp, size_t *resp_len, bool *ok, int timeout_ms,
+							  char *error, size_t error_size) {
+	if (daemon_round_trip_once(ch, opcode, payload, len, resp, resp_len, ok, timeout_ms, error,
+							   error_size)) {
+		return true;
+	}
+	static const char *const transport[] = {
+		"amp_guest_write_failed",
+		"amp_guest_bad_frame",
+		"amp_guest_truncated",
+	};
+	bool died = false;
+	for (size_t i = 0; i < sizeof(transport) / sizeof(*transport); i++) {
+		if (strcmp(error, transport[i]) == 0) {
+			died = true;
+			break;
+		}
+	}
+	if (!died) {
+		return false;
+	}
+	guest_logf(ch, "player: op %d died mid-flight (%s), respawning\n", opcode, error);
+	channel_kill_locked(ch);
+	if (!daemon_round_trip_once(ch, opcode, payload, len, resp, resp_len, ok, timeout_ms, error,
+								error_size)) {
+		return false;
+	}
+	error[0] = '\0';
 	return true;
 }
 
