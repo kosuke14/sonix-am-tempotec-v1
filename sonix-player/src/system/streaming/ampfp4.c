@@ -206,6 +206,8 @@ bool ampfp4_parse_init(const uint8_t *data, size_t len, ampfp4_init_t *out, char
 		return false;
 	}
 	const uint8_t *sd = t + mdia + minf + stbl + stsd;
+	out->stsd_offset = (size_t)(sd - data);
+	out->stsd_len = stsd_len;
 	if (stsd_len < 16) {
 		snprintf(error, error_size, "ampfp4_init_short_stsd");
 		return false;

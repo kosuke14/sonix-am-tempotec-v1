@@ -1079,7 +1079,9 @@ static bool get_once(const url_t *u, const http_req_t *req, char **out, size_t *
 	// what to show instead of "it did not work". Callers opt in.
 	// Any 2xx is fine for callers that allow a missing body: a DELETE's
 	// success is read from the status code, and that code is 204.
-	bool ok_status = status == 200 || (req->allow_empty_body && status >= 200 && status < 300);
+	bool ok_status = status == 200 || (status == 206 && req->extra_headers &&
+									   strstr(req->extra_headers, "Range:")) ||
+					(req->allow_empty_body && status >= 200 && status < 300);
 	if (!ok_status && !(want_error_body && status >= 400 && status < 500)) {
 		fprintf(stderr, "http: %s%.*s -> status %d\n", u->host, (int)strcspn(u->path, "?"), u->path, status);
 		// The status goes into last_error as well as the log, so that a server

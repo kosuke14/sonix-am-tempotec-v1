@@ -37,6 +37,10 @@ typedef struct {
 		char scheme_type[8]; // "cbcs" or "cenc"
 	} desc[4];
 	int desc_count;
+	// Where the stsd box sits inside the init segment (the plain_init
+	// rewrite needs the whole box: fullbox header, entry count, entries).
+	size_t stsd_offset;
+	size_t stsd_len;
 } ampfp4_init_t;
 
 bool ampfp4_parse_init(const uint8_t *data, size_t len, ampfp4_init_t *out, char *error,
