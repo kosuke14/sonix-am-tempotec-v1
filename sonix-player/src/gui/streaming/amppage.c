@@ -111,6 +111,7 @@ typedef struct {
 	char album_id[32]; // the collection id a JOB_ALBUM/JOB_DRILL page lists
 	int view;		   // the list view a JOB_SEARCH/JOB_DRILL serves
 	bool library;	   // the drill-down reads the account's own, not the catalog
+	bool test;		   // a JOB_ME the user asked for: its result may toast
 	ampapi_song_t song; // the row a JOB_PREVIEW fetches its preview for
 	char username[128]; // the Apple ID, and its password for a sign-in
 	char password[128];
@@ -780,7 +781,10 @@ static void test_cb(lv_event_t *e) {
 	if (busy) {
 		return;
 	}
-	job_t job = {.kind = JOB_ME};
+	// The user asked: its answer may toast. The page-open refresh of the
+	// same kind stays silent -- a daemon that is down at page-open time
+	// must not greet the user with an error they did not ask for.
+	job_t job = {.kind = JOB_ME, .test = true};
 	submit(&job);
 }
 
@@ -1848,7 +1852,12 @@ static void poll_cb(lv_timer_t *timer) {
 			busy = false;
 			toast_busy_end();
 			if (result->count < 0) {
-				toast_error(result->error[0] ? result->error : "ampapi_failed");
+				// The page-open session refresh of a down daemon is not a
+				// message the user asked for: the account row already says
+				// the state. Only user-initiated jobs toast their errors.
+				if (result->job.kind != JOB_ME || result->job.test) {
+					toast_error(result->error[0] ? result->error : "ampapi_failed");
+				}
 				if (entering_2fa) {
 					open_2fa_box(); // a rejected code asks to be typed again
 				}
@@ -1888,9 +1897,11 @@ static void poll_cb(lv_timer_t *timer) {
 				creds_forget(); // a signed-out account leaves nothing behind
 				toast_success("amp_signed_out");
 			} else if (result->job.kind == JOB_ME) {
-				if (result->job.serial == latest && settings_screen &&
-					lv_screen_active() == settings_screen) {
-					// the connection test and the account refresh
+				// Only the test row's answer toasts -- the account row
+				// already says the state, and the page-open refresh must
+				// not greet the user with an error they did not ask for.
+				if (result->job.test && result->job.serial == latest &&
+					settings_screen && lv_screen_active() == settings_screen) {
 					toast_success(result->signed_in ? "amp_connected" : "amp_not_signed_in");
 				}
 			}
