@@ -90,12 +90,18 @@ int main(void) {
 			break;
 		}
 		frames += got;
-		if (frames >= (unsigned long long)rate * 5) {
-			break; // five seconds is proof enough
-		}
 	}
 	decoder_close(dec);
-	printf("decoded %llu frames (%.2f s)\n", frames,
+	// The whole track must decode: a chunk offset wrong at any fragment
+	// boundary ends the PCM early, and five seconds would not see it.
+	unsigned long long want_min = 120; // the track is ~3:50
+	unsigned long long got_s = rate ? frames / (unsigned long long)rate : 0;
+	if (got_s < want_min) {
+		fprintf(stderr, "decoded %llu s of audio, want at least %llu\n", got_s,
+				want_min);
+		return 1;
+	}
+	printf("decoded %llu frames (%.2f s), full track\n", frames,
 		   rate ? frames / (double)rate : 0.0);
 	printf("ampkeep host test passed\n");
 	return 0;

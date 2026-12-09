@@ -56,6 +56,12 @@ typedef struct {
 
 bool ampstream_info(const char *path, ampstream_info_t *out);
 
+// The fragment ceiling the variant pick plans against: the shared scratch
+// budget cut down by what MemAvailable reports right now. The download uses
+// it too, so a card short on room steps a kept track down the same ladder
+// playback walks.
+size_t ampstream_pick_budget(void);
+
 // Display metadata for the queue entry the path names.
 bool ampstream_metadata(const char *path, song_metadata_t *out);
 

@@ -1,4 +1,5 @@
 #include "ampkeep.h"
+#include "ampstream.h"
 
 #include "amphls.h"
 #include "ampfp4.h"
@@ -32,11 +33,19 @@
 // One batch of ciphertext runs; 128 samples is the WV2D frame budget, and a
 // segment's worth of protected ranges stays far under this.
 #define AMPKEEP_BATCH_MAX 128
-#define AMPKEEP_CONCAT_SIZE (4 * 1024 * 1024)
+// The batch's protected-range scratch: a lossless ALAC frame is ~16 KB, so
+// 2 MB still fills a whole 128-sample batch per daemon round trip while
+// keeping the download's working set inside the device's scratch budget.
+#define AMPKEEP_CONCAT_SIZE (2 * 1024 * 1024)
 // A media segment is a few seconds of AAC -- a few hundred kilobytes -- or
 // fifteen seconds of 24-bit ALAC: 5.8 MB at 96 kHz. Downloads run one
 // segment at a time, so a generous ceiling keeps every fetch bounded.
 #define AMPKEEP_SEG_MAX (8 * 1024 * 1024)
+// The file's reserved table area: stsz dominates at 4 bytes per sample, so
+// 64 KB carries ~16k samples -- a 22-minute 24/192 track. Finalization
+// overwrites the region; an overflow fails the download honestly rather
+// than shipping boxes that lie about their sizes.
+#define AMPKEEP_TABLES_RESERVE (64 * 1024)
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static bool running;
@@ -460,10 +469,14 @@ static bool plain_init(const uint8_t *init, size_t init_len, const ampfp4_init_t
 
 // Decrypts one fetched media segment in place. `key_uri` is the FairPlay key
 // guarding the segment; `dec` is the loopback decrypt connection (lazily
-// opened by the caller's batch flushes).
+// opened by the caller's batch flushes). `tables_out`, when non-NULL,
+// receives the parsed fragment -- sizes, durations, IVs -- so the caller can
+// build sample tables without a second parse; it must then call
+// ampfp4_free_fragment() on it.
 static bool decrypt_segment(const char *adam_id, const char *key_uri, uint8_t *resource,
 							size_t resource_len, const ampfp4_init_t *init, ampw_decrypt_t **dec,
-							int port, char *error, size_t error_size) {
+							int port, ampfp4_fragment_t *tables_out, char *error,
+							size_t error_size) {
 	ampfp4_fragment_t frag;
 	if (!ampfp4_parse_fragment(resource, resource_len, init->track_id, init, &frag, error,
 							   error_size)) {
@@ -495,7 +508,22 @@ static bool decrypt_segment(const char *adam_id, const char *key_uri, uint8_t *r
 	// One decrypt round trip per batch; the batch fills mid-fragment too, so
 	// the flush lives in the loop.
 	for (int i = 0; ok && i <= frag.count; i++) {
-		if (i == frag.count || batch == AMPKEEP_BATCH_MAX) {
+		// A sample whose protected bytes would not fit the batch's scratch
+		// forces the flush first: the batch never overflows mid-sample.
+		// The flush decrypts exactly `batch` entries, so the request rides
+		// a flag -- inflating the counter would send unfilled slots.
+		bool flush_now = false;
+		if (i < frag.count && batch > 0 && batch < AMPKEEP_BATCH_MAX) {
+			ampfp4_sample_t *s = &frag.samples[i];
+			size_t want = s->sub_count == 0 ? (s->size & ~(size_t)0xf) : 0;
+			for (int j = 0; j < s->sub_count; j++) {
+				want += (size_t)s->sub[j].enc;
+			}
+			if (want > AMPKEEP_CONCAT_SIZE - concat_used) {
+				flush_now = true;
+			}
+		}
+		if (i == frag.count || batch == AMPKEEP_BATCH_MAX || flush_now) {
 			if (batch == 0) {
 				if (i == frag.count) {
 					break;
@@ -560,7 +588,11 @@ static bool decrypt_segment(const char *adam_id, const char *key_uri, uint8_t *r
 	}
 
 	free(concat);
-	ampfp4_free_fragment(&frag);
+	if (tables_out && ok) {
+		*tables_out = frag; // the caller owns (and frees) it now
+	} else {
+		ampfp4_free_fragment(&frag);
+	}
 	return ok;
 }
 
@@ -668,11 +700,27 @@ static void *keep_worker(void *arg) {
 					   sizeof(error));
 	}
 	char variant_url[640];
+	// The fragment ceiling: the download holds a slice and a straddling
+	// pair at once, so the budget loses the batch scratch and one more
+	// buffer before splitting in two. A card short on room steps a kept
+	// track down the same ladder playback walks; AMPKEEP_SEG_MAX stays the
+	// absolute ceiling for the fetch gate below.
+	size_t fragment_cap = AMPKEEP_SEG_MAX;
+	{
+		size_t budget = ampstream_pick_budget();
+		size_t own = (budget - AMPKEEP_CONCAT_SIZE - (size_t)1024 * 1024) / 2;
+		if (own < fragment_cap) {
+			fragment_cap = own;
+		}
+		if (fragment_cap < 256 * 1024) {
+			fragment_cap = 256 * 1024; // AAC slices still fit
+		}
+	}
 	if (ok) {
 		int tier_cap = 0, tier_floor = 0;
 		amphls_alac_tier(&tier_cap, &tier_floor);
 		if (!amphls_pick_preferred((const char *)body, master_url, variant_url,
-								   sizeof(variant_url), AMPKEEP_SEG_MAX, tier_cap,
+								   sizeof(variant_url), fragment_cap, tier_cap,
 								   tier_floor)) {
 			snprintf(error, sizeof(error), "amp_no_variant");
 			ok = false;
@@ -726,9 +774,20 @@ static void *keep_worker(void *arg) {
 	free(body);
 	body = NULL;
 
-	// 3. the file: nothing is written yet -- the plain init written here
-	// would carry Apple's empty sample tables, and the rewritten init only
-	// exists after the fragment walk (pass 2 below) fills them in.
+	// 3. The file streams. The whole resource never sits in memory -- on the
+	// 64 MB device that is the difference between a download and a reboot.
+	// The shape:
+	//   [scaffold init]  the plain init with the mvex dropped and Apple's
+	//                    four empty placeholder tables (stts/stsc/stsz/stco,
+	//                    contiguous behind the stsd) replaced by one `free`
+	//                    box reserving AMPKEEP_TABLES_RESERVE bytes; the
+	//                    container sizes are patched once, here
+	//   [mdat header]    its size is patched when the last payload lands
+	//   [payloads]       one decrypted moof+mdat pair at a time, as the
+	//                    byte-range slices deliver each pair whole
+	// Finalization rewrites only the reserved region: stts (run-length
+	// durations), stsc and stco (one chunk per fragment, the offsets are
+	// known as the payloads land), stsz (per-sample sizes), free padding.
 	if (ok) {
 		f = fopen(part_path, "wb");
 		if (!f) {
@@ -736,172 +795,14 @@ static void *keep_worker(void *arg) {
 			ok = false;
 		}
 	}
-	// The Apple music renditions keep the whole track in one _m.mp4 and
-	// address the fragments with EXT-X-BYTERANGE: the slices are byte
-	// ranges of one fMP4 file and their boundaries do not respect box
-	// edges. Fetch every slice and concatenate the resource first; the
-	// fragment parse + decrypt then run over the whole stream once.
-	uint8_t *resource = NULL;
-	size_t resource_len = 0, resource_cap = 0;
-	for (int i = 0; ok && i < list.count; i++) {
-		// The byte-range slices must arrive as their exact ranges: a full
-		// GET returns the whole _m.mp4, and concatenating those would
-		// repeat the track N times.
-		char range_hdr[96] = {0};
-		const char *extra = NULL;
-		if (list.segments[i].has_range && list.segments[i].range_length > 0) {
-			snprintf(range_hdr, sizeof(range_hdr), "Range: bytes=%llu-%llu\r\n",
-					 (unsigned long long)list.segments[i].range_offset,
-					 (unsigned long long)(list.segments[i].range_offset +
-										  list.segments[i].range_length - 1));
-			extra = range_hdr;
-		}
-		http_req_t freq = {.method = "GET",
-						   .extra_headers = extra,
-						   .no_https_downgrade = true};
-		int fstatus = 0;
-		ok = http_request(list.segments[i].url, &freq, (char **)&body, &body_len,
-						  AMPKEEP_SEG_MAX, 30, &fstatus) &&
-			 (fstatus == 200 || fstatus == 206) && body_len <= AMPKEEP_SEG_MAX;
-		if (!ok) {
-			snprintf(error, sizeof(error), "amp_fetch_http_%d", fstatus);
-			break;
-		}
-		if (resource_len + body_len > resource_cap) {
-			size_t want = resource_cap ? resource_cap * 2 : 1024 * 1024;
-			while (want < resource_len + body_len) {
-				want *= 2;
-			}
-			uint8_t *grown = realloc(resource, want);
-			if (!grown) {
-				free(body);
-				snprintf(error, sizeof(error), "amp_out_of_memory");
-				ok = false;
-				break;
-			}
-			resource = grown;
-			resource_cap = want;
-		}
-		memcpy(resource + resource_len, body, body_len);
-		resource_len += body_len;
-		free(body);
-		body = NULL;
-	}
-	// The decrypt: one pass over the concatenated resource.
-	if (ok) {
-		const char *key_uri = amphls_key_for(&list, 0);
-		if (!key_uri[0]) {
-			snprintf(error, sizeof(error), "amp_segment_unkeyed");
-			ok = false;
-		} else {
-			ok = decrypt_segment(song.id, key_uri, resource, resource_len, &init, &dec,
-										 port, error, sizeof(error));
-		}
-	}
-	// The fragmented stream must become a plain MP4: the init's moov loses
-	// the mvex, the stbl gains the sample tables (stts/stsc/stsz/stco built
-	// from the fragments), and one mdat holds every decrypted sample.
-	size_t cap_samples = 8192, count_samples = 0;
-	uint32_t *durs = malloc(cap_samples * sizeof(uint32_t));
-	uint32_t *sizes = malloc(cap_samples * sizeof(uint32_t));
-	// The per-fragment mdat payload ranges in the resource (one chunk in
-	// the output file spans them all).
-	size_t cap_frags = 64, count_frags = 0;
-	size_t *frag_off = malloc(cap_frags * sizeof(size_t));
-	size_t *frag_len = malloc(cap_frags * sizeof(size_t));
-	if (!durs || !sizes || !frag_off || !frag_len) {
-		free(durs); free(sizes); free(frag_off); free(frag_len);
-		snprintf(error, sizeof(error), "amp_out_of_memory");
-		ok = false;
-	}
-
-	// Pass 1a: the mdat payload ranges. The samples live in the mdats in
-	// fragment order, and the output file copies them out one mdat at a
-	// time.
-	size_t pos = 0;
-	while (ok && pos + 8 <= resource_len) {
-		uint32_t bs = ((uint32_t)resource[pos] << 24) |
-					  ((uint32_t)resource[pos + 1] << 16) |
-					  ((uint32_t)resource[pos + 2] << 8) |
-					  resource[pos + 3];
-		if (bs < 8 || pos + bs > resource_len) {
-			snprintf(error, sizeof(error), "amp_resource_corrupt");
-			ok = false;
-			break;
-		}
-		if (memcmp(resource + pos + 4, "mdat", 4) == 0) {
-			if (count_frags == cap_frags) {
-				cap_frags *= 2;
-				size_t *go = realloc(frag_off, cap_frags * sizeof(size_t));
-				size_t *gl = realloc(frag_len, cap_frags * sizeof(size_t));
-				if (!go || !gl) {
-					free(go); free(gl);
-					snprintf(error, sizeof(error), "amp_out_of_memory");
-					ok = false;
-					break;
-				}
-				frag_off = go;
-				frag_len = gl;
-			}
-			frag_off[count_frags] = pos + 8;
-			frag_len[count_frags] = bs - 8;
-			count_frags++;
-		}
-		pos += bs;
-	}
-
-	// Pass 1b: the sample tables. The fragment parser walks every moof in
-	// the resource in one call -- the same call decrypt_segment already
-	// made -- and the samples come back in fragment order, matching the
-	// mdat payload order above.
-	if (ok) {
-		ampfp4_fragment_t frag;
-		if (!ampfp4_parse_fragment(resource, resource_len, init.track_id, &init,
-								   &frag, error, sizeof(error))) {
-			ok = false;
-		} else {
-			for (int i = 0; ok && i < frag.count; i++) {
-				if (count_samples == cap_samples) {
-					cap_samples *= 2;
-					uint32_t *gd = realloc(durs, cap_samples * sizeof(uint32_t));
-					uint32_t *gs = realloc(sizes, cap_samples * sizeof(uint32_t));
-					if (!gd || !gs) {
-						free(gd); free(gs);
-						ampfp4_free_fragment(&frag);
-						snprintf(error, sizeof(error), "amp_out_of_memory");
-						ok = false;
-						break;
-					}
-					durs = gd;
-					sizes = gs;
-				}
-				durs[count_samples] = frag.samples[i].duration;
-				sizes[count_samples] = frag.samples[i].size;
-				count_samples++;
-			}
-			ampfp4_free_fragment(&frag);
-		}
-	}
-
-	// Pass 2: the sample tables replace the four empty placeholder boxes
-	// (stts/stsc/stsz/stco) Apple's init already carries in its stbl, the
-	// mvex leaves the moov (the movie is no longer fragmented), and every
-	// container size on the path is patched to match. The output file =
-	// the rewritten init, one mdat header, then every fragment's payload:
-	// one chunk holding all samples, so stco has a single offset.
-	if (ok && count_samples == 0) {
-		// Nothing parsed: the resource had no fragments for this track.
-		snprintf(error, sizeof(error), "amp_no_samples");
-		ok = false;
-	}
+	//
+	// Walk the plain init once for the anchors the scaffold and the
+	// finalization both need.
 	size_t moov_at = 0, trak_at = 0, mdia_at = 0, minf_at = 0;
 	size_t stbl_at = 0, stbl_len = 0;
+	size_t tables_at = 0, tables_end = 0;
+	size_t moov_end = 0, mvex_at = 0, mvex_len = 0;
 	if (ok) {
-		// The plain init = the ftyp, then the moov containing the trak
-		// containing the mdia containing the minf containing the stbl.
-		// Each level: scan the children for the wanted type, then descend
-		// into its payload (the children start after the 8-byte header).
-		// The ftyp is a leaf: the moov starts right after it.
 		static const char *want[] = {"ftyp", "moov", "trak", "mdia", "minf", "stbl"};
 		size_t *const slots[] = {NULL, &moov_at, &trak_at, &mdia_at, &minf_at, &stbl_at};
 		size_t at = 0;
@@ -936,17 +837,17 @@ static void *keep_worker(void *arg) {
 			}
 			at += (depth == 0) ? bs : 8;
 		}
-
-		// The mvex = a child of the moov.
-		// (its position lands in mvex_at below)
 	}
-	size_t mvex_at = 0, mvex_len = 0;
 	if (ok && moov_at) {
-		size_t at = moov_at + 8; // into the moov's payload
-		size_t moov_end = moov_at + ((uint32_t)init_plain[moov_at] << 24 |
-									 (uint32_t)init_plain[moov_at + 1] << 16 |
-									 (uint32_t)init_plain[moov_at + 2] << 8 |
-									 init_plain[moov_at + 3]);
+		moov_end = moov_at + ((uint32_t)init_plain[moov_at] << 24 |
+							  (uint32_t)init_plain[moov_at + 1] << 16 |
+							  (uint32_t)init_plain[moov_at + 2] << 8 |
+							  init_plain[moov_at + 3]);
+		if (moov_end > init_plain_len) {
+			moov_end = 0;
+		}
+		// the mvex = a child of the moov
+		size_t at = moov_at + 8;
 		while (at + 8 <= moov_end) {
 			uint32_t bs = ((uint32_t)init_plain[at] << 24) |
 						  ((uint32_t)init_plain[at + 1] << 16) |
@@ -962,44 +863,40 @@ static void *keep_worker(void *arg) {
 			}
 			at += bs;
 		}
-	}
-
-	// The four placeholder tables: Apple's init carries stts/stsc/stsz/stco
-	// right behind the stsd, all empty. Locate the span they occupy.
-	size_t tables_at = 0, tables_end = 0;
-	if (ok && stbl_at) {
-		size_t at = stbl_at + 8;
-		size_t stbl_end = stbl_at + stbl_len;
-		int seen = 0;
-		static const char *names[] = {"stts", "stsc", "stsz", "stco"};
-		while (at + 8 <= stbl_end) {
-			uint32_t bs = ((uint32_t)init_plain[at] << 24) |
-						  ((uint32_t)init_plain[at + 1] << 16) |
-						  ((uint32_t)init_plain[at + 2] << 8) |
-						  init_plain[at + 3];
-			if (bs < 8 || at + bs > stbl_end) {
+		// the four placeholder tables sit behind the stsd in the stbl
+		if (stbl_at) {
+			size_t at = stbl_at + 8;
+			size_t stbl_end = stbl_at + stbl_len;
+			int seen = 0;
+			static const char *names[] = {"stts", "stsc", "stsz", "stco"};
+			while (at + 8 <= stbl_end) {
+				uint32_t bs = ((uint32_t)init_plain[at] << 24) |
+							  ((uint32_t)init_plain[at + 1] << 16) |
+							  ((uint32_t)init_plain[at + 2] << 8) |
+							  init_plain[at + 3];
+				if (bs < 8 || at + bs > stbl_end) {
+					break;
+				}
+				if (seen < 4 && memcmp(init_plain + at + 4, names[seen], 4) == 0) {
+					if (seen == 0) {
+						tables_at = at;
+					}
+					tables_end = at + bs;
+					seen++;
+					at += bs;
+					continue;
+				}
+				if (seen == 0) {
+					at += bs; // the stsd (or other children) sits first
+					continue;
+				}
 				break;
 			}
-			if (seen < 4 && memcmp(init_plain + at + 4, names[seen], 4) == 0) {
-				if (seen == 0) {
-					tables_at = at;
-				}
-				tables_end = at + bs;
-				seen++;
-				at += bs;
-				continue;
+			if (seen != 4 || tables_end > moov_end) {
+				snprintf(error, sizeof(error), "amp_init_structure");
+				ok = false;
 			}
-			if (seen == 0) {
-				// not yet at the tables: the stsd (or any other children
-				// Apple carries) sits first -- walk past it
-				at += bs;
-				continue;
-			}
-			break;
-		}
-		if (seen != 4) {
-			// Not the layout the rewrite knows: refuse rather than emit a
-			// file with doubled tables.
+		} else {
 			snprintf(error, sizeof(error), "amp_init_structure");
 			ok = false;
 		}
@@ -1008,147 +905,30 @@ static void *keep_worker(void *arg) {
 		ok = false;
 	}
 
-	// The new tables' sizes:
-	//   stts = 16 + 8 * runs        (one entry = sample count + delta)
-	//   stsc = 16 + 12              (one run: chunk 1 carries every sample)
-	//   stsz = 20 + 4 * count       (per-sample sizes)
-	//   stco = 16 + 4               (one chunk)
-	size_t runs = 0;
+	uint8_t *scaffold = NULL;
+	size_t scaffold_len = 0;
 	if (ok) {
-		for (size_t i = 0; i < count_samples; i++) {
-			if (i == 0 || durs[i] != durs[i - 1]) {
-				runs++;
-			}
-		}
-	}
-	// The new init ends where the moov ends: the plain init = the ftyp and
-	// the moov, nothing else. (If the init fetch overshot -- no byterange,
-	// say -- the boxes after the moov are fragments and leave with it.)
-	size_t moov_end = 0;
-	if (ok && moov_at) {
-		moov_end = moov_at + ((uint32_t)init_plain[moov_at] << 24 |
-							  (uint32_t)init_plain[moov_at + 1] << 16 |
-							  (uint32_t)init_plain[moov_at + 2] << 8 |
-							  init_plain[moov_at + 3]);
-		if (moov_end > init_plain_len || tables_end > moov_end) {
-			snprintf(error, sizeof(error), "amp_init_structure");
-			ok = false;
-		}
-	}
-	size_t new_tables_len = (16 + 8 * runs) + (16 + 12) + (20 + 4 * count_samples) + (16 + 4);
-	int64_t tables_delta = (int64_t)new_tables_len - (int64_t)(tables_end - tables_at);
-	size_t new_init_len = 0;
-	if (ok) {
-		size_t tail_len = (moov_end - tables_end) - (mvex_len && mvex_at >= tables_end ? mvex_len : 0);
-		int64_t total = (int64_t)tables_at + (int64_t)new_tables_len + (int64_t)tail_len;
-		if (total <= 0) {
-			snprintf(error, sizeof(error), "amp_init_structure");
-			ok = false;
-		} else {
-			new_init_len = (size_t)total;
-		}
-	}
-	uint8_t *nb = NULL;
-	if (ok) {
-		nb = malloc(new_init_len);
-		if (!nb) {
+		size_t old_tables = tables_end - tables_at;
+		int64_t delta = (int64_t)AMPKEEP_TABLES_RESERVE - (int64_t)old_tables;
+		scaffold_len = (size_t)((int64_t)tables_at + (int64_t)AMPKEEP_TABLES_RESERVE +
+								(int64_t)(moov_end - tables_end) - (int64_t)mvex_len);
+		scaffold = malloc(scaffold_len);
+		if (!scaffold) {
 			snprintf(error, sizeof(error), "amp_out_of_memory");
 			ok = false;
-		}
-	}
-	if (ok) {
-		// [0..tables_at): unchanged. Then the new tables. Then the tail
-		// from the old stco's end, skipping the mvex.
-		memcpy(nb, init_plain, tables_at);
-		size_t w = tables_at;
-		// stts: the run-length encoding of the durations
-		{
-			uint32_t be = (uint32_t)(16 + 8 * runs);
-			nb[w] = (uint8_t)(be >> 24); nb[w + 1] = (uint8_t)(be >> 16);
-			nb[w + 2] = (uint8_t)(be >> 8); nb[w + 3] = be;
-			memcpy(nb + w + 4, "stts", 4);
-			memset(nb + w + 8, 0, 4);
-			be = (uint32_t)runs;
-			nb[w + 12] = (uint8_t)(be >> 24); nb[w + 13] = (uint8_t)(be >> 16);
-			nb[w + 14] = (uint8_t)(be >> 8); nb[w + 15] = be;
-			size_t r = w + 16;
-			for (size_t i = 0; i < count_samples; i++) {
-				if (i == 0 || durs[i] != durs[i - 1]) {
-					uint32_t n = 1;
-					while (i + n < count_samples && durs[i + n] == durs[i]) {
-						n++;
-					}
-					be = durs[i];
-					nb[r] = (uint8_t)(be >> 24); nb[r + 1] = (uint8_t)(be >> 16);
-					nb[r + 2] = (uint8_t)(be >> 8); nb[r + 3] = be;
-					be = n;
-					nb[r + 4] = (uint8_t)(be >> 24); nb[r + 5] = (uint8_t)(be >> 16);
-					nb[r + 6] = (uint8_t)(be >> 8); nb[r + 7] = be;
-					r += 8;
-					i += n - 1;
-				}
-			}
-		}
-		w += 16 + 8 * runs;
-		// stsc: chunk 1 carries every sample, sample description 1
-		{
-			uint32_t be = 16 + 12;
-			nb[w] = (uint8_t)(be >> 24); nb[w + 1] = (uint8_t)(be >> 16);
-			nb[w + 2] = (uint8_t)(be >> 8); nb[w + 3] = be;
-			memcpy(nb + w + 4, "stsc", 4);
-			memset(nb + w + 8, 0, 4);
-			be = 1; // one entry
-			nb[w + 12] = (uint8_t)(be >> 24); nb[w + 13] = (uint8_t)(be >> 16);
-			nb[w + 14] = (uint8_t)(be >> 8); nb[w + 15] = be;
-			be = 1; // first chunk
-			nb[w + 16] = (uint8_t)(be >> 24); nb[w + 17] = (uint8_t)(be >> 16);
-			nb[w + 18] = (uint8_t)(be >> 8); nb[w + 19] = be;
-			be = (uint32_t)count_samples; // samples per chunk
-			nb[w + 20] = (uint8_t)(be >> 24); nb[w + 21] = (uint8_t)(be >> 16);
-			nb[w + 22] = (uint8_t)(be >> 8); nb[w + 23] = be;
-			be = 1; // sample description index
-			nb[w + 24] = (uint8_t)(be >> 24); nb[w + 25] = (uint8_t)(be >> 16);
-			nb[w + 26] = (uint8_t)(be >> 8); nb[w + 27] = be;
-		}
-		w += 16 + 12;
-		// stsz: per-sample sizes
-		{
-			uint32_t be = (uint32_t)(20 + 4 * count_samples);
-			nb[w] = (uint8_t)(be >> 24); nb[w + 1] = (uint8_t)(be >> 16);
-			nb[w + 2] = (uint8_t)(be >> 8); nb[w + 3] = be;
-			memcpy(nb + w + 4, "stsz", 4);
-			memset(nb + w + 8, 0, 8); // version/flags + uniform size 0
-			be = (uint32_t)count_samples;
-			nb[w + 16] = (uint8_t)(be >> 24); nb[w + 17] = (uint8_t)(be >> 16);
-			nb[w + 18] = (uint8_t)(be >> 8); nb[w + 19] = be;
-			for (size_t i = 0; i < count_samples; i++) {
-				be = sizes[i];
-				nb[w + 20 + i * 4 + 0] = (uint8_t)(be >> 24);
-				nb[w + 20 + i * 4 + 1] = (uint8_t)(be >> 16);
-				nb[w + 20 + i * 4 + 2] = (uint8_t)(be >> 8);
-				nb[w + 20 + i * 4 + 3] = be;
-			}
-		}
-		w += 20 + 4 * count_samples;
-		// stco: the one chunk starts right after this init + the mdat header
-		{
-			uint32_t be = 16 + 4;
-			nb[w] = (uint8_t)(be >> 24); nb[w + 1] = (uint8_t)(be >> 16);
-			nb[w + 2] = (uint8_t)(be >> 8); nb[w + 3] = be;
-			memcpy(nb + w + 4, "stco", 4);
-			memset(nb + w + 8, 0, 4);
-			be = 1; // one entry
-			nb[w + 12] = (uint8_t)(be >> 24); nb[w + 13] = (uint8_t)(be >> 16);
-			nb[w + 14] = (uint8_t)(be >> 8); nb[w + 15] = be;
-			be = (uint32_t)(new_init_len + 8);
-			nb[w + 16] = (uint8_t)(be >> 24); nb[w + 17] = (uint8_t)(be >> 16);
-			nb[w + 18] = (uint8_t)(be >> 8); nb[w + 19] = be;
-		}
-		w += 16 + 4;
-		// the tail after the old stco up to the moov's end, minus the mvex
-		{
-			size_t t = tables_end;
-			while (t < moov_end) {
+		} else {
+			memcpy(scaffold, init_plain, tables_at);
+			// the reserve: one `free` box the finalization overwrites
+			uint32_t be = (uint32_t)AMPKEEP_TABLES_RESERVE;
+			scaffold[tables_at] = (uint8_t)(be >> 24);
+			scaffold[tables_at + 1] = (uint8_t)(be >> 16);
+			scaffold[tables_at + 2] = (uint8_t)(be >> 8);
+			scaffold[tables_at + 3] = (uint8_t)be;
+			memcpy(scaffold + tables_at + 4, "free", 4);
+			memset(scaffold + tables_at + 8, 0, AMPKEEP_TABLES_RESERVE - 8);
+			// the tail after the old stco up to the moov's end, minus the mvex
+			size_t w = tables_at + AMPKEEP_TABLES_RESERVE;
+			for (size_t t = tables_end; t < moov_end;) {
 				uint32_t bs = ((uint32_t)init_plain[t] << 24) |
 							  ((uint32_t)init_plain[t + 1] << 16) |
 							  ((uint32_t)init_plain[t + 2] << 8) |
@@ -1160,55 +940,403 @@ static void *keep_worker(void *arg) {
 					t += bs;
 					continue;
 				}
-				memcpy(nb + w, init_plain + t, bs);
+				memcpy(scaffold + w, init_plain + t, bs);
 				w += bs;
 				t += bs;
 			}
+			// the container sizes: the stbl, the minf, the mdia and the
+			// trak each grow by the reserve delta; the moov also sheds
+			// the mvex
+			const size_t chain_at[] = {moov_at, trak_at, mdia_at, minf_at, stbl_at};
+			for (int d = 0; d < 5; d++) {
+				int64_t grow = (d == 0) ? delta - (int64_t)mvex_len : delta;
+				uint32_t old = ((uint32_t)scaffold[chain_at[d]] << 24) |
+							   ((uint32_t)scaffold[chain_at[d] + 1] << 16) |
+							   ((uint32_t)scaffold[chain_at[d] + 2] << 8) |
+							   scaffold[chain_at[d] + 3];
+				uint32_t ns = (uint32_t)((int64_t)old + grow);
+				scaffold[chain_at[d]] = (uint8_t)(ns >> 24);
+				scaffold[chain_at[d] + 1] = (uint8_t)(ns >> 16);
+				scaffold[chain_at[d] + 2] = (uint8_t)(ns >> 8);
+				scaffold[chain_at[d] + 3] = (uint8_t)ns;
+			}
+			if (f) {
+				fwrite(scaffold, 1, scaffold_len, f);
+				// the mdat header: the size lands when the last payload does
+				unsigned char mh[8] = {0, 0, 0, 0, 'm', 'd', 'a', 't'};
+				fwrite(mh, 1, 8, f);
+			}
+			free(scaffold);
+			scaffold = NULL;
 		}
-		// the container sizes: the stbl, the minf, the mdia and the trak
-		// each grow by the tables delta; the moov also sheds the mvex.
-		const size_t chain_at[] = {moov_at, trak_at, mdia_at, minf_at, stbl_at};
-		for (int d = 0; d < 5; d++) {
-			int64_t grow = (d == 0) ? tables_delta - (int64_t)mvex_len : tables_delta;
-			uint32_t old = ((uint32_t)nb[chain_at[d]] << 24) |
-						   ((uint32_t)nb[chain_at[d] + 1] << 16) |
-						   ((uint32_t)nb[chain_at[d] + 2] << 8) |
-						   nb[chain_at[d] + 3];
-			uint32_t ns = (uint32_t)((int64_t)old + grow);
-			nb[chain_at[d]] = (uint8_t)(ns >> 24);
-			nb[chain_at[d] + 1] = (uint8_t)(ns >> 16);
-			nb[chain_at[d] + 2] = (uint8_t)(ns >> 8);
-			nb[chain_at[d] + 3] = (uint8_t)ns;
-		}
+	}
+	free(init_plain);
+	init_plain = NULL;
+	init_plain_len = 0;
 
-		fwrite(nb, 1, new_init_len, f);
-		// the mdat header over every payload
-		uint64_t mdat_payload = 0;
-		for (size_t i = 0; i < count_frags; i++) {
-			mdat_payload += frag_len[i];
+	// 4. The streaming assembly. Slices arrive as arbitrary byte ranges of
+	// the _m.mp4 -- their boundaries do not respect box edges -- so each
+	// slice appends to a carry buffer and complete moof+mdat pairs are
+	// decrypted and written out as soon as they form.
+	const char *key_uri = amphls_key_for(&list, 0);
+	if (ok && !key_uri[0]) {
+		snprintf(error, sizeof(error), "amp_segment_unkeyed");
+		ok = false;
+	}
+	size_t cap_samples = 8192, count_samples = 0;
+	uint32_t *durs = malloc(cap_samples * sizeof(uint32_t));
+	uint32_t *sizes = malloc(cap_samples * sizeof(uint32_t));
+	// one chunk offset per fragment: where its first sample lands in the
+	// output file
+	size_t cap_chunks = 256, count_chunks = 0;
+	uint32_t *chunks = malloc(cap_chunks * sizeof(uint32_t));
+	uint32_t *chunk_samples = malloc(cap_chunks * sizeof(uint32_t));
+	uint8_t *carry = NULL;
+	size_t carry_len = 0, carry_cap = 0;
+	uint64_t payload_total = 0;
+	if (!durs || !sizes || !chunks || !chunk_samples) {
+		snprintf(error, sizeof(error), "amp_out_of_memory");
+		ok = false;
+	}
+	for (int i = 0; ok && i < list.count; i++) {
+		char range_hdr[96] = {0};
+		const char *extra = NULL;
+		if (list.segments[i].has_range && list.segments[i].range_length > 0) {
+			snprintf(range_hdr, sizeof(range_hdr), "Range: bytes=%llu-%llu\r\n",
+					 (unsigned long long)list.segments[i].range_offset,
+					 (unsigned long long)(list.segments[i].range_offset +
+										  list.segments[i].range_length - 1));
+			extra = range_hdr;
 		}
-		uint32_t be = (uint32_t)(8 + mdat_payload);
-		unsigned char mh[8] = {0, 0, 0, 0, 'm', 'd', 'a', 't'};
-		mh[0] = (uint8_t)(be >> 24); mh[1] = (uint8_t)(be >> 16);
-		mh[2] = (uint8_t)(be >> 8); mh[3] = (uint8_t)be;
-		fwrite(mh, 1, 8, f);
-		// the payloads, in fragment order (the sample order the tables
-		// describe)
-		for (size_t i = 0; i < count_frags; i++) {
-			fwrite(resource + frag_off[i], 1, frag_len[i], f);
+		http_req_t freq = {.method = "GET",
+						   .extra_headers = extra,
+						   .no_https_downgrade = true};
+		int fstatus = 0;
+		ok = http_request(list.segments[i].url, &freq, (char **)&body, &body_len,
+						  fragment_cap, 30, &fstatus) &&
+			 (fstatus == 200 || fstatus == 206) && body_len <= fragment_cap;
+		if (!ok) {
+			snprintf(error, sizeof(error), "amp_fetch_http_%d", fstatus);
+			break;
 		}
-		fflush(f);
-		free(nb);
+		if (carry_len + body_len > carry_cap) {
+			size_t want = carry_cap ? carry_cap : 256 * 1024;
+			while (want < carry_len + body_len) {
+				want *= 2;
+			}
+			uint8_t *grown = realloc(carry, want);
+			if (!grown) {
+				free(body);
+				snprintf(error, sizeof(error), "amp_out_of_memory");
+				ok = false;
+				break;
+			}
+			carry = grown;
+			carry_cap = want;
+		}
+		memcpy(carry + carry_len, body, body_len);
+		carry_len += body_len;
+		free(body);
+		body = NULL;
+
+		// process every complete moof+mdat pair in the carry
+		size_t scan = 0;
+		while (ok && scan + 8 <= carry_len) {
+			uint32_t bs = ((uint32_t)carry[scan] << 24) |
+						  ((uint32_t)carry[scan + 1] << 16) |
+						  ((uint32_t)carry[scan + 2] << 8) |
+						  carry[scan + 3];
+			if (bs < 8) {
+				snprintf(error, sizeof(error), "amp_resource_corrupt");
+				ok = false;
+				break;
+			}
+			if (scan + bs > carry_len) {
+				break; // a partial box: the next slice completes it
+			}
+			if (memcmp(carry + scan + 4, "moof", 4) != 0) {
+				scan += bs; // not a fragment header: skip it
+				continue;
+			}
+			// the fragment's mdat: scan forward to the next mdat, stopping
+			// at the next moof (the same walk the parser does)
+			size_t mdat_at = 0, mdat_bs = 0, at = scan + bs;
+			while (at + 8 <= carry_len) {
+				uint32_t b2 = ((uint32_t)carry[at] << 24) |
+							  ((uint32_t)carry[at + 1] << 16) |
+							  ((uint32_t)carry[at + 2] << 8) |
+							  carry[at + 3];
+				if (b2 < 8) {
+					break;
+				}
+				if (memcmp(carry + at + 4, "mdat", 4) == 0) {
+					mdat_at = at;
+					mdat_bs = b2;
+					break;
+				}
+				if (memcmp(carry + at + 4, "moof", 4) == 0) {
+					break; // this moof carries no mdat: malformed
+				}
+				at += b2;
+			}
+			if (!mdat_at) {
+				snprintf(error, sizeof(error), "amp_resource_corrupt");
+				ok = false;
+				break;
+			}
+			if (mdat_at + mdat_bs > carry_len) {
+				break; // the mdat straddles the slice edge: wait for more
+			}
+			// a whole pair in hand: decrypt it, write its payload out
+			ampfp4_fragment_t frag;
+			memset(&frag, 0, sizeof(frag));
+			if (!decrypt_segment(song.id, key_uri, carry + scan,
+								 mdat_at + mdat_bs - scan, &init, &dec, port, &frag,
+								 error, sizeof(error))) {
+				ok = false;
+				break;
+			}
+			if (frag.count > 0) {
+				size_t payload_off = mdat_at + 8;
+				size_t payload_len = mdat_bs - 8;
+				// where the fragment's first sample sits inside its payload
+				size_t gap = (size_t)(frag.samples[0].data - (carry + payload_off));
+				if (count_chunks == cap_chunks) {
+					cap_chunks *= 2;
+					uint32_t *gc = realloc(chunks, cap_chunks * sizeof(uint32_t));
+					uint32_t *gs2 = realloc(chunk_samples, cap_chunks * sizeof(uint32_t));
+					if (!gc || !gs2) {
+						free(gc);
+						free(gs2);
+						ampfp4_free_fragment(&frag);
+						snprintf(error, sizeof(error), "amp_out_of_memory");
+						ok = false;
+						break;
+					}
+					chunks = gc;
+					chunk_samples = gs2;
+				}
+				chunks[count_chunks] = (uint32_t)(scaffold_len + 8 + payload_total + gap);
+				chunk_samples[count_chunks] = (uint32_t)frag.count;
+				count_chunks++;
+				for (int j = 0; j < frag.count; j++) {
+					if (count_samples == cap_samples) {
+						cap_samples *= 2;
+						uint32_t *gd = realloc(durs, cap_samples * sizeof(uint32_t));
+						uint32_t *gs = realloc(sizes, cap_samples * sizeof(uint32_t));
+						if (!gd || !gs) {
+							free(gd);
+							free(gs);
+							ampfp4_free_fragment(&frag);
+							snprintf(error, sizeof(error), "amp_out_of_memory");
+							ok = false;
+							break;
+						}
+						durs = gd;
+						sizes = gs;
+					}
+					durs[count_samples] = frag.samples[j].duration;
+					sizes[count_samples] = frag.samples[j].size;
+					count_samples++;
+				}
+				if (!ok) {
+					break;
+				}
+				if (f) {
+					fwrite(carry + payload_off, 1, payload_len, f);
+					payload_total += payload_len;
+				}
+			} else {
+				// no samples for this track in the pair: it leaves no bytes
+				// and no table rows behind
+				error[0] = '\0';
+			}
+			ampfp4_free_fragment(&frag);
+			scan = mdat_at + mdat_bs;
+		}
+		if (ok && scan > 0) {
+			memmove(carry, carry + scan, carry_len - scan);
+			carry_len -= scan;
+		}
+	}
+	// a leftover partial box at the end = a stream that stopped mid-box
+	if (ok && carry_len > 0) {
+		snprintf(error, sizeof(error), "amp_resource_corrupt");
+		ok = false;
+	}
+	free(carry);
+	if (ok && count_samples == 0) {
+		snprintf(error, sizeof(error), "amp_no_samples");
+		ok = false;
+	}
+
+	// 5. Finalization: the mdat's size, then the reserved table region.
+	if (ok && f) {
+		if (fseeko(f, (off_t)scaffold_len, SEEK_SET) != 0) {
+			snprintf(error, sizeof(error), "amp_keep_seek_failed");
+			ok = false;
+		} else {
+			uint32_t be = (uint32_t)(8 + payload_total);
+			unsigned char mh[8];
+			mh[0] = (uint8_t)(be >> 24); mh[1] = (uint8_t)(be >> 16);
+			mh[2] = (uint8_t)(be >> 8); mh[3] = (uint8_t)be;
+			memcpy(mh + 4, "mdat", 4);
+			fwrite(mh, 1, 8, f);
+		}
+	}
+	uint8_t *tables = NULL;
+	if (ok) {
+		// the stts runs, the stsc runs (one per fragment), the stsz, the stco
+		size_t runs = 0;
+		for (size_t i = 0; i < count_samples; i++) {
+			if (i == 0 || durs[i] != durs[i - 1]) {
+				runs++;
+			}
+		}
+		size_t stts_len = 16 + 8 * runs;
+		size_t stsc_len = 16 + 12 * count_chunks;
+		size_t stsz_len = 20 + 4 * count_samples;
+		size_t stco_len = 16 + 4 * count_chunks;
+		size_t need = stts_len + stsc_len + stsz_len + stco_len;
+		if (need > AMPKEEP_TABLES_RESERVE - 8) {
+			// the reserve did not fit the tables: an honest failure beats a
+			// file whose boxes lie about their sizes
+			snprintf(error, sizeof(error), "amp_keep_tables_overflow");
+			ok = false;
+		} else {
+			tables = calloc(1, AMPKEEP_TABLES_RESERVE);
+			if (!tables) {
+				snprintf(error, sizeof(error), "amp_out_of_memory");
+				ok = false;
+			} else {
+				size_t w = 0;
+				// stts
+				{
+					uint32_t be = (uint32_t)stts_len;
+					tables[w] = (uint8_t)(be >> 24); tables[w + 1] = (uint8_t)(be >> 16);
+					tables[w + 2] = (uint8_t)(be >> 8); tables[w + 3] = (uint8_t)be;
+					memcpy(tables + w + 4, "stts", 4);
+					be = (uint32_t)runs;
+					tables[w + 12] = (uint8_t)(be >> 24); tables[w + 13] = (uint8_t)(be >> 16);
+					tables[w + 14] = (uint8_t)(be >> 8); tables[w + 15] = (uint8_t)be;
+					size_t r = w + 16;
+					for (size_t i = 0; i < count_samples; i++) {
+						if (i == 0 || durs[i] != durs[i - 1]) {
+							uint32_t n = 1;
+							while (i + n < count_samples && durs[i + n] == durs[i]) {
+								n++;
+							}
+							be = durs[i];
+							tables[r] = (uint8_t)(be >> 24); tables[r + 1] = (uint8_t)(be >> 16);
+							tables[r + 2] = (uint8_t)(be >> 8); tables[r + 3] = (uint8_t)be;
+							be = n;
+							tables[r + 4] = (uint8_t)(be >> 24); tables[r + 5] = (uint8_t)(be >> 16);
+							tables[r + 6] = (uint8_t)(be >> 8); tables[r + 7] = (uint8_t)be;
+							r += 8;
+							i += n - 1;
+						}
+					}
+				}
+				w += stts_len;
+				// stsc: one run per fragment -- chunk i+1 carries chunk_
+				// samples[i] samples, sample description 1
+				{
+					uint32_t be = (uint32_t)stsc_len;
+					tables[w] = (uint8_t)(be >> 24); tables[w + 1] = (uint8_t)(be >> 16);
+					tables[w + 2] = (uint8_t)(be >> 8); tables[w + 3] = (uint8_t)be;
+					memcpy(tables + w + 4, "stsc", 4);
+					be = (uint32_t)count_chunks;
+					tables[w + 12] = (uint8_t)(be >> 24); tables[w + 13] = (uint8_t)(be >> 16);
+					tables[w + 14] = (uint8_t)(be >> 8); tables[w + 15] = (uint8_t)be;
+					for (size_t i = 0; i < count_chunks; i++) {
+						be = (uint32_t)(i + 1); // first chunk (1-based)
+						tables[w + 16 + i * 12 + 0] = (uint8_t)(be >> 24);
+						tables[w + 16 + i * 12 + 1] = (uint8_t)(be >> 16);
+						tables[w + 16 + i * 12 + 2] = (uint8_t)(be >> 8);
+						tables[w + 16 + i * 12 + 3] = (uint8_t)be;
+						be = chunk_samples[i]; // samples in this chunk
+						tables[w + 16 + i * 12 + 4] = (uint8_t)(be >> 24);
+						tables[w + 16 + i * 12 + 5] = (uint8_t)(be >> 16);
+						tables[w + 16 + i * 12 + 6] = (uint8_t)(be >> 8);
+						tables[w + 16 + i * 12 + 7] = (uint8_t)be;
+						be = 1; // sample description index
+						tables[w + 16 + i * 12 + 8] = (uint8_t)(be >> 24);
+						tables[w + 16 + i * 12 + 9] = (uint8_t)(be >> 16);
+						tables[w + 16 + i * 12 + 10] = (uint8_t)(be >> 8);
+						tables[w + 16 + i * 12 + 11] = (uint8_t)be;
+					}
+				}
+				w += stsc_len;
+				// stsz
+				{
+					uint32_t be = (uint32_t)stsz_len;
+					tables[w] = (uint8_t)(be >> 24); tables[w + 1] = (uint8_t)(be >> 16);
+					tables[w + 2] = (uint8_t)(be >> 8); tables[w + 3] = (uint8_t)be;
+					memcpy(tables + w + 4, "stsz", 4);
+					be = (uint32_t)count_samples;
+					tables[w + 16] = (uint8_t)(be >> 24); tables[w + 17] = (uint8_t)(be >> 16);
+					tables[w + 18] = (uint8_t)(be >> 8); tables[w + 19] = (uint8_t)be;
+					for (size_t i = 0; i < count_samples; i++) {
+						be = sizes[i];
+						tables[w + 20 + i * 4 + 0] = (uint8_t)(be >> 24);
+						tables[w + 20 + i * 4 + 1] = (uint8_t)(be >> 16);
+						tables[w + 20 + i * 4 + 2] = (uint8_t)(be >> 8);
+						tables[w + 20 + i * 4 + 3] = (uint8_t)be;
+					}
+				}
+				w += stsz_len;
+				// stco
+				{
+					uint32_t be = (uint32_t)stco_len;
+					tables[w] = (uint8_t)(be >> 24); tables[w + 1] = (uint8_t)(be >> 16);
+					tables[w + 2] = (uint8_t)(be >> 8); tables[w + 3] = (uint8_t)be;
+					memcpy(tables + w + 4, "stco", 4);
+					be = (uint32_t)count_chunks;
+					tables[w + 12] = (uint8_t)(be >> 24); tables[w + 13] = (uint8_t)(be >> 16);
+					tables[w + 14] = (uint8_t)(be >> 8); tables[w + 15] = (uint8_t)be;
+					for (size_t i = 0; i < count_chunks; i++) {
+						be = chunks[i];
+						tables[w + 16 + i * 4 + 0] = (uint8_t)(be >> 24);
+						tables[w + 16 + i * 4 + 1] = (uint8_t)(be >> 16);
+						tables[w + 16 + i * 4 + 2] = (uint8_t)(be >> 8);
+						tables[w + 16 + i * 4 + 3] = (uint8_t)be;
+					}
+				}
+				w += stco_len;
+				// the free box pads the rest of the reserve
+				uint32_t be = (uint32_t)(AMPKEEP_TABLES_RESERVE - w);
+				tables[w] = (uint8_t)(be >> 24); tables[w + 1] = (uint8_t)(be >> 16);
+				tables[w + 2] = (uint8_t)(be >> 8); tables[w + 3] = (uint8_t)be;
+				memcpy(tables + w + 4, "free", 4);
+				if (f && fseeko(f, (off_t)tables_at, SEEK_SET) != 0) {
+					snprintf(error, sizeof(error), "amp_keep_seek_failed");
+					ok = false;
+				} else if (f) {
+					fwrite(tables, 1, AMPKEEP_TABLES_RESERVE, f);
+					// back to the end for the flush/rename below
+					fseeko(f, 0, SEEK_END);
+				}
+				free(tables);
+				tables = NULL;
+			}
+		}
 	}
 	free(durs);
 	free(sizes);
-	free(frag_off);
-	free(frag_len);
+	free(chunks);
+	free(chunk_samples);
+
+	// the file closes before the sidecars: the rename below must move a
+	// complete file, not a still-open part one
+	if (f) {
+		fflush(f);
+		fclose(f);
+		f = NULL;
+	}
+
 	ampw_decrypt_close(dec);
 	dec = NULL;
 	amphls_free_playlist(&list);
-	free(init_plain);
-
 	// 4. sidecars, then the rename that makes it a finished track
 	if (ok) {
 		ok = write_sidecars(&song, path, error, sizeof(error));

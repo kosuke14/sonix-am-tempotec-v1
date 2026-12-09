@@ -427,6 +427,11 @@ static long mem_available_kb(void) {
 // few-hundred-kilobyte slices. Readable but useless (or absent) reads as the
 // full budget -- the grow stays the enforcer.
 #define AMP_FRAGMENT_MIN (1024 * 1024)
+static size_t pick_budget(void);
+size_t ampstream_pick_budget(void) {
+	return pick_budget();
+}
+
 static size_t pick_budget(void) {
 	long avail = mem_available_kb();
 	if (avail < 0) {
