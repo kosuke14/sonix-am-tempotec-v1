@@ -407,6 +407,15 @@ static bool daemon_spawn_locked(amp_channel_t *ch, bool auth_mode) {
 		if (auth_mode) {
 			setenv("AMP_DYN_LINKER", "1", 1);
 			setenv("LD_LIBRARY_PATH", "/system/lib36:/system/lib", 1);
+			// The X1600 workaround: a daemon that segfaults at the same
+			// mark on the real SoC boots fine on every other mipsel
+			// environment, which points at the generated-code icache.
+			// Single-step mode retires each translation before the next
+			// runs -- a slow boot that survives the stale-cache window.
+			if (config_get_int("applemusic", "translate_singlestep", 0) == 1) {
+				setenv("QEMU_SINGLESTEP", "1", 1);
+				dprintf(STDERR_FILENO, "env: QEMU_SINGLESTEP=1\n");
+			}
 			dprintf(STDERR_FILENO, "env: LD_LIBRARY_PATH=%s AMP_DYN_LINKER=1\n",
 					getenv("LD_LIBRARY_PATH"));
 			if (debug) {

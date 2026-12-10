@@ -45,6 +45,7 @@ static lv_obj_t *account_value;
 static lv_obj_t *login_row, *signout_row, *test_row, *account_row;
 static lv_obj_t *guest_row, *guest_value, *note_guest;
 static lv_obj_t *report_card, *report_switch;
+static lv_obj_t *singlestep_card, *singlestep_switch;
 static lv_obj_t *quality_card, *lyrics_card, *lyrics_switch, *note_quality, *note_2fa,
 	*note_settings;
 static lv_obj_t *quality_pill[4], *quality_pills_parent;
@@ -614,7 +615,7 @@ static void settings_refresh(void) {
 	lv_obj_t *const always[] = {quality_card,
 								lyrics_card, test_row, note_settings,
 								note_quality, guest_row, note_guest,
-								report_card};
+								report_card, singlestep_card};
 	lv_obj_t *const signed_rows[] = {account_row, signout_row};
 	for (size_t i = 0; i < sizeof(login_only) / sizeof(*login_only); i++) {
 		if (login_only[i]) {
@@ -650,6 +651,13 @@ static void settings_refresh(void) {
 			lv_obj_add_state(report_switch, LV_STATE_CHECKED);
 		} else {
 			lv_obj_remove_state(report_switch, LV_STATE_CHECKED);
+		}
+	}
+	if (singlestep_switch) {
+		if (config_get_int("applemusic", "translate_singlestep", 0) == 1) {
+			lv_obj_add_state(singlestep_switch, LV_STATE_CHECKED);
+		} else {
+			lv_obj_remove_state(singlestep_switch, LV_STATE_CHECKED);
 		}
 	}
 	// The lyrics toggle follows the card, the switch follows the setting.
@@ -764,6 +772,15 @@ static void quality_pill_cb(lv_event_t *e) {
 static void report_playback_cb(lv_event_t *e) {
 	bool on = lv_obj_has_state(lv_event_get_target_obj(e), LV_STATE_CHECKED);
 	config_set_int("applemusic", "report_playback", on ? 1 : 0);
+}
+
+// The X1600 workaround: the guest daemon segfaults at the same mark on this
+// SoC and boots everywhere else -- the generated-code icache is the suspect.
+// Single-step retires each translation before the next runs, which survives
+// the stale-cache window at the cost of a very slow guest.
+static void singlestep_cb(lv_event_t *e) {
+	bool on = lv_obj_has_state(lv_event_get_target_obj(e), LV_STATE_CHECKED);
+	config_set_int("applemusic", "translate_singlestep", on ? 1 : 0);
 }
 
 static void lyrics_cb(lv_event_t *e) {
@@ -1711,6 +1728,11 @@ void amppage_init(gui_config_t *cfg) {
 	// play-activity feed, the way the official clients do. On by default.
 	report_card = settingsrow_toggle(container, "amp_report_playback", &report_switch,
 									report_playback_cb);
+
+	// The single-step guest boot: off unless the daemon crashes on this
+	// device -- see the amp_guest_crashed errors in the guest log.
+	singlestep_card = settingsrow_toggle(container, "amp_guest_singlestep",
+										 &singlestep_switch, singlestep_cb);
 
 	lyrics_card = settingsrow_toggle(container, "amp_lyrics", &lyrics_switch, lyrics_cb);
 	settingsrow_add_icon(lyrics_card, &icon_music_note, THEME_SEMANTIC_PURPLE);
