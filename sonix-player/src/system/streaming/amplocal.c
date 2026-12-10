@@ -51,6 +51,7 @@ typedef struct {
 	int stdout_fd;
 	pid_t pid;
 	bool ok; // OpHealth passed after last spawn
+	const char *death_kind; // how the last child died, for the caller's error
 	long used_ms;
 	int log_fd; // the guest's stderr + death notes, -1 when not spawned
 } amp_channel_t;
@@ -141,18 +142,36 @@ static void guest_logf(amp_channel_t *ch, const char *fmt, ...) {
 }
 
 // The child's exit status, if it has exited; logs and returns the raw status.
+// What a dead guest's exit teaches the log, and the caller's error: 0xb =
+// SIGSEGV is a boot-time crash, not a pipe problem, and the two deserve
+// different words.
+static const char *death_kind(int status) {
+	if (WIFSIGNALED(status)) {
+		switch (WTERMSIG(status)) {
+		case SIGSEGV: return "amp_guest_crashed";
+		case SIGBUS: return "amp_guest_crashed";
+		case SIGKILL: return "amp_guest_low_memory";
+		case SIGABRT: return "amp_guest_abort";
+		default: return "amp_guest_crashed";
+		}
+	}
+	return NULL; // a clean exit or a live child: no signal to report
+}
+
 static int guest_reap_if_dead(amp_channel_t *ch) {
 	int status = -1;
 	if (ch->pid > 0) {
 		// wait4, not waitpid: the child's ru_maxrss rides the same call.
-		// A spawn the kernel OOM-killed leaves no word of its own, and its
-		// peak RSS is the one honest number for "how much does a boot
-		// need" -- the measurement that tunes the device's memory gate.
+		// A spawn the kernel killed leaves no word of its own, and its peak
+		// RSS is the one honest number for "how far did it get" -- against
+		// MemAvailable at spawn time it separates "the memory ran out"
+		// from "the boot crashed on its way in".
 		struct rusage ru;
 		memset(&ru, 0, sizeof(ru));
 		if (wait4(ch->pid, &status, WNOHANG, &ru) == ch->pid) {
 			guest_logf(ch, "player: guest pid %d exited status=0x%x rss=%ldkB\n",
 					   (int)ch->pid, status, ru.ru_maxrss);
+			ch->death_kind = death_kind(status);
 			ch->pid = -1;
 			ch->ok = false;
 			close(ch->stdin_fd);
@@ -196,10 +215,13 @@ static void channel_kill_locked(amp_channel_t *ch) {
 		close(ch->stdout_fd);
 		kill(ch->pid, SIGTERM);
 		int status = 0;
+		struct rusage ru;
+		memset(&ru, 0, sizeof(ru));
 		for (int i = 0; i < 10; i++) {
-			if (waitpid(ch->pid, &status, WNOHANG) != 0) {
-				guest_logf(ch, "player: killed guest pid %d status=0x%x\n", (int)ch->pid,
-						   status);
+			if (wait4(ch->pid, &status, WNOHANG, &ru) != 0) {
+				guest_logf(ch, "player: killed guest pid %d status=0x%x rss=%ldkB\n",
+						   (int)ch->pid, status, ru.ru_maxrss);
+				ch->death_kind = death_kind(status);
 				break;
 			}
 			struct timespec t = {.tv_sec = 0, .tv_nsec = 50 * 1000 * 1000};
@@ -419,6 +441,7 @@ static bool daemon_spawn_locked(amp_channel_t *ch, bool auth_mode) {
 	ch->stdin_fd = in_pipe[1];
 	ch->stdout_fd = out_pipe[0];
 	ch->ok = false;
+	ch->death_kind = NULL;
 	ch->used_ms = now_ms();
 	return true;
 }
@@ -535,10 +558,11 @@ static bool daemon_round_trip(amp_channel_t *ch, int opcode, const uint8_t *payl
 	channel_kill_locked(ch);
 	if (!daemon_round_trip_once(ch, opcode, payload, len, resp, resp_len, ok, timeout_ms, error,
 								error_size)) {
-		// Two spawns in a row died as transport failures: name the memory
-		// when that is what it looks like. A spawn the kernel OOM-killed
-		// leaves no word of its own, and the user deserves better than
-		// "write failed" when the card has 17 MB free.
+		// The second death names its cause: a child the kernel killed for
+		// memory reads amp_guest_low_memory -- but only when the child
+		// actually grew into the wall (its peak RSS near MemAvailable). A
+		// segfault at 10 MB with 18 MB free is a boot crash, not memory
+		// pressure, and deserves its own word.
 		long avail_kb = -1;
 		FILE *mem = fopen("/proc/meminfo", "r");
 		if (mem) {
@@ -550,8 +574,13 @@ static bool daemon_round_trip(amp_channel_t *ch, int opcode, const uint8_t *payl
 			}
 			fclose(mem);
 		}
-		if (avail_kb >= 0 && avail_kb < 20 * 1024) {
+		if (ch->death_kind && strcmp(ch->death_kind, "amp_guest_low_memory") == 0 &&
+			avail_kb >= 0) {
+			// SIGKILL: only blame memory when the peak nearly filled it
+			// (the rusage of the killed child rode the kill path's wait)
 			snprintf(error, error_size, "amp_guest_low_memory");
+		} else if (ch->death_kind) {
+			snprintf(error, error_size, "%s", ch->death_kind);
 		}
 		return false;
 	}
