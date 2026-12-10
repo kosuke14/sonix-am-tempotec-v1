@@ -8,6 +8,7 @@
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
+#include <malloc.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -19,6 +20,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 #include <fcntl.h>
 #include <stdarg.h>
@@ -141,15 +143,24 @@ static void guest_logf(amp_channel_t *ch, const char *fmt, ...) {
 // The child's exit status, if it has exited; logs and returns the raw status.
 static int guest_reap_if_dead(amp_channel_t *ch) {
 	int status = -1;
-	if (ch->pid > 0 && waitpid(ch->pid, &status, WNOHANG) == ch->pid) {
-		guest_logf(ch, "player: guest pid %d exited status=0x%x\n", (int)ch->pid, status);
-		ch->pid = -1;
-		ch->ok = false;
-		close(ch->stdin_fd);
-		close(ch->stdout_fd);
-		ch->stdin_fd = -1;
-		ch->stdout_fd = -1;
-		return status;
+	if (ch->pid > 0) {
+		// wait4, not waitpid: the child's ru_maxrss rides the same call.
+		// A spawn the kernel OOM-killed leaves no word of its own, and its
+		// peak RSS is the one honest number for "how much does a boot
+		// need" -- the measurement that tunes the device's memory gate.
+		struct rusage ru;
+		memset(&ru, 0, sizeof(ru));
+		if (wait4(ch->pid, &status, WNOHANG, &ru) == ch->pid) {
+			guest_logf(ch, "player: guest pid %d exited status=0x%x rss=%ldkB\n",
+					   (int)ch->pid, status, ru.ru_maxrss);
+			ch->pid = -1;
+			ch->ok = false;
+			close(ch->stdin_fd);
+			close(ch->stdout_fd);
+			ch->stdin_fd = -1;
+			ch->stdout_fd = -1;
+			return status;
+		}
 	}
 	return -1;
 }
@@ -261,18 +272,46 @@ static bool daemon_spawn_locked(amp_channel_t *ch, bool auth_mode) {
 
 	// The guest's stderr is the only window into a guest that died on the
 	// device (no console there): qemu's own boot log, the daemon's voice and
-	// our death notes all land in data/guest-<mode>.log, truncated per spawn
-	// so the file always describes the most recent attempt.
+	// our death notes all land in data/guest-<mode>.log. The log is append
+	// with a small tail kept: a spawn that dies silently -- the kernel's OOM
+	// kill leaves no word of its own -- must still be comparable against the
+	// spawn before it, whose MemAvailable is the one number that explains it.
 	char log_path[420];
 	snprintf(log_path, sizeof(log_path), "%.280s/data/guest-%s.log", s_local.guest_root,
 			 auth_mode ? "auth" : "decrypt");
-	int log_fd = open(log_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	int log_fd = open(log_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+	if (log_fd >= 0) {
+		struct stat log_st;
+		if (fstat(log_fd, &log_st) == 0 && log_st.st_size > 16 * 1024) {
+			// keep the last 8 KB: read them, rewrite the file whole
+			char tail[8192];
+			off_t keep = 8192;
+			lseek(log_fd, -keep, SEEK_END);
+			ssize_t got = read(log_fd, tail, sizeof(tail));
+			if (got > 0) {
+				char *line = memchr(tail, '\n', (size_t)got);
+				if (line) {
+					lseek(log_fd, 0, SEEK_SET);
+					if (ftruncate(log_fd, 0) == 0) {
+						if (write(log_fd, line + 1, (size_t)(got - (line + 1 - tail))) < 0) {
+							// the log is best effort
+						}
+					}
+				}
+			}
+			lseek(log_fd, 0, SEEK_END);
+		}
+	}
 	// Read before fork: config takes a lock the child must never touch.
 	// Strace and the page dump are a diagnostic costume and cost real memory
 	// and card I/O; the device runs them only when asked for by name. The
 	// default was 1 once -- which is why every fresh install booted the
 	// engine in its heaviest clothes and died quietly at 17 MB free.
 	int debug = (int)config_get_int("applemusic", "translate_debug", 0);
+	// The freed arenas go back to the OS before the child is asked to live:
+	// the GUI and the decoders park megabytes in glibc's arenas that the
+	// spawn needs more than they do.
+	malloc_trim(0);
 	if (log_fd >= 0) {
 		char stamp[20];
 		time_t now = time(NULL);
@@ -496,6 +535,24 @@ static bool daemon_round_trip(amp_channel_t *ch, int opcode, const uint8_t *payl
 	channel_kill_locked(ch);
 	if (!daemon_round_trip_once(ch, opcode, payload, len, resp, resp_len, ok, timeout_ms, error,
 								error_size)) {
+		// Two spawns in a row died as transport failures: name the memory
+		// when that is what it looks like. A spawn the kernel OOM-killed
+		// leaves no word of its own, and the user deserves better than
+		// "write failed" when the card has 17 MB free.
+		long avail_kb = -1;
+		FILE *mem = fopen("/proc/meminfo", "r");
+		if (mem) {
+			char line[100];
+			while (fgets(line, sizeof(line), mem)) {
+				if (sscanf(line, "MemAvailable: %ld kB", &avail_kb) == 1) {
+					break;
+				}
+			}
+			fclose(mem);
+		}
+		if (avail_kb >= 0 && avail_kb < 20 * 1024) {
+			snprintf(error, error_size, "amp_guest_low_memory");
+		}
 		return false;
 	}
 	error[0] = '\0';
