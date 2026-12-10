@@ -38,3 +38,22 @@ $(BUILD)/ampkeep_host: test_ampkeep_host.c support.c $(CORE) $(CODEC) $(AMPDECOD
 		../src/system/streaming/podcastdl.c keep_stub.c
 
 KEEP_STUBS = -Dgui_notify_popup(...)=((void)0)
+
+.PHONY: ampguest_fetch
+ampguest_fetch: $(BUILD)/ampguest_fetch
+
+# The guest-tree fetch over the real network, the real URL and sha256 gate:
+# the device's own download path. See test_ampguest_fetch.c for the knobs.
+$(BUILD)/ampguest_fetch: test_ampguest_fetch.c $(ROOT)/src/system/streaming/ampguest.c \
+						 $(ROOT)/src/system/core/config.c $(ROOT)/src/system/core/sha256.c \
+						 $(ROOT)/src/system/core/lang.c $(ROOT)/src/system/core/json.c \
+						 $(ROOT)/src/system/core/utils.c $(ROOT)/src/system/image/tinfl.c \
+						 $(ROOT)/src/system/net/http.c $(ROOT)/src/system/net/tls.c
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -DTEST_REAL_CODECS=1 -Wno-format-truncation \
+		-o $@ test_ampguest_fetch.c $(ROOT)/src/system/streaming/ampguest.c \
+		$(ROOT)/src/system/core/config.c $(ROOT)/src/system/core/sha256.c \
+		$(ROOT)/src/system/core/lang.c $(ROOT)/src/system/core/json.c \
+		$(ROOT)/src/system/core/utils.c $(ROOT)/src/system/image/tinfl.c \
+		$(ROOT)/src/system/net/http.c $(ROOT)/src/system/net/tls.c \
+		$(LDFLAGS) -lssl -lcrypto $(LDLIBS)
