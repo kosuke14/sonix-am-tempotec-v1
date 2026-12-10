@@ -19,7 +19,10 @@ struct ai_image {
 };
 
 struct ai_ext {
-	char name[48];
+	/* the C++ mangled names routinely run past 64 bytes (the libc++
+	 * shared_weak_count/type_info names), and a truncated name never
+	 * matches its lookup again -- size the slot for the real names. */
+	char name[256];
 	uint32_t (*fn)(arm_interp_t *, void *ud);
 	void *ud;
 };
@@ -252,11 +255,38 @@ static void ai_thumb_undef(arm_interp_t *ai, uint32_t pc, uint16_t hw1,
 	ai->running = 0;
 }
 
+static uint32_t g_watch_pc;
+static int g_watch_init;
+
 static void ai_step_thumb(arm_interp_t *ai) {
 	uint32_t pc0 = ai->r[15] & ~1u; /* the Thumb pc: current + 4 base */
 	uint16_t hw = ai_ldh(ai, pc0);
 	if (!ai->running)
 		return;
+	if (pc0 >= 0x100fa114 && pc0 <= 0x100fa124)
+		fprintf(stderr, "T pc=%08x hw=%04x r0=%08x r7=%08x r15=%08x\n",
+				pc0, hw, ai->r[0], ai->r[7], ai->r[15]);
+	if (!g_watch_init) {
+		g_watch_init = 1;
+		const char *e = getenv("AI_WATCH_PC");
+		if (e)
+			g_watch_pc = (uint32_t)strtoul(e, NULL, 16);
+	}
+	if (g_watch_pc && (pc0 == g_watch_pc || (pc0 | 1u) == g_watch_pc)) {
+		fprintf(stderr,
+			"TWATCH pc=%08x: r0=%08x r1=%08x r2=%08x r3=%08x "
+			"r4=%08x r5=%08x r7=%08x r8=%08x r9=%08x sp=%08x lr=%08x "
+			"it_cond=%x it_mask=%x cpsr=%08x\n",
+			pc0, ai->r[0], ai->r[1], ai->r[2], ai->r[3], ai->r[4],
+			ai->r[5], ai->r[7], ai->r[8], ai->r[9], ai->r[13],
+			ai->r[14], ai->it_cond, ai->it_mask, ai->cpsr);
+		fprintf(stderr, "  hw=%04x\n", hw);
+		for (int k = 0; k < 8; k++) {
+			uint32_t v = 0;
+			arm_interp_read(ai, ai->r[0] + (uint32_t)k * 4, &v, 4);
+			fprintf(stderr, "  [r0+%02x] = %08x\n", k * 4, v);
+		}
+	}
 	g_ring_pc[g_ring_i] = pc0;
 	g_ring_w[g_ring_i] = hw;
 	g_ring_i = (g_ring_i + 1) % AI_RING;
@@ -667,12 +697,25 @@ static void ai_step_thumb(arm_interp_t *ai) {
 		break;
 	}
 	case 0x4: { /* DP reg / special / bx / literal */
-		if ((hw & 0x8000) == 0) { /* 0100 00xx: DP reg */
+		if (pc0 == 0x100fa11c || pc0 == 0x100fa11e)
+			fprintf(stderr, "CASE4 pc=%08x hw=%04x dp=%d bx=%d lit=%d add=%d\n",
+					pc0, hw, (hw & 0x8000) == 0,
+					(hw & 0x8700) == 0x4700,
+					(hw & 0xF800) == 0x4800,
+					(hw & 0xFC00) == 0x4400);
+		/* DP reg is 0100 00xx only. The old mask tested just bit 15,
+		 * which also claimed the high-register ADD/CMP/MOV space
+		 * (0100 01xx) and LDR literal (0100 1xxx) -- those got
+		 * decoded as low-register DP ops with the wrong operands. */
+		if ((hw & 0xFC00) == 0x4000) { /* 0100 00xx: DP reg */
 			uint32_t op = (hw >> 6) & 0xf;
 			uint32_t rd = hw & 7, rm = (hw >> 3) & 7;
 			int carry = (int)((ai->cpsr >> 29) & 1);
 			uint32_t a = ai->r[rd], b = ai->r[rm];
 			uint32_t res = 0;
+			if (pc0 == 0x100fa11e)
+				fprintf(stderr, "DP pc=%08x hw=%04x op=%u rd=%u rm=%u a=%08x b=%08x\n",
+						pc0, hw, op, rd, rm, a, b);
 			switch (op) {
 			case 0: res = a & b; break;
 			case 1: res = a ^ b; break;
@@ -718,19 +761,33 @@ static void ai_step_thumb(arm_interp_t *ai) {
 			ai->r[15] = target; /* bit 0 = the state */
 			return;
 		}
-		if ((hw & 0x8000) == 0x4000 && (hw & 0x0c00) == 0x0400) {
+		if (pc0 == 0x100fa11c)
+			fprintf(stderr, "PRELIT pc=%08x hw=%04x mask=%04x\n", pc0, hw,
+					hw & 0xF800);
+		/* LDR literal lives at 0100 1xxx (0x4800..0x4fff). The old
+		 * mask tested 0100 01xx -- the high-register ADD/CMP/MOV
+		 * space -- so `add r0, pc` was decoded as an LDR and the
+		 * actual LDR literal fell through unhandled. */
+		if ((hw & 0xF800) == 0x4800) {
 			/* ldr literal */
 			uint32_t rd = (hw >> 8) & 7;
 			uint32_t off = (hw & 0xff) * 4;
-			ai->r[rd] = ai_ld(ai, (pc0 + 4 + off) & ~3u);
+			uint32_t la = (pc0 + 4 + off) & ~3u;
+			uint32_t lv = ai_ld(ai, la);
+			fprintf(stderr, "LDRLIT pc=%08x addr=%08x val=%08x\n",
+					pc0, la, lv);
+			ai->r[rd] = lv;
 			break;
 		}
 		if ((hw & 0xFC00) == 0x4400) { /* ADD/CMP/MOV hi */
 			uint32_t op = (hw >> 8) & 3;
 			uint32_t rd = (hw & 7) | ((hw >> 4) & 8);
 			uint32_t rm = ((hw >> 3) & 0xf);
+			/* ADD hi with rm == pc reads the ALIGNED next instruction
+			 * (current + 4, not the raw r15 the decoder left). */
+			uint32_t rmv = (rm == 15) ? ((pc0 + 4) & ~3u) : ai->r[rm];
 			if (op == 0)
-				ai->r[rd] = ai->r[rd] + ai->r[rm];
+				ai->r[rd] = ai->r[rd] + rmv;
 			else if (op == 1) { /* CMP */
 				uint32_t a = ai->r[rd], b = ai->r[rm];
 				uint32_t res = a - b;
@@ -738,7 +795,7 @@ static void ai_step_thumb(arm_interp_t *ai) {
 				ai->cpsr = (ai->cpsr & ~(1u << 29)) |
 					   (a >= b ? 1u : 0u) << 29;
 			} else if (op == 2)
-				ai->r[rd] = ai->r[rm];
+				ai->r[rd] = rmv;
 			break;
 		}
 		if ((hw & 0xF800) == 0xB000) { /* SXTH/SXTB/UXTH/UXTB */
@@ -1077,10 +1134,6 @@ static int g_trace = -1;
 static long g_steps;
 
 static int g_pctrace = -1;
-static uint32_t g_watch_pc = 0;
-static int g_watch_init = 0;
-
-static void ai_step_thumb(arm_interp_t *ai);
 
 static void ai_step(arm_interp_t *ai) {
 	uint32_t pc = ai->r[15];
@@ -2447,7 +2500,7 @@ static int apply_relocs(arm_interp_t *ai, const void *elf, size_t len,
 				 * an undefined one is searched by name in
 				 * the other mapped images, then bridged. */
 				uint32_t v = 0;
-				char name[64] = {0};
+				char name[256] = {0};
 				uint32_t symva, symn, strva;
 				int _symrc = image_symtab(elf, len, &symva,
 							   &symn, &strva);
@@ -2568,8 +2621,21 @@ static int run_init(arm_interp_t *ai, const void *elf, size_t len,
 						fprintf(stderr,
 							"  ctor[%u] = %#x\n",
 							j / 4, fn);
+					uint32_t watch_before = 0;
+					if (getenv("AI_CTOR_WATCH"))
+						arm_interp_read(ai, bias + 0x1bd114,
+								&watch_before, 4);
 					arm_interp_call(ai, fn, args, 0,
 							NULL, 0);
+					if (getenv("AI_CTOR_WATCH")) {
+						uint32_t after = 0;
+						arm_interp_read(ai, bias + 0x1bd114,
+								&after, 4);
+						fprintf(stderr,
+							"ctor[%u] %#x: data[0x1bd114] %#x -> %#x (running=%d)\n",
+							j / 4, fn, watch_before,
+							after, ai->running);
+					}
 				}
 			}
 		}

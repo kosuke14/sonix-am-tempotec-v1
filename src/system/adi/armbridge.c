@@ -452,6 +452,16 @@ static void register_exts(arm_interp_t *ai) {
 	arm_interp_set_ext(ai, "__cxa_call_unexpected", h_noop, 0);
 }
 
+static void adi_ensure(void);
+
+/* the native host driver's .data probe: read a word from the interpreter. */
+unsigned armbridge_read32(unsigned addr) {
+	adi_ensure();
+	uint32_t v = 0;
+	arm_interp_read(g_ai, addr, &v, 4);
+	return v;
+}
+
 int armbridge_core_lookup(const char *name, uint32_t *out) {
 	/* the core image is the bias-0 image; its .dynsym is in the
 	 * original ELF bytes */

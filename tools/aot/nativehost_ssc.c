@@ -1,0 +1,54 @@
+// The native (host x86) SSC verification driver: the same 4-value flow the
+// ARM reference runs in adi_driver.c, against the interpreter bridge.
+//
+//   gcc -O1 -g -I src/system/adi tools/aot/nativehost_ssc.c \
+//     src/system/adi/armbridge.c src/system/adi/arminterp.c \
+//     tools/aot/adi_arm_elf.S tools/aot/adi_ssc_elf.S \
+//     tools/aot/adi_closure.S -o nativehost_ssc
+//
+// The reference answers (qemu-arm, real libstoreservicescore):
+//   load_library=0 / set_provisioning_path=0 / set_android_id=-45001 /
+//   get_login_code=-45061 (0 provisioned, -45061 not provisioned).
+#include <stdio.h>
+#include <string.h>
+
+extern int JNI_OnLoad(void *vm, void *reserved);
+extern int ssc_load_library(const char *path);
+extern int ssc_set_android_id(const char *id, unsigned len);
+extern int ssc_set_provisioning_path(const char *path);
+extern int ssc_get_login_code(unsigned long long ds_id);
+extern unsigned armbridge_read32(unsigned addr);
+
+static void dump_data(void) {
+	/* the reference (real libstoreservicescore under qemu-arm):
+	 * data[0x1bd094] = the vtable pointer, data[0x1bd114] = a heap
+	 * object pointer the Thumb ctor writes, data[0x1bd120] = 0x6ff. */
+	unsigned v094 = armbridge_read32(0x10000000u + 0x1bd094);
+	unsigned v114 = armbridge_read32(0x10000000u + 0x1bd114);
+	unsigned v120 = armbridge_read32(0x10000000u + 0x1bd120);
+	fprintf(stderr, "ours: data[0x1bd094]=%08x data[0x1bd114]=%08x "
+			"data[0x1bd120]=%08x\n", v094, v114, v120);
+}
+
+int main(int argc, char **argv) {
+	const char *libs_dir = argc > 1 ? argv[1] : "/system/lib36";
+	const char *base_dir = argc > 2 ? argv[2] : "/tmp/adi-data";
+	const char *android_id = argc > 3 ? argv[3] : "test-android-id";
+
+	static void *table[8];
+	table[6] = (void *)main;
+	static struct { void *functions; } vm = {table};
+	int rc = JNI_OnLoad(&vm, 0);
+	printf("JNI_OnLoad -> %d\n", rc);
+	dump_data();
+
+	rc = ssc_load_library(libs_dir);
+	printf("load_library(%s) = %d\n", libs_dir, rc);
+	rc = ssc_set_provisioning_path(base_dir);
+	printf("set_provisioning_path(%s) = %d\n", base_dir, rc);
+	rc = ssc_set_android_id(android_id, (unsigned)strlen(android_id));
+	printf("set_android_id(%s, %zu) = %d\n", android_id, strlen(android_id), rc);
+	int login = ssc_get_login_code((unsigned long long)-2);
+	printf("get_login_code(ds_id=-2) = %d (0 provisioned, -45061 not)\n", login);
+	return 0;
+}
