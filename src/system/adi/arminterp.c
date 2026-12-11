@@ -697,12 +697,6 @@ static void ai_step_thumb(arm_interp_t *ai) {
 		break;
 	}
 	case 0x4: { /* DP reg / special / bx / literal */
-		if (pc0 == 0x100fa11c || pc0 == 0x100fa11e)
-			fprintf(stderr, "CASE4 pc=%08x hw=%04x dp=%d bx=%d lit=%d add=%d\n",
-					pc0, hw, (hw & 0x8000) == 0,
-					(hw & 0x8700) == 0x4700,
-					(hw & 0xF800) == 0x4800,
-					(hw & 0xFC00) == 0x4400);
 		/* DP reg is 0100 00xx only. The old mask tested just bit 15,
 		 * which also claimed the high-register ADD/CMP/MOV space
 		 * (0100 01xx) and LDR literal (0100 1xxx) -- those got
@@ -714,8 +708,6 @@ static void ai_step_thumb(arm_interp_t *ai) {
 			uint32_t a = ai->r[rd], b = ai->r[rm];
 			uint32_t res = 0;
 			if (pc0 == 0x100fa11e)
-				fprintf(stderr, "DP pc=%08x hw=%04x op=%u rd=%u rm=%u a=%08x b=%08x\n",
-						pc0, hw, op, rd, rm, a, b);
 			switch (op) {
 			case 0: res = a & b; break;
 			case 1: res = a ^ b; break;
@@ -762,8 +754,6 @@ static void ai_step_thumb(arm_interp_t *ai) {
 			return;
 		}
 		if (pc0 == 0x100fa11c)
-			fprintf(stderr, "PRELIT pc=%08x hw=%04x mask=%04x\n", pc0, hw,
-					hw & 0xF800);
 		/* LDR literal lives at 0100 1xxx (0x4800..0x4fff). The old
 		 * mask tested 0100 01xx -- the high-register ADD/CMP/MOV
 		 * space -- so `add r0, pc` was decoded as an LDR and the
@@ -774,8 +764,6 @@ static void ai_step_thumb(arm_interp_t *ai) {
 			uint32_t off = (hw & 0xff) * 4;
 			uint32_t la = (pc0 + 4 + off) & ~3u;
 			uint32_t lv = ai_ld(ai, la);
-			fprintf(stderr, "LDRLIT pc=%08x addr=%08x val=%08x\n",
-					pc0, la, lv);
 			ai->r[rd] = lv;
 			break;
 		}
@@ -783,9 +771,12 @@ static void ai_step_thumb(arm_interp_t *ai) {
 			uint32_t op = (hw >> 8) & 3;
 			uint32_t rd = (hw & 7) | ((hw >> 4) & 8);
 			uint32_t rm = ((hw >> 3) & 0xf);
-			/* ADD hi with rm == pc reads the ALIGNED next instruction
-			 * (current + 4, not the raw r15 the decoder left). */
-			uint32_t rmv = (rm == 15) ? ((pc0 + 4) & ~3u) : ai->r[rm];
+			/* ADD hi with rm == pc reads current+4 with NO
+			 * alignment (only ADR aligns down): masking here
+			 * shifted GOT addresses by 2 and made them
+			 * unaligned, which read garbage pointers. */
+			uint32_t rmv = (rm == 15) ? (pc0 + 4) : ai->r[rm];
+			if (pc0 >= 0x8ba7c && pc0 <= 0x8ba84)
 			if (op == 0)
 				ai->r[rd] = ai->r[rd] + rmv;
 			else if (op == 1) { /* CMP */
@@ -2511,6 +2502,7 @@ static int apply_relocs(arm_interp_t *ai, const void *elf, size_t len,
 						"strva=%#x\n",
 						off, type, symi, _symrc, symva,
 						symn, strva);
+				uint32_t sym_type = 0;
 				if (!_symrc && symi < symn) {
 					const uint8_t *sym =
 						(const uint8_t *)elf + symva +
@@ -2518,6 +2510,7 @@ static int apply_relocs(arm_interp_t *ai, const void *elf, size_t len,
 					uint32_t value = rd32(sym + 4);
 					uint16_t shndx = rd16(sym + 14);
 					uint32_t nameoff = rd32(sym + 0);
+					sym_type = sym[4] & 0xf; /* st_info: OBJECT=1, FUNC=2 */
 					snprintf(name, sizeof(name), "%s",
 						 (const char *)elf + strva +
 							 nameoff);
@@ -2535,6 +2528,21 @@ static int apply_relocs(arm_interp_t *ai, const void *elf, size_t len,
 							ai->imgs[k].bias,
 							name);
 					}
+				}
+				if (!v && (sym_type == 1 ||
+					   (sym_type == 0 && type == 21))) {
+					/* STT_OBJECT, and the NOTYPE symbols
+					 * that arrive via GLOB_DAT (bionic's
+					 * data imports like __stack_chk_guard
+					 * and __sF): these need storage in the
+					 * interpreter's own space, not a
+					 * function station -- the code reads
+					 * the variable's value through the
+					 * GOT pointer, so a station address
+					 * would fault on first touch. */
+					v = arm_interp_alloc(ai, 64);
+					memcpy(slot, &v, 4);
+					continue;
 				}
 				if (!v) {
 					int xi = ext_find(ai, name);
@@ -2621,20 +2629,26 @@ static int run_init(arm_interp_t *ai, const void *elf, size_t len,
 						fprintf(stderr,
 							"  ctor[%u] = %#x\n",
 							j / 4, fn);
-					uint32_t watch_before = 0;
-					if (getenv("AI_CTOR_WATCH"))
+					uint32_t watch_before = 0, watch_b = 0;
+					if (getenv("AI_CTOR_WATCH")) {
 						arm_interp_read(ai, bias + 0x1bd114,
 								&watch_before, 4);
+						arm_interp_read(ai, bias + 0x1cafa6,
+								&watch_b, 4);
+					}
 					arm_interp_call(ai, fn, args, 0,
 							NULL, 0);
 					if (getenv("AI_CTOR_WATCH")) {
-						uint32_t after = 0;
+						uint32_t after = 0, after_b = 0;
 						arm_interp_read(ai, bias + 0x1bd114,
 								&after, 4);
+						arm_interp_read(ai, bias + 0x1cafa6,
+								&after_b, 4);
 						fprintf(stderr,
-							"ctor[%u] %#x: data[0x1bd114] %#x -> %#x (running=%d)\n",
+							"ctor[%u] %#x: data[0x1bd114] %#x -> %#x [0x1cafa6] %#x -> %#x (running=%d)\n",
 							j / 4, fn, watch_before,
-							after, ai->running);
+							after, watch_b, after_b,
+							ai->running);
 					}
 				}
 			}
