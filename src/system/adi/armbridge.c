@@ -46,6 +46,12 @@ static int g_inited;
 static struct { uint32_t ptr, size; } g_alloc_track[AI_ALLOC_TRACK_MAX];
 static int g_alloc_track_used;
 
+/* Guest malloc/free churn should not grow the bump arena forever: freed
+ * blocks go back to a small first-fit list that malloc prefers. */
+#define AI_FREE_BLOCK_MAX 1024
+static struct { uint32_t ptr, size; } g_free_block[AI_FREE_BLOCK_MAX];
+static int g_free_used;
+
 static void track_alloc(uint32_t ptr, uint32_t size) {
 	if (!ptr)
 		return;
@@ -67,6 +73,39 @@ static uint32_t track_size(uint32_t ptr) {
 		if (g_alloc_track[i].ptr == ptr)
 			return g_alloc_track[i].size;
 	return 0;
+}
+
+static void track_clear(uint32_t ptr) {
+	for (int i = 0; i < g_alloc_track_used; i++)
+		if (g_alloc_track[i].ptr == ptr) {
+			g_alloc_track[i].size = 0;
+			return;
+		}
+}
+
+static uint32_t free_take(uint32_t size, uint32_t *usable) {
+	for (int i = 0; i < g_free_used; i++) {
+		if (g_free_block[i].size < size)
+			continue;
+		uint32_t p = g_free_block[i].ptr, n = g_free_block[i].size;
+		g_free_block[i] = g_free_block[--g_free_used];
+		*usable = n;
+		return p;
+	}
+	return 0;
+}
+
+static void free_give(uint32_t ptr, uint32_t size) {
+	if (!ptr || !size)
+		return;
+	for (int i = 0; i < g_free_used; i++)
+		if (g_free_block[i].ptr == ptr)
+			return; /* a double free must not hand the same block out twice */
+	if (g_free_used < AI_FREE_BLOCK_MAX) {
+		g_free_block[g_free_used].ptr = ptr;
+		g_free_block[g_free_used].size = size;
+		g_free_used++;
+	}
 }
 
 /* The dlopen cookies the fake dl layer hands out. */
@@ -124,17 +163,27 @@ static uint32_t h_dlerror(arm_interp_t *ai, void *ud) {
 static uint32_t h_malloc(arm_interp_t *ai, void *ud) {
 	(void)ud;
 	uint32_t size = arm_interp_arg(ai, 0);
-	uint32_t p = arm_interp_alloc(ai, size);
-	track_alloc(p, size);
+	uint32_t usable = 0;
+	uint32_t p = free_take(size, &usable);
+	if (!p) {
+		p = arm_interp_alloc(ai, size);
+		usable = size;
+	}
+	track_alloc(p, usable);
 	return p;
 }
 
 static uint32_t h_memalign(arm_interp_t *ai, void *ud) {
 	(void)ud;
-	/* The bump arena is always at least 16-byte aligned. */
+	/* The arena and every recycled block start at 16-byte alignment. */
 	uint32_t size = arm_interp_arg(ai, 1);
-	uint32_t p = arm_interp_alloc(ai, size);
-	track_alloc(p, size);
+	uint32_t usable = 0;
+	uint32_t p = free_take(size, &usable);
+	if (!p) {
+		p = arm_interp_alloc(ai, size);
+		usable = size;
+	}
+	track_alloc(p, usable);
 	return p;
 }
 
@@ -144,12 +193,25 @@ static uint32_t h_realloc(arm_interp_t *ai, void *ud) {
 	uint32_t size = arm_interp_arg(ai, 1);
 	if (!old)
 		return h_memalign(ai, NULL);
-	if (!size)
+	if (!size) {
+		uint32_t old_size = track_size(old);
+		free_give(old, old_size);
+		track_clear(old);
 		return 0;
-	uint32_t p = arm_interp_alloc(ai, size);
+	}
+	uint32_t old_size = track_size(old);
+	if (old_size >= size) {
+		track_alloc(old, old_size);
+		return old;
+	}
+	uint32_t usable = 0;
+	uint32_t p = free_take(size, &usable);
+	if (!p) {
+		p = arm_interp_alloc(ai, size);
+		usable = size;
+	}
 	if (!p)
 		return 0;
-	uint32_t old_size = track_size(old);
 	uint32_t copy = old_size < size ? old_size : size;
 	if (copy) {
 		uint8_t buf[1024];
@@ -160,7 +222,9 @@ static uint32_t h_realloc(arm_interp_t *ai, void *ud) {
 				break;
 		}
 	}
-	track_alloc(p, size);
+	track_alloc(p, usable);
+	free_give(old, old_size);
+	track_clear(old);
 	return p;
 }
 
@@ -175,7 +239,12 @@ static uint32_t h_calloc(arm_interp_t *ai, void *ud) {
 	uint32_t n = arm_interp_arg(ai, 0), sz = arm_interp_arg(ai, 1);
 	uint64_t total = (uint64_t)n * sz;
 	if (total > AI_HEAP_SIZE) return 0;
-	uint32_t p = arm_interp_alloc(ai, (size_t)total);
+	uint32_t usable = 0;
+	uint32_t p = free_take((uint32_t)total, &usable);
+	if (!p) {
+		p = arm_interp_alloc(ai, (size_t)total);
+		usable = (uint32_t)total;
+	}
 	if (!p) return 0;
 	static const uint8_t zero[256];
 	for (uint64_t o = 0; o < total; o += sizeof(zero)) {
@@ -183,13 +252,17 @@ static uint32_t h_calloc(arm_interp_t *ai, void *ud) {
 							  : (uint32_t)(total - o);
 		arm_interp_write(ai, p + (uint32_t)o, zero, chunk);
 	}
-	track_alloc(p, (uint32_t)total);
+	track_alloc(p, usable);
 	return p;
 }
 
 static uint32_t h_free(arm_interp_t *ai, void *ud) {
 	(void)ai;
 	(void)ud;
+	uint32_t p = arm_interp_arg(ai, 0);
+	uint32_t size = track_size(p);
+	free_give(p, size);
+	track_clear(p);
 	return 0;
 }
 
