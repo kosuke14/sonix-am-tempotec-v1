@@ -1076,7 +1076,7 @@ static void ai_step_thumb(arm_interp_t *ai) {
 				    : (uint32_t)(int32_t)(int8_t)q[0];
 			break;
 		}
-		if ((hw & 0xE000) == 0x5000) { /* load/store reg-offset */
+		if ((hw & 0xF000) == 0x5000) { /* load/store reg-offset */
 			uint32_t op = (hw >> 9) & 7;
 			uint32_t rd = hw & 7, rn = (hw >> 3) & 7;
 			uint32_t rm = (hw >> 6) & 7;
