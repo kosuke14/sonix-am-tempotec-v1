@@ -22,6 +22,7 @@
 #include "mem.h"
 #include "qsort.h"
 #include "bprint.h"
+#include "mathematics.h"
 
 #include "tx_priv.h"
 

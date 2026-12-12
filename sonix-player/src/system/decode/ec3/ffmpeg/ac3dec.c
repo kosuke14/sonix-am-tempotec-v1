@@ -34,6 +34,10 @@
 #include "libavutil/channel_layout.h"
 #include "libavutil/crc.h"
 #include "libavutil/downmix_info.h"
+#include "libavutil/internal.h"
+#include "libavutil/mathematics.h"
+#define IMDCT_TYPE AV_TX_FLOAT_MDCT
+#define avpriv_request_sample(avctx, ...) ((void)(avctx))
 #include "libavutil/intmath.h"
 #include "libavutil/mem.h"
 #include "libavutil/opt.h"
@@ -45,6 +49,8 @@
 #include "ac3defs.h"
 #include "decode.h"
 #include "kbdwin.h"
+/* The E-AC-3 helpers are static by design: upstream includes them here. */
+#include "eac3dec.c"
 
 #if (!USE_FIXED)
 /** dynamic range table. converts codes to scale factors. */
@@ -1742,3 +1748,29 @@ static av_cold int ac3_decode_end(AVCodecContext *avctx)
 
 #define OFFSET(x) offsetof(AC3DecodeContext, x)
 #define PAR (AV_OPT_FLAG_DECODING_PARAM | AV_OPT_FLAG_AUDIO_PARAM)
+
+/* ---- the port's entry points ---------------------------------------------
+ * The vendored file keeps its decode functions static; the player's ec3dec.c
+ * needs stable entry points, so expose thin wrappers over the same code. */
+int ec3_ac3_init(AVCodecContext *avctx)
+{
+    return ac3_decode_init(avctx);
+}
+
+int ec3_ac3_flush(AVCodecContext *avctx)
+{
+    ac3_decode_flush(avctx);
+    return 0;
+}
+
+int ec3_ac3_decode(AVCodecContext *avctx, AVFrame *frame, int *got_frame,
+                   const uint8_t *buf, int size)
+{
+    AVPacket pkt = { buf, size };
+    return ac3_decode_frame(avctx, frame, got_frame, &pkt);
+}
+
+int ec3_ac3_end(AVCodecContext *avctx)
+{
+    return ac3_decode_end(avctx);
+}

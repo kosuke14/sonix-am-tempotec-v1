@@ -6,7 +6,7 @@ BUILD := .build
 # main Makefile applies (see ../lvgl-patch.mk).
 LVGL_DIR := $(abspath $(ROOT)/lvgl)
 include $(ROOT)/lvgl-patch.mk
-CPPFLAGS += -I$(ROOT)
+CPPFLAGS += -I$(ROOT) -DSONIX_NO_EC3
 CFLAGS ?= -O2 -g
 CFLAGS += -std=gnu11 -Wall -Wextra -Werror -D_FILE_OFFSET_BITS=64 -ffunction-sections -fdata-sections
 # The player is built with the Game Boy core (GB_CORE=1 in the main Makefile),

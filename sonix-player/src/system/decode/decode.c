@@ -16,6 +16,9 @@
 #include "sndfile.h"
 #include "wavpackdec.h"
 #include "apedec.h"
+#ifndef SONIX_NO_EC3
+#include "ec3/ec3dec.h"
+#endif
 
 #include <fcntl.h>
 #include <pthread.h>
@@ -105,6 +108,42 @@ typedef struct {
 	streambridge_t *source;
 	int duration;
 } alac_state_t;
+
+// ---------------------------------------------------------------------------
+// AC-3 / E-AC-3 (bare syncframes)
+//
+// Each frame is self-describing: the header gives its byte length, sample
+// rate, channel count and number of audio blocks. Walking the headers once at
+// open yields the duration and, kept as a small table, a seek index. Decoding
+// itself is one syncframe in, one PCM frame out.
+// ---------------------------------------------------------------------------
+
+#ifndef SONIX_NO_EC3
+typedef struct {
+	FILE *f;
+	ec3dec_t *dec;
+
+	uint32_t *frame_off; // byte offset of each syncframe, from first_offset
+	uint32_t *frame_cum; // PCM samples before that frame
+	uint32_t frame_count;
+	uint32_t frame_cap;
+	uint32_t first_offset;
+	uint32_t end_offset;
+	uint32_t max_frame;
+	uint32_t index; // the next frame to decode
+	uint32_t skip;  // samples to drop after a seek
+
+	short *pcm;
+	int pcm_frames;
+	int pcm_read;
+	int pcm_cap;
+
+	unsigned char *frame;
+	int sample_rate;
+	int channels;
+	int eac3;
+} ec3_state_t;
+#endif /* SONIX_NO_EC3 */
 
 // ---------------------------------------------------------------------------
 // Raw AAC (ADTS)
@@ -503,6 +542,9 @@ struct decoder {
 		apedec_t *ape;
 		adts_state_t *adts;
 		adtsb_state_t *adtsb;
+#ifndef SONIX_NO_EC3
+		ec3_state_t *ec3;
+#endif
 	} impl;
 
 	// Non-NULL when the file was still being written at open. Closed after the
@@ -585,6 +627,10 @@ static decode_format_t sniff_format(const char *filepath) {
 
 	if (memcmp(b, "fLaC", 4) == 0)
 		return DECODE_FORMAT_FLAC;
+#ifndef SONIX_NO_EC3
+	if (b[0] == 0x0b && b[1] == 0x77)
+		return DECODE_FORMAT_EC3;
+#endif
 	if (memcmp(b, "MAC ", 4) == 0)
 		return DECODE_FORMAT_APE;
 	if (memcmp(b, "wvpk", 4) == 0)
@@ -619,6 +665,203 @@ static decode_format_t sniff_format(const char *filepath) {
 	return DECODE_FORMAT_UNKNOWN;
 }
 
+// ---------------------------------------------------------------------------
+// AC-3 / E-AC-3
+// ---------------------------------------------------------------------------
+
+#ifndef SONIX_NO_EC3
+#define EC3_MAX_FRAMES 4000000u // ~36 hours of 32 ms frames; bounds the index
+#define EC3_HEADER_BYTES 64
+
+static void ec3_state_free(ec3_state_t *s) {
+	if (!s)
+		return;
+	if (s->dec)
+		ec3dec_close(s->dec);
+	if (s->f)
+		fclose(s->f);
+	free(s->frame_off);
+	free(s->frame_cum);
+	free(s->pcm);
+	free(s->frame);
+	free(s);
+}
+
+// Reads one header at `off` and, if it is a syncframe, appends it to the index.
+// Returns the next offset to try, or 0 when the scan is over.
+static uint32_t ec3_scan_one(ec3_state_t *s, uint32_t off, uint32_t total, int *first) {
+	unsigned char head[EC3_HEADER_BYTES];
+	if (off + 8 > total)
+		return 0;
+	if (fseeko(s->f, (off_t)s->first_offset + off, SEEK_SET) != 0)
+		return 0;
+	size_t got = fread(head, 1, sizeof(head), s->f);
+	if (got < 8)
+		return 0;
+
+	// The scan is only ever here on a misalignment: step to the next sync word.
+	if (head[0] != 0x0b || head[1] != 0x77) {
+		for (size_t i = 1; i + 1 < got; i++) {
+			if (head[i] == 0x0b && head[i + 1] == 0x77)
+				return off + (uint32_t)i;
+		}
+		return off + 1;
+	}
+
+	ec3_info_t info;
+	if (ec3dec_probe(head, (int)got, &info) != 0)
+		return off + 1;
+
+	if (*first) {
+		*first = 0;
+		s->eac3 = info.eac3;
+		s->sample_rate = info.sample_rate;
+		s->channels = info.channels;
+	}
+	if (s->frame_count >= EC3_MAX_FRAMES)
+		return 0;
+	if (s->frame_count == s->frame_cap) {
+		uint32_t cap = s->frame_cap ? s->frame_cap * 2 : 1024;
+		if (cap > EC3_MAX_FRAMES)
+			cap = EC3_MAX_FRAMES;
+		uint32_t *off2 = realloc(s->frame_off, (size_t)cap * sizeof(*off2));
+		if (!off2)
+			return 0;
+		s->frame_off = off2;
+		uint32_t *cum2 = realloc(s->frame_cum, (size_t)cap * sizeof(*cum2));
+		if (!cum2)
+			return 0;
+		s->frame_cum = cum2;
+		s->frame_cap = cap;
+	}
+	uint64_t total_before = s->frame_count ? (uint64_t)s->frame_cum[s->frame_count - 1] : 0;
+	uint64_t cum = total_before + (uint64_t)info.samples;
+	if (cum > UINT32_MAX)
+		return 0; // beyond the index's reach; stop here rather than wrap
+	s->frame_off[s->frame_count] = off;
+	s->frame_cum[s->frame_count] = (uint32_t)cum;
+	s->frame_count++;
+	if ((uint32_t)info.frame_bytes > s->max_frame)
+		s->max_frame = (uint32_t)info.frame_bytes;
+	if (off > UINT32_MAX - (uint32_t)info.frame_bytes)
+		return 0;
+	return off + (uint32_t)info.frame_bytes;
+}
+
+static bool ec3_open_state(decoder_t *dec, const char *filepath) {
+	ec3_state_t *s = calloc(1, sizeof(*s));
+	if (!s)
+		return false;
+	s->f = fopen(filepath, "rb");
+	if (!s->f || !past_id3(s->f)) {
+		ec3_state_free(s);
+		return false;
+	}
+	off_t first = ftello(s->f);
+	if (first < 0 || fseeko(s->f, 0, SEEK_END) != 0) {
+		ec3_state_free(s);
+		return false;
+	}
+	off_t end = ftello(s->f);
+	if (end <= first || (uint64_t)(end - first) > UINT32_MAX) {
+		ec3_state_free(s);
+		return false;
+	}
+	s->first_offset = (uint32_t)first;
+	s->end_offset = (uint32_t)(end - first);
+
+	uint32_t off = 0;
+	int first_frame = 1;
+	unsigned guard = 0;
+	while (off + 8 <= s->end_offset) {
+		uint32_t next = ec3_scan_one(s, off, s->end_offset, &first_frame);
+		if (next == 0 || next <= off || ++guard > EC3_MAX_FRAMES)
+			break;
+		off = next;
+	}
+	if (s->frame_count == 0 || s->sample_rate <= 0 || s->channels <= 0) {
+		ec3_state_free(s);
+		return false;
+	}
+	s->dec = ec3dec_open(s->eac3);
+	if (!s->dec) {
+		ec3_state_free(s);
+		return false;
+	}
+	s->frame = malloc(s->max_frame ? s->max_frame : 4096);
+	if (!s->frame) {
+		ec3_state_free(s);
+		return false;
+	}
+	dec->impl.ec3 = s;
+	dec->channels = s->channels;
+	dec->sample_rate = s->sample_rate;
+	dec->total_pcm_frames = s->frame_cum[s->frame_count - 1];
+	return true;
+}
+
+// Decodes until PCM is available or the stream ends. Frames that fail (a
+// damaged syncframe) are stepped over, as the decoder itself would.
+static bool ec3_fill(decoder_t *dec) {
+	ec3_state_t *s = dec->impl.ec3;
+	for (;;) {
+		if (s->index >= s->frame_count)
+			return false;
+		uint32_t at = s->frame_off[s->index];
+		uint32_t next = s->index + 1 < s->frame_count ? s->frame_off[s->index + 1] : s->end_offset;
+		s->index++;
+		if (next <= at || next - at > s->max_frame + 16)
+			continue;
+		int len = (int)(next - at);
+		if (fseeko(s->f, (off_t)s->first_offset + at, SEEK_SET) != 0 ||
+			fread(s->frame, 1, (size_t)len, s->f) != (size_t)len)
+			continue;
+
+		const float *pcm = NULL;
+		int ch = 0, rate = 0, frames = 0;
+		if (ec3dec_decode(s->dec, s->frame, len, &pcm, &ch, &rate, &frames) < 0 || !pcm || ch <= 0 ||
+			frames <= 0)
+			continue;
+		if (ch != dec->channels || (rate > 0 && rate != dec->sample_rate))
+			continue; // a format change mid-file: not something to paper over
+		int need = ch * frames;
+		if (need > s->pcm_cap) {
+			short *p = realloc(s->pcm, (size_t)need * sizeof(short));
+			if (!p)
+				return false;
+			s->pcm = p;
+			s->pcm_cap = need;
+		}
+		for (int i = 0; i < need; i++) {
+			float v = pcm[i];
+			if (v > 1.0f)
+				v = 1.0f;
+			else if (v < -1.0f)
+				v = -1.0f;
+			int sample = (int)(v * 32768.0f + (v >= 0 ? 0.5f : -0.5f));
+			if (sample > 32767)
+				sample = 32767;
+			else if (sample < -32768)
+				sample = -32768;
+			s->pcm[i] = (short)sample;
+		}
+		s->pcm_frames = frames;
+		s->pcm_read = 0;
+
+		// A seek lands on a frame boundary and asks for the samples after it
+		// to be dropped (the frames before were decoded only to prime the
+		// overlap).
+		if (s->skip) {
+			uint32_t drop = s->skip < (uint32_t)frames ? s->skip : (uint32_t)frames;
+			s->pcm_read = (int)drop;
+			s->skip -= drop;
+		}
+		if (s->pcm_read < s->pcm_frames)
+			return true;
+	}
+}
+#endif /* SONIX_NO_EC3 */
+
 static decode_format_t format_by_name(const char *filepath) {
 	if (has_extension(filepath, ".mp3"))
 		return DECODE_FORMAT_MP3;
@@ -638,6 +881,10 @@ static decode_format_t format_by_name(const char *filepath) {
 		return DECODE_FORMAT_WAVPACK;
 	if (has_extension(filepath, ".ape"))
 		return DECODE_FORMAT_APE;
+#ifndef SONIX_NO_EC3
+	if (has_extension(filepath, ".ac3") || has_extension(filepath, ".eac3") || has_extension(filepath, ".ec3"))
+		return DECODE_FORMAT_EC3;
+#endif
 	if (has_extension(filepath, ".aac"))
 		return DECODE_FORMAT_AAC_ADTS;
 	// Last, and only if the library is really there: an unplayable extension
@@ -2311,6 +2558,20 @@ static decoder_t *decoder_open_file(const char *filepath, decode_format_t format
 		dec->total_pcm_frames = apedec_total_frames(dec->impl.ape);
 		break;
 
+#ifndef SONIX_NO_EC3
+	case DECODE_FORMAT_EC3:
+		if (!ec3_open_state(dec, filepath)) {
+			free(dec);
+			return NULL;
+		}
+		if (dec->sample_rate > 0 && dec->total_pcm_frames > 0) {
+			double seconds = (double)dec->total_pcm_frames / (double)dec->sample_rate;
+			if (seconds > 0.5)
+				dec->bitrate_kbps = (int)((double)dec->impl.ec3->end_offset * 8.0 / seconds / 1000.0);
+		}
+		break;
+#endif
+
 	case DECODE_FORMAT_AAC_MP4: {
 		// The container is opened before deciding which decoder to build: .m4a
 		// and .m4b can hold either AAC or ALAC, and the sample entry is the
@@ -2489,6 +2750,9 @@ bool decoder_is_lossy(const decoder_t *dec) {
 	case DECODE_FORMAT_AAC_MP4:
 	case DECODE_FORMAT_AAC_ADTS:
 	case DECODE_FORMAT_OPUS:
+#ifndef SONIX_NO_EC3
+	case DECODE_FORMAT_EC3:
+#endif
 		return true;
 	default:
 		return false;
@@ -2511,6 +2775,10 @@ const char *decoder_codec_name(const decoder_t *dec) {
 	case DECODE_FORMAT_AAC_MP4:
 	case DECODE_FORMAT_AAC_ADTS:
 		return "AAC";
+#ifndef SONIX_NO_EC3
+	case DECODE_FORMAT_EC3:
+		return dec->impl.ec3 && dec->impl.ec3->eac3 ? "E-AC-3" : "AC-3";
+#endif
 	case DECODE_FORMAT_ALAC_MP4:
 		return "ALAC";
 	case DECODE_FORMAT_OPUS:
@@ -2622,6 +2890,26 @@ static uint64_t decoder_read_s16_inner(decoder_t *dec, uint64_t frame_count, sho
 	case DECODE_FORMAT_APE:
 		return apedec_read_s16(dec->impl.ape, frame_count, pBuffer);
 
+#ifndef SONIX_NO_EC3
+	case DECODE_FORMAT_EC3: {
+		ec3_state_t *s = dec->impl.ec3;
+		uint64_t written = 0;
+		while (written < frame_count) {
+			if (s->pcm_read >= s->pcm_frames && !ec3_fill(dec))
+				break;
+			uint64_t available = (uint64_t)(s->pcm_frames - s->pcm_read);
+			uint64_t take = frame_count - written;
+			if (take > available)
+				take = available;
+			memcpy(pBuffer + written * (uint64_t)dec->channels,
+				   s->pcm + (size_t)s->pcm_read * dec->channels,
+				   (size_t)take * dec->channels * sizeof(short));
+			s->pcm_read += (int)take;
+			written += take;
+		}
+		return written;
+	}
+
 	case DECODE_FORMAT_ALAC_MP4: {
 		// The samples are already left-justified in 32 bits: they are narrowed
 		// here, while the S32 route takes them as they are.
@@ -2704,6 +2992,7 @@ static uint64_t decoder_read_s16_inner(decoder_t *dec, uint64_t frame_count, sho
 		s->pos += written;
 		return written;
 	}
+#endif
 
 	default:
 		return 0;
@@ -2908,6 +3197,37 @@ int decoder_seek_to_frame(decoder_t *dec, uint64_t frame_index) {
 	case DECODE_FORMAT_APE:
 		return apedec_seek(dec->impl.ape, frame_index) ? 1 : 0;
 
+#ifndef SONIX_NO_EC3
+	case DECODE_FORMAT_EC3: {
+		ec3_state_t *s = dec->impl.ec3;
+		if (!s || s->frame_count == 0)
+			return 0;
+		uint64_t target = frame_index;
+		if (target >= dec->total_pcm_frames)
+			target = dec->total_pcm_frames ? dec->total_pcm_frames - 1 : 0;
+		// The frame that contains `target`; frame_cum[i] is the sample count
+		// after frame i, so this is the first whose cumulative count passes it.
+		uint32_t lo = 0, hi = s->frame_count;
+		while (lo < hi) {
+			uint32_t mid = lo + (hi - lo) / 2;
+			if ((uint64_t)s->frame_cum[mid] <= target)
+				lo = mid + 1;
+			else
+				hi = mid;
+		}
+		uint32_t first = lo < s->frame_count ? lo : s->frame_count - 1;
+		// Run-up: AC-3 keeps delay and overlap state across frames, and the
+		// decoder converges to the reference output after 15 frames (measured
+		// against a full decode). Start 16 early and drop the extra samples.
+		uint32_t start = first > 16 ? first - 16 : 0;
+		uint64_t before = start ? (uint64_t)s->frame_cum[start - 1] : 0;
+		s->index = start;
+		s->pcm_frames = 0;
+		s->pcm_read = 0;
+		s->skip = target > before ? (uint32_t)(target - before) : 0;
+		return 1;
+	}
+
 	case DECODE_FORMAT_ALAC_MP4: {
 		alac_state_t *s = dec->impl.alac;
 		if (s->buffered) {
@@ -2931,6 +3251,7 @@ int decoder_seek_to_frame(decoder_t *dec, uint64_t frame_index) {
 		s->skip_frames = ahead > 0 ? (uint64_t)(ahead * (double)dec->sample_rate) : 0;
 		return 1;
 	}
+#endif
 
 	case DECODE_FORMAT_AAC_ADTS: {
 		if (dec->buffered) {
@@ -3052,6 +3373,11 @@ void decoder_close(decoder_t *dec) {
 	case DECODE_FORMAT_APE:
 		apedec_close(dec->impl.ape);
 		break;
+#ifndef SONIX_NO_EC3
+	case DECODE_FORMAT_EC3:
+		ec3_state_free(dec->impl.ec3);
+		break;
+#endif
 	case DECODE_FORMAT_DSD:
 		dsd_close(dec->impl.dsd);
 		break;

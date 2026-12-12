@@ -14,8 +14,8 @@ int ssc_provisioning_start(unsigned long long ctx, unsigned char *in,
 			   unsigned in_len, unsigned char **out,
 			   unsigned *out_len, unsigned *type);
 int ssc_provisioning_end(unsigned sess, unsigned char *in, unsigned in_len,
-			 unsigned char *out);
-int ssc_provisioning_destroy(void);
+			 unsigned char *tk, unsigned tk_len);
+int ssc_provisioning_destroy(unsigned long long session);
 int ssc_dispose(void *p);
 
 int kq56gsgHG6(const char *path) {
@@ -40,12 +40,12 @@ int rsegvyrt87(unsigned long long ctx, unsigned char *in, unsigned in_len,
 }
 
 int uv5t6nhkui(unsigned sess, unsigned char *in, unsigned in_len,
-	       unsigned char *out) {
-	return ssc_provisioning_end(sess, in, in_len, out);
+	       unsigned char *tk, unsigned tk_len) {
+	return ssc_provisioning_end(sess, in, in_len, tk, tk_len);
 }
 
-int fy34trz2st(void) {
-	return ssc_provisioning_destroy();
+int fy34trz2st(unsigned long long session) {
+	return ssc_provisioning_destroy(session);
 }
 
 int jk24uiwqrg(void *p) {

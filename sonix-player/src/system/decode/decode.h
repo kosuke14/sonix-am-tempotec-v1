@@ -43,6 +43,10 @@ typedef enum {
 	// boundaries itself. Duration and seeking have to be built here by walking
 	// the headers, because a raw stream carries no index.
 	DECODE_FORMAT_AAC_ADTS,
+	// AC-3 and E-AC-3: .ac3/.eac3/.ec3, a bare sequence of syncframes. The
+	// decoder is the vendored FFmpeg one in decode/ec3; an index built at open
+	// gives duration and seeking.
+	DECODE_FORMAT_EC3,
 	// Monkey's Audio: .ape files, 8 to 24 bit, every compression level. The
 	// codec is FFmpeg's, compiled in; see apedec.h.
 	DECODE_FORMAT_APE,

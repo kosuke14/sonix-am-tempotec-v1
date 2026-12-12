@@ -12,7 +12,8 @@ int ff_get_buffer(AVCodecContext *avctx, AVFrame *frame, int flags);
 
 /* Side-data publication is a no-op in this port: the player reads the
  * downmix and matrix hints from the decoder state directly. */
-int av_downmix_info_update_side_data(AVCodecContext *avctx, AVFrame *frame);
+struct AVDownmixInfo;
+struct AVDownmixInfo *av_downmix_info_update_side_data(AVFrame *frame);
 int ff_side_data_update_matrix_encoding(AVFrame *frame, int matrix_encoding);
 
 #endif /* EC3_FFMPEG_DECODE_H */

@@ -11,9 +11,10 @@
 #include "libavutil/channel_layout.h"
 #include "libavutil/log.h"
 #include "libavutil/samplefmt.h"
+#include "defs.h"
 
 #define AV_NUM_DATA_POINTERS 8
-#define AV_INPUT_BUFFER_PADDING_SIZE 64
+#define FF_DECODE_ERROR_INVALID_BITSTREAM (1 << 0)
 
 enum AVMediaType { AVMEDIA_TYPE_UNKNOWN = -1, AVMEDIA_TYPE_AUDIO = 1 };
 
@@ -22,21 +23,6 @@ enum AVCodecID {
 	AV_CODEC_ID_AC3 = 86017,
 	AV_CODEC_ID_EAC3 = 86018,
 };
-
-enum AVAudioServiceType {
-	AV_AUDIO_SERVICE_TYPE_MAIN = 0,
-	AV_AUDIO_SERVICE_TYPE_EFFECTS = 1,
-	AV_AUDIO_SERVICE_TYPE_VISUALLY_IMPAIRED = 2,
-	AV_AUDIO_SERVICE_TYPE_HEARING_IMPAIRED = 3,
-	AV_AUDIO_SERVICE_TYPE_DIALOGUE = 4,
-	AV_AUDIO_SERVICE_TYPE_COMMENTARY = 5,
-	AV_AUDIO_SERVICE_TYPE_EMERGENCY = 6,
-	AV_AUDIO_SERVICE_TYPE_VOICE_OVER = 7,
-	AV_AUDIO_SERVICE_TYPE_KARAOKE = 8,
-	AV_AUDIO_SERVICE_TYPE_NB
-};
-
-enum AVDiscard; /* the full enum comes from the vendored defs.h */
 
 #define AV_CODEC_FLAG_BITEXACT (1 << 23)
 
@@ -71,6 +57,8 @@ typedef struct AVFrame {
 	int format;
 	int sample_rate;
 	int nb_samples;
+	int decode_error_flags;
+	uint8_t **extended_data;
 	int extended_data_unused;
 	AVChannelLayout ch_layout;
 	AVFrameSideData *side_data;
@@ -96,6 +84,26 @@ typedef struct AVCodecContext {
 	int initial_padding;
 	int trailing_padding;
 } AVCodecContext;
+
+typedef struct AVPacket { const uint8_t *data; int size; } AVPacket;
+
+/* The parser registration shape the vendored ac3 parser table uses. */
+struct AVCodecParser;
+typedef struct AVCodecParserContext {
+	void *priv_data;
+	const struct AVCodecParser *parser;
+} AVCodecParserContext;
+
+typedef struct AVCodecParser {
+	int codec_ids[5];
+	int priv_data_size;
+	int (*parser_init)(AVCodecParserContext *s);
+	int (*parser_parse)(AVCodecParserContext *s, AVCodecContext *avctx,
+			    const uint8_t **poutbuf, int *poutbuf_size,
+			    const uint8_t *buf, int buf_size);
+	void (*parser_close)(AVCodecParserContext *s);
+	int (*split)(AVCodecContext *avctx, const uint8_t *buf, int buf_size);
+} AVCodecParser;
 
 #define avcodec_descriptor_get(id) ((void *)0)
 

@@ -209,11 +209,30 @@ AUDIO_LIBS = $(OPUSFILE_LIB) $(OPUS_LIB) $(OGG_LIB) $(WAVPACK_LIB)
 # Source files. src/gb holds a .c as well (the miniz shell) alongside the C++
 # core, so both searches reach into it.
 #
-# The vendored E-AC-3 decoder (src/system/decode/ec3/ffmpeg) is in the tree
-# ahead of its wiring: the compat layer is still being built out, and the
-# decoder is not reachable from decode.c yet. Keep it out of the object
-# lists until ec3dec.c lands -- see HANDOVER 83.
+# The vendored E-AC-3 decoder (src/system/decode/ec3/ffmpeg) is wired through
+# ec3dec.c and decode.c, but keeps its own include roots because the FFmpeg
+# compatibility headers shadow several generic names.
 APP_SRCS := $(shell find src -name '*.c' -not -path 'src/system/decode/ec3/*')
+# The vendored AC-3/E-AC-3 decoder has its own include roots (the FFmpeg
+# compatibility headers shadow several generic names), so it is built by a
+# dedicated rule and linked into the same binaries.
+EC3_DIR = src/system/decode/ec3
+EC3_SRCS := $(EC3_DIR)/ec3dec.c $(addprefix $(EC3_DIR)/ffmpeg/,\
+	ac3.c ac3_parser.c ac3dec.c ac3dec_data.c ac3dsp.c ac3tab.c \
+	bswapdsp.c compat_impl.c crc.c eac3_data.c fixed_dsp.c float_dsp.c \
+	fmtconvert.c kbdwin.c lfg.c md5.c parser_stub.c reverse.c tx.c \
+	tx_float.c tx_stub.c vlc.c)
+EC3_HOST_OBJS = $(EC3_SRCS:src/%.c=build_host/%.o)
+EC3_WEB_OBJS = $(EC3_SRCS:src/%.c=build_web/%.o)
+EC3_TARGET_OBJS = $(EC3_SRCS:src/%.c=build_target/%.o)
+EC3_WASM_OBJS = $(EC3_SRCS:src/%.c=build_wasm/%.o)
+EC3_CFLAGS = -DHAVE_AV_CONFIG_H -I$(EC3_DIR)/ffmpeg -I$(EC3_DIR)/ffmpeg/libavutil
+# The generic %.o rules match with a longer stem and so win; put the extra
+# flags on the EC3 objects themselves instead of on a competing pattern rule.
+$(EC3_HOST_OBJS): HOST_CFLAGS += $(EC3_CFLAGS)
+$(EC3_WEB_OBJS): WEB_EMU_CFLAGS += $(EC3_CFLAGS)
+$(EC3_TARGET_OBJS): TARGET_CFLAGS += $(EC3_CFLAGS)
+$(EC3_WASM_OBJS): WASM_CFLAGS += $(EC3_CFLAGS)
 LVGL_SRCS = $(shell find $(LVGL_DIR)/src -type f -name '*.c')
 
 # The C++ here is the Game Boy core under src/gb/core plus its facade. Separate
@@ -224,13 +243,13 @@ HOST_LD = $(CXX)
 TARGET_LD = $(CROSS_CXX)
 
 # Object files
-HOST_OBJS = $(APP_SRCS:src/%.c=build_host/%.o) $(APP_CXX_SRCS:src/%.cpp=build_host/%.opp) \
+HOST_OBJS = $(APP_SRCS:src/%.c=build_host/%.o) $(EC3_HOST_OBJS) $(APP_CXX_SRCS:src/%.cpp=build_host/%.opp) \
 			$(LVGL_SRCS:$(LVGL_DIR)/%.c=build_host/lvgl/%.o)
 WEB_EMU_BRIDGE_SRCS = webemu/webemu.c webemu/webemu_alsa.c
-WEB_EMU_OBJS = $(APP_SRCS:src/%.c=build_web/%.o) $(APP_CXX_SRCS:src/%.cpp=build_web/%.opp) \
+WEB_EMU_OBJS = $(APP_SRCS:src/%.c=build_web/%.o) $(EC3_WEB_OBJS) $(APP_CXX_SRCS:src/%.cpp=build_web/%.opp) \
 			   $(LVGL_SRCS:$(LVGL_DIR)/%.c=build_web/lvgl/%.o) \
 			   $(WEB_EMU_BRIDGE_SRCS:webemu/%.c=build_web/webemu/%.o)
-TARGET_OBJS = $(APP_SRCS:src/%.c=build_target/%.o) $(APP_CXX_SRCS:src/%.cpp=build_target/%.opp) \
+TARGET_OBJS = $(APP_SRCS:src/%.c=build_target/%.o) $(EC3_TARGET_OBJS) $(APP_CXX_SRCS:src/%.cpp=build_target/%.opp) \
 			  $(LVGL_SRCS:$(LVGL_DIR)/%.c=build_target/lvgl/%.o)
 
 # Browser-based TempoTec V1 emulator (headless LVGL framebuffer + virtual ALSA
@@ -280,7 +299,7 @@ EMCXX ?= em++
 EMAR ?= emar
 
 WASM_BRIDGE_SRCS = webemu/webemu_wasm.c webemu/webemu_alsa.c
-WASM_OBJS = $(APP_SRCS:src/%.c=build_wasm/%.o) $(APP_CXX_SRCS:src/%.cpp=build_wasm/%.opp) \
+WASM_OBJS = $(APP_SRCS:src/%.c=build_wasm/%.o) $(EC3_WASM_OBJS) $(APP_CXX_SRCS:src/%.cpp=build_wasm/%.opp) \
 			$(LVGL_SRCS:$(LVGL_DIR)/%.c=build_wasm/lvgl/%.o) \
 			$(WASM_BRIDGE_SRCS:webemu/%.c=build_wasm/webemu/%.o)
 
@@ -371,7 +390,7 @@ $(WASM_FT_LIB): $(WASM_FT_OBJS)
 
 web-wasm: $(WASM_JS)
 
-$(WASM_OBJS): | $(WASM_FT_STAMP)
+$(WASM_OBJS) $(EC3_WASM_OBJS): | $(WASM_FT_STAMP)
 
 $(WASM_JS): $(WASM_OBJS) $(WASM_FT_LIB)
 	$(EMCXX) -o $@ $(WASM_OBJS) $(WASM_LDFLAGS)
@@ -577,7 +596,7 @@ libs-clean:
 
 # Make sure the cross compiler is built before trying to make any of the target
 # objects with it.
-$(TARGET_OBJS): $(CROSS_CC) $(FREETYPE_PREFIX)/lib/libfreetype.a $(AUDIO_LIBS)
+$(TARGET_OBJS) $(EC3_TARGET_OBJS): $(CROSS_CC) $(FREETYPE_PREFIX)/lib/libfreetype.a $(AUDIO_LIBS)
 $(TARGET_BIN): $(FREETYPE_PREFIX)/lib/libfreetype.a $(AUDIO_LIBS)
 
 $(CROSS_CC):

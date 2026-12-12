@@ -5,6 +5,8 @@
 
 #include "avcodec.h"
 
+typedef struct AVDownmixInfo AVDownmixInfo;
+
 #define AV_FRAME_DATA_DOWNMIX_INFO 2
 
 #endif /* EC3_FFMPEG_FRAME_H */

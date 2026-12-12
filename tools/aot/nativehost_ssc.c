@@ -10,6 +10,7 @@
 //   load_library=0 / set_provisioning_path=0 / set_android_id=-45001 /
 //   get_login_code=-45061 (0 provisioned, -45061 not provisioned).
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 extern int JNI_OnLoad(void *vm, void *reserved);
@@ -18,6 +19,10 @@ extern int ssc_set_android_id(const char *id, unsigned len);
 extern int ssc_set_provisioning_path(const char *path);
 extern int ssc_get_login_code(unsigned long long ds_id);
 extern unsigned armbridge_read32(unsigned addr);
+extern int ssc_provisioning_start(unsigned long long, unsigned char *, unsigned,
+				  unsigned char **, unsigned *, unsigned *);
+extern int ssc_provisioning_end(unsigned, unsigned char *, unsigned,
+			       unsigned char *, unsigned);
 
 static void dump_data(void) {
 	/* the reference (real libstoreservicescore under qemu-arm):
@@ -39,16 +44,31 @@ int main(int argc, char **argv) {
 	table[6] = (void *)main;
 	static struct { void *functions; } vm = {table};
 	int rc = JNI_OnLoad(&vm, 0);
+	int mismatch = rc != 65542;
 	printf("JNI_OnLoad -> %d\n", rc);
 	dump_data();
 
 	rc = ssc_load_library(libs_dir);
+	mismatch |= rc != 0;
 	printf("load_library(%s) = %d\n", libs_dir, rc);
 	rc = ssc_set_provisioning_path(base_dir);
+	mismatch |= rc != 0;
 	printf("set_provisioning_path(%s) = %d\n", base_dir, rc);
 	rc = ssc_set_android_id(android_id, (unsigned)strlen(android_id));
+	mismatch |= rc != -45001;
 	printf("set_android_id(%s, %zu) = %d\n", android_id, strlen(android_id), rc);
 	int login = ssc_get_login_code((unsigned long long)-2);
 	printf("get_login_code(ds_id=-2) = %d (0 provisioned, -45061 not)\n", login);
-	return 0;
+	/* This harness checks the unprovisioned reference fixture. */
+	if (!mismatch && login == -45061 && getenv("SSC_NEGATIVE")) {
+		unsigned char invalid[4] = {0}, *out = NULL;
+		unsigned len = 0, session = 0;
+		int start = ssc_provisioning_start(-2ULL, invalid, sizeof(invalid),
+						   &out, &len, &session);
+		int end = ssc_provisioning_end(0, invalid, sizeof(invalid),
+					       invalid, sizeof(invalid));
+		printf("invalid provisioning: start=%d end=%d\n", start, end);
+		mismatch |= start != -45032 || end != -45001 || out || len || session;
+	}
+	return mismatch || login != -45061;
 }

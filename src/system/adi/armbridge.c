@@ -15,6 +15,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <unistd.h>
 
 extern const unsigned char adi_arm_elf_data[];
 extern const unsigned char adi_arm_elf_end[];
@@ -36,6 +42,33 @@ extern const unsigned char adi_z_end[];
 static arm_interp_t *g_ai;
 static int g_inited;
 
+#define AI_ALLOC_TRACK_MAX 1024
+static struct { uint32_t ptr, size; } g_alloc_track[AI_ALLOC_TRACK_MAX];
+static int g_alloc_track_used;
+
+static void track_alloc(uint32_t ptr, uint32_t size) {
+	if (!ptr)
+		return;
+	for (int i = 0; i < g_alloc_track_used; i++) {
+		if (g_alloc_track[i].ptr == ptr) {
+			g_alloc_track[i].size = size;
+			return;
+		}
+	}
+	if (g_alloc_track_used < AI_ALLOC_TRACK_MAX) {
+		g_alloc_track[g_alloc_track_used].ptr = ptr;
+		g_alloc_track[g_alloc_track_used].size = size;
+		g_alloc_track_used++;
+	}
+}
+
+static uint32_t track_size(uint32_t ptr) {
+	for (int i = 0; i < g_alloc_track_used; i++)
+		if (g_alloc_track[i].ptr == ptr)
+			return g_alloc_track[i].size;
+	return 0;
+}
+
 /* The dlopen cookies the fake dl layer hands out. */
 #define CORE_HANDLE 0xc0de0001u
 #define GEN_HANDLE  0xc0de0010u
@@ -47,7 +80,9 @@ static uint32_t h_dlopen(arm_interp_t *ai, void *ud) {
 	char name[128] = {0};
 	arm_interp_read_str(ai, arm_interp_arg(ai, 0), name, sizeof(name));
 	unsigned flags = arm_interp_arg(ai, 1);
-	if (strcmp(name, "libCoreADI.so") == 0)
+	const char *base = strrchr(name, '/');
+	base = base ? base + 1 : name;
+	if (strcmp(base, "libCoreADI.so") == 0)
 		return CORE_HANDLE;
 	fprintf(stderr, "armbridge: dlopen(\"%s\", %#x) -> generic handle\n",
 		name, flags);
@@ -88,22 +123,67 @@ static uint32_t h_dlerror(arm_interp_t *ai, void *ud) {
 
 static uint32_t h_malloc(arm_interp_t *ai, void *ud) {
 	(void)ud;
-	return arm_interp_alloc(ai, arm_interp_arg(ai, 0));
+	uint32_t size = arm_interp_arg(ai, 0);
+	uint32_t p = arm_interp_alloc(ai, size);
+	track_alloc(p, size);
+	return p;
+}
+
+static uint32_t h_memalign(arm_interp_t *ai, void *ud) {
+	(void)ud;
+	/* The bump arena is always at least 16-byte aligned. */
+	uint32_t size = arm_interp_arg(ai, 1);
+	uint32_t p = arm_interp_alloc(ai, size);
+	track_alloc(p, size);
+	return p;
+}
+
+static uint32_t h_realloc(arm_interp_t *ai, void *ud) {
+	(void)ud;
+	uint32_t old = arm_interp_arg(ai, 0);
+	uint32_t size = arm_interp_arg(ai, 1);
+	if (!old)
+		return h_memalign(ai, NULL);
+	if (!size)
+		return 0;
+	uint32_t p = arm_interp_alloc(ai, size);
+	if (!p)
+		return 0;
+	uint32_t old_size = track_size(old);
+	uint32_t copy = old_size < size ? old_size : size;
+	if (copy) {
+		uint8_t buf[1024];
+		for (uint32_t off = 0; off < copy; off += sizeof(buf)) {
+			uint32_t n = copy - off > sizeof(buf) ? sizeof(buf) : copy - off;
+			if (arm_interp_read(ai, old + off, buf, n) ||
+			    arm_interp_write(ai, p + off, buf, n))
+				break;
+		}
+	}
+	track_alloc(p, size);
+	return p;
+}
+
+static uint32_t h_malloc_usable_size(arm_interp_t *ai, void *ud) {
+	(void)ai;
+	(void)ud;
+	return track_size(arm_interp_arg(ai, 0));
 }
 
 static uint32_t h_calloc(arm_interp_t *ai, void *ud) {
 	(void)ud;
 	uint32_t n = arm_interp_arg(ai, 0), sz = arm_interp_arg(ai, 1);
 	uint64_t total = (uint64_t)n * sz;
-	if (total > 0x100000u)
-		total = 0x100000u;
+	if (total > AI_HEAP_SIZE) return 0;
 	uint32_t p = arm_interp_alloc(ai, (size_t)total);
+	if (!p) return 0;
 	static const uint8_t zero[256];
 	for (uint64_t o = 0; o < total; o += sizeof(zero)) {
 		uint32_t chunk = total - o > sizeof(zero) ? sizeof(zero)
 							  : (uint32_t)(total - o);
 		arm_interp_write(ai, p + (uint32_t)o, zero, chunk);
 	}
+	track_alloc(p, (uint32_t)total);
 	return p;
 }
 
@@ -117,47 +197,50 @@ static uint32_t h_free(arm_interp_t *ai, void *ud) {
 static uint32_t h_memcpy(arm_interp_t *ai, void *ud) {
 	(void)ud;
 	uint32_t dst = arm_interp_arg(ai, 0), src = arm_interp_arg(ai, 1);
+	uint32_t ret = dst;
 	uint32_t n = arm_interp_arg(ai, 2);
 	uint8_t buf[1024];
 	while (n) {
 		uint32_t c = n > sizeof(buf) ? sizeof(buf) : n;
 		if (arm_interp_read(ai, src, buf, c) ||
 		    arm_interp_write(ai, dst, buf, c))
-			return dst;
+			return ret;
 		src += c;
 		dst += c;
 		n -= c;
 	}
-	return dst;
+	return ret;
 }
 
 static uint32_t h_memmove(arm_interp_t *ai, void *ud) {
 	(void)ud;
 	uint32_t dst = arm_interp_arg(ai, 0), src = arm_interp_arg(ai, 1);
+	uint32_t ret = dst;
 	uint32_t n = arm_interp_arg(ai, 2);
 	uint8_t buf[1024];
 	if (arm_interp_read(ai, src, buf, n > sizeof(buf) ? sizeof(buf) : n) == 0) {
 		/* small enough to stage in one pass */
 		if (n <= sizeof(buf)) {
 			arm_interp_write(ai, dst, buf, n);
-			return dst;
+			return ret;
 		}
 	}
 	while (n) {
 		uint32_t c = n > sizeof(buf) ? sizeof(buf) : n;
 		if (arm_interp_read(ai, src, buf, c) ||
 		    arm_interp_write(ai, dst, buf, c))
-			return dst;
+			return ret;
 		src += c;
 		dst += c;
 		n -= c;
 	}
-	return dst;
+	return ret;
 }
 
 static uint32_t h_memset(arm_interp_t *ai, void *ud) {
 	(void)ud;
 	uint32_t dst = arm_interp_arg(ai, 0);
+	uint32_t ret = dst;
 	uint8_t c = (uint8_t)arm_interp_arg(ai, 1);
 	uint32_t n = arm_interp_arg(ai, 2);
 	uint8_t buf[256];
@@ -165,11 +248,11 @@ static uint32_t h_memset(arm_interp_t *ai, void *ud) {
 	while (n) {
 		uint32_t k = n > sizeof(buf) ? sizeof(buf) : n;
 		if (arm_interp_write(ai, dst, buf, k))
-			return dst;
+			return ret;
 		dst += k;
 		n -= k;
 	}
-	return dst;
+	return ret;
 }
 
 static uint32_t h_memcmp(arm_interp_t *ai, void *ud) {
@@ -214,6 +297,30 @@ static uint32_t h_strncmp(arm_interp_t *ai, void *ud) {
 	arm_interp_read_str(ai, arm_interp_arg(ai, 1), b,
 			    n < sizeof(b) ? (int)n + 1 : (int)sizeof(b));
 	return (uint32_t)(int32_t)strncmp(a, b, n);
+}
+
+static uint32_t h_strstr(arm_interp_t *ai, void *ud) {
+	(void)ud;
+	char a[256], b[256];
+	uint32_t base = arm_interp_arg(ai, 0);
+	arm_interp_read_str(ai, base, a, sizeof(a));
+	arm_interp_read_str(ai, arm_interp_arg(ai, 1), b, sizeof(b));
+	char *hit = strstr(a, b);
+	return hit ? base + (uint32_t)(hit - a) : 0;
+}
+
+static uint32_t h_strdup(arm_interp_t *ai, void *ud) {
+	(void)ud;
+	char buf[1024];
+	int n = arm_interp_read_str(ai, arm_interp_arg(ai, 0), buf, sizeof(buf));
+	if (n < 0)
+		return 0;
+	uint32_t p = arm_interp_alloc(ai, (uint32_t)n + 1);
+	if (!p)
+		return 0;
+	arm_interp_write(ai, p, buf, (uint32_t)n + 1);
+	track_alloc(p, (uint32_t)n + 1);
+	return p;
 }
 
 static uint32_t h_strcpy(arm_interp_t *ai, void *ud) {
@@ -278,7 +385,10 @@ static uint32_t h_aeabi_memclr(arm_interp_t *ai, void *ud) {
 /* the C++ runtime hooks the interpreted libs import */
 static uint32_t h_op_new(arm_interp_t *ai, void *ud) {
 	(void)ud;
-	return arm_interp_alloc(ai, arm_interp_arg(ai, 0));
+	uint32_t size = arm_interp_arg(ai, 0);
+	uint32_t p = arm_interp_alloc(ai, size);
+	track_alloc(p, size);
+	return p;
 }
 
 static uint32_t h_op_delete(arm_interp_t *ai, void *ud) {
@@ -312,6 +422,153 @@ static uint32_t h_log(arm_interp_t *ai, void *ud) {
 	return 0;
 }
 
+/* Only files immediately inside the configured provisioning directory are
+ * visible to guest code. Guest descriptors never alias process descriptors. */
+static char store_path[512];
+static int store_dir = -1, store_fd[16]; /* host fd + 1; zero means unused */
+static uint32_t guest_errno;
+
+static uint32_t h_errno(arm_interp_t *ai, void *ud) {
+	(void)ud;
+	if (!guest_errno) guest_errno = arm_interp_alloc(ai, 4);
+	return guest_errno;
+}
+
+static uint32_t io_error(arm_interp_t *ai, int err) {
+	uint32_t p = h_errno(ai, NULL);
+	if (p) arm_interp_write(ai, p, &err, 4);
+	return UINT32_MAX;
+}
+
+static uint32_t guest_stat(arm_interp_t *ai, uint32_t dst, struct stat *st) {
+	/* Android ARM32 uses the 104-byte stat64 layout, not host struct stat. */
+	uint32_t v[26] = {0};
+	v[0] = st->st_dev;
+	v[3] = v[24] = st->st_ino;
+	v[4] = st->st_mode;
+	v[5] = st->st_nlink;
+	v[6] = st->st_uid;
+	v[7] = st->st_gid;
+	v[12] = st->st_size;
+	v[13] = (uint64_t)st->st_size >> 32;
+	v[14] = st->st_blksize;
+	v[16] = st->st_blocks;
+	v[18] = st->st_atime;
+	v[20] = st->st_mtime;
+	v[22] = st->st_ctime;
+	return !dst || arm_interp_write(ai, dst, v, sizeof(v)) ? io_error(ai, EFAULT) : 0;
+}
+
+static uint32_t h_store_path(arm_interp_t *ai, void *ud) {
+	const char *op = ud;
+	char path[768];
+	int size = arm_interp_read_str(ai, arm_interp_arg(ai, 0), path, sizeof(path));
+	size_t n = strlen(store_path);
+	if (size < 1 || size >= (int)sizeof(path)-1 || !n || strncmp(path, store_path, n) ||
+	    (path[n] && path[n] != '/')) return io_error(ai, EACCES);
+	const char *name = path + n;
+	while (*name == '/') ++name;
+	if (strchr(name, '/') || !strcmp(name, ".") || !strcmp(name, ".."))
+		return io_error(ai, EACCES);
+	if (!strcmp(op, "mkdir") && !*name)
+		return mkdir(store_path, 0700) ? io_error(ai, errno) : 0;
+	if (store_dir < 0)
+		store_dir = open(store_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+	if (store_dir < 0) return io_error(ai, errno);
+	uint32_t arg = arm_interp_arg(ai, 1);
+	if (!strcmp(op, "lstat")) {
+		struct stat st;
+		if (fstatat(store_dir, *name ? name : ".", &st, AT_SYMLINK_NOFOLLOW))
+			return io_error(ai, errno);
+		return guest_stat(ai, arg, &st);
+	}
+	if (!strcmp(op, "mkdir"))
+		return mkdirat(store_dir, name, 0700) ? io_error(ai, errno) : 0;
+	if (!strcmp(op, "chmod")) {
+		if (!*name) return fchmod(store_dir, 0700) ? io_error(ai, errno) : 0;
+		int fd = openat(store_dir, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+		if (fd < 0) return io_error(ai, errno);
+		int err = fchmod(fd, 0600) ? errno : 0;
+		close(fd);
+		return err ? io_error(ai, err) : 0;
+	}
+	if (!*name) return io_error(ai, EISDIR);
+	unsigned i = 0;
+	while (i < 16 && store_fd[i]) ++i;
+	if (i == 16) return io_error(ai, EMFILE);
+	/* ARM and MIPS Linux use different values for O_CREAT etc. */
+	int flags = (arg & 3) | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK;
+	if (arg & 0100) flags |= O_CREAT;
+	if (arg & 0200) flags |= O_EXCL;
+	if (arg & 01000) flags |= O_TRUNC;
+	if (arg & 02000) flags |= O_APPEND;
+	int fd = openat(store_dir, name, flags, 0600);
+	if (fd < 0) return io_error(ai, errno);
+	store_fd[i] = fd + 1;
+	return 3 + i;
+}
+
+static uint32_t h_store_fd(arm_interp_t *ai, void *ud) {
+	const char *op = ud;
+	unsigned i = arm_interp_arg(ai, 0) - 3;
+	if (i >= 16 || !store_fd[i]) return io_error(ai, EBADF);
+	int fd = store_fd[i] - 1;
+	uint32_t p = arm_interp_arg(ai, 1), len = arm_interp_arg(ai, 2);
+	if (!strcmp(op, "close")) {
+		store_fd[i] = 0;
+		return close(fd) ? io_error(ai, errno) : 0;
+	}
+	if (!strcmp(op, "fstat")) {
+		struct stat st;
+		if (fstat(fd, &st)) return io_error(ai, errno);
+		return guest_stat(ai, p, &st);
+	}
+	if (!strcmp(op, "ftruncate"))
+		return ftruncate(fd, (int32_t)p) ? io_error(ai, errno) : 0;
+	if (!len) return 0;
+	if (!p || len > AI_HEAP_SIZE || p > UINT32_MAX - len) return io_error(ai, EFAULT);
+	uint8_t buf[1024];
+	uint32_t done = 0;
+	while (done < len) {
+		unsigned chunk = len - done < sizeof(buf) ? len - done : sizeof(buf);
+		ssize_t rc;
+		if (!strcmp(op, "read")) {
+			rc = read(fd, buf, chunk);
+			if (rc > 0 && arm_interp_write(ai, p + done, buf, rc)) return io_error(ai, EFAULT);
+		} else {
+			if (arm_interp_read(ai, p + done, buf, chunk)) return io_error(ai, EFAULT);
+			rc = write(fd, buf, chunk);
+		}
+		if (rc < 0) return done ? done : io_error(ai, errno);
+		done += rc;
+		if ((unsigned)rc < chunk) break;
+	}
+	return done;
+}
+
+static uint32_t h_timeofday(arm_interp_t *ai, void *ud) {
+	(void)ud;
+	struct timeval tv;
+	if (gettimeofday(&tv, NULL)) return io_error(ai, errno);
+	uint32_t values[2] = {tv.tv_sec, tv.tv_usec};
+	uint32_t p = arm_interp_arg(ai, 0);
+	return !p || arm_interp_write(ai, p, values, sizeof(values)) ? io_error(ai, EFAULT) : 0;
+}
+
+static uint32_t h_arc4random(arm_interp_t *ai, void *ud) {
+	(void)ai;
+	(void)ud;
+	uint32_t value;
+	FILE *f = fopen("/dev/urandom", "rb");
+	if (!f || fread(&value, sizeof(value), 1, f) != 1) {
+		if (f) fclose(f);
+		fprintf(stderr, "armbridge: system randomness unavailable\n");
+		abort();
+	}
+	fclose(f);
+	return value;
+}
+
 static uint32_t h_noop(arm_interp_t *ai, void *ud) {
 	(void)ai;
 	(void)ud;
@@ -321,6 +578,119 @@ static uint32_t h_noop(arm_interp_t *ai, void *ud) {
 static uint32_t h_noop1(arm_interp_t *ai, void *ud) {
 	(void)ud;
 	return arm_interp_arg(ai, 0);
+}
+
+static uint32_t h_one(arm_interp_t *ai, void *ud) {
+	(void)ai;
+	(void)ud;
+	return 1;
+}
+
+static uint32_t h_clock_getres(arm_interp_t *ai, void *ud) {
+	(void)ud;
+	clockid_t id = arm_interp_arg(ai, 0) == 1 ? CLOCK_MONOTONIC :
+						      CLOCK_REALTIME;
+	struct timespec ts;
+	if (clock_getres(id, &ts) != 0)
+		return (uint32_t)-1;
+	uint32_t dest = arm_interp_arg(ai, 1);
+	uint32_t sec = (uint32_t)ts.tv_sec, nsec = (uint32_t)ts.tv_nsec;
+	arm_interp_write(ai, dest, &sec, 4);
+	arm_interp_write(ai, dest + 4, &nsec, 4);
+	return 0;
+}
+
+static uint32_t h_round_float(arm_interp_t *ai, int upward) {
+	uint32_t bits = arm_interp_arg(ai, 0);
+	float x;
+	memcpy(&x, &bits, sizeof(x));
+	if (x != x || x >= 8388608.0f || x <= -8388608.0f)
+		return bits;
+	int32_t i = (int32_t)x;
+	float r = (float)i;
+	if (upward ? r < x : r > x)
+		r += upward ? 1.0f : -1.0f;
+	memcpy(&bits, &r, sizeof(bits));
+	return bits;
+}
+
+static uint32_t h_ceilf(arm_interp_t *ai, void *ud) {
+	(void)ud;
+	return h_round_float(ai, 1);
+}
+
+static uint32_t h_floor(arm_interp_t *ai, void *ud) {
+	(void)ud;
+	return h_round_float(ai, 0);
+}
+
+/* pthread_once and TLS are synchronous here: interpreted code runs on one
+ * host thread, so there is no waiter state or destructor scheduling. The
+ * initializer nevertheless has to execute in the same address space. */
+static uint32_t h_pthread_once(arm_interp_t *ai, void *ud) {
+	(void)ud;
+	uint32_t control = arm_interp_arg(ai, 0);
+	uint32_t state = 0;
+	arm_interp_read(ai, control, &state, 4);
+	if (state == 2)
+		return 0;
+	uint32_t init = arm_interp_arg(ai, 1);
+	if (init)
+		arm_interp_call_nested(ai, init, NULL, 0);
+	state = 2;
+	arm_interp_write(ai, control, &state, 4);
+	return 0;
+}
+
+static uint32_t h_dispatch_once(arm_interp_t *ai, void *ud) {
+	(void)ud;
+	uint32_t control = arm_interp_arg(ai, 0);
+	uint32_t state = 0;
+	arm_interp_read(ai, control, &state, 4);
+	if (state == 2)
+		return 0;
+	uint32_t block = arm_interp_arg(ai, 1);
+	uint32_t invoke = 0;
+	/* 32-bit Block_layout: isa, flags, reserved, invoke. */
+	arm_interp_read(ai, block + 12, &invoke, 4);
+	if (invoke) {
+		uint32_t arg = block;
+		arm_interp_call_nested(ai, invoke, &arg, 1);
+	}
+	state = 2;
+	arm_interp_write(ai, control, &state, 4);
+	return 0;
+}
+
+#define AI_TLS_MAX 64
+static uint8_t g_tls_used[AI_TLS_MAX];
+static uint32_t g_tls_values[AI_TLS_MAX];
+static uint32_t g_tls_next = 1;
+
+static uint32_t h_pthread_key_create(arm_interp_t *ai, void *ud) {
+	(void)ud;
+	if (g_tls_next >= AI_TLS_MAX)
+		return 11; /* EAGAIN */
+	uint32_t key = g_tls_next++;
+	g_tls_used[key] = 1;
+	g_tls_values[key] = 0;
+	uint32_t out = arm_interp_arg(ai, 0);
+	arm_interp_write(ai, out, &key, 4);
+	return 0;
+}
+
+static uint32_t h_pthread_getspecific(arm_interp_t *ai, void *ud) {
+	(void)ud;
+	uint32_t key = arm_interp_arg(ai, 0);
+	return key < AI_TLS_MAX && g_tls_used[key] ? g_tls_values[key] : 0;
+}
+
+static uint32_t h_pthread_setspecific(arm_interp_t *ai, void *ud) {
+	(void)ud;
+	uint32_t key = arm_interp_arg(ai, 0);
+	if (key < AI_TLS_MAX && g_tls_used[key])
+		g_tls_values[key] = arm_interp_arg(ai, 1);
+	return 0;
 }
 
 /* ---- the fake JVM (the interpreted code sees interpreter-space
@@ -371,9 +741,15 @@ static void register_exts(arm_interp_t *ai) {
 	arm_interp_set_ext(ai, "dlclose", h_dlclose, 0);
 	arm_interp_set_ext(ai, "dlerror", h_dlerror, 0);
 	arm_interp_set_ext(ai, "malloc", h_malloc, 0);
+	arm_interp_set_ext(ai, "memalign", h_memalign, 0);
+	arm_interp_set_ext(ai, "ceilf", h_ceilf, 0);
+	arm_interp_set_ext(ai, "floor", h_floor, 0);
+	arm_interp_set_ext(ai, "clock_getres", h_clock_getres, 0);
+	arm_interp_set_ext(ai, "clock_gettime", h_clock_getres, 0);
 	arm_interp_set_ext(ai, "calloc", h_calloc, 0);
 	arm_interp_set_ext(ai, "free", h_free, 0);
-	arm_interp_set_ext(ai, "realloc", h_malloc, 0);
+	arm_interp_set_ext(ai, "realloc", h_realloc, 0);
+	arm_interp_set_ext(ai, "malloc_usable_size", h_malloc_usable_size, 0);
 	arm_interp_set_ext(ai, "memcpy", h_memcpy, 0);
 	arm_interp_set_ext(ai, "memmove", h_memmove, 0);
 	arm_interp_set_ext(ai, "memset", h_memset, 0);
@@ -381,6 +757,7 @@ static void register_exts(arm_interp_t *ai) {
 	arm_interp_set_ext(ai, "strlen", h_strlen, 0);
 	arm_interp_set_ext(ai, "strcmp", h_strcmp, 0);
 	arm_interp_set_ext(ai, "strncmp", h_strncmp, 0);
+	arm_interp_set_ext(ai, "strstr", h_strstr, 0);
 	arm_interp_set_ext(ai, "strcpy", h_strcpy, 0);
 	arm_interp_set_ext(ai, "__aeabi_memcpy", h_aeabi_memcpy, 0);
 	arm_interp_set_ext(ai, "__aeabi_memcpy4", h_aeabi_memcpy, 0);
@@ -395,23 +772,31 @@ static void register_exts(arm_interp_t *ai) {
 	arm_interp_set_ext(ai, "__aeabi_memclr4", h_aeabi_memclr, 0);
 	arm_interp_set_ext(ai, "__aeabi_memclr8", h_aeabi_memclr, 0);
 	arm_interp_set_ext(ai, "abort", h_abort, 0);
+	arm_interp_set_ext(ai, "__assert2", h_abort, 0);
+	arm_interp_set_ext(ai, "__stack_chk_fail", h_abort, 0);
 	arm_interp_set_ext(ai, "__android_log_print", h_log, 0);
 	arm_interp_set_ext(ai, "__android_log_write", h_log, 0);
 	arm_interp_set_ext(ai, "pthread_mutex_lock", h_noop, 0);
 	arm_interp_set_ext(ai, "pthread_mutex_unlock", h_noop, 0);
-	arm_interp_set_ext(ai, "pthread_once", h_noop, 0);
-	arm_interp_set_ext(ai, "pthread_getspecific", h_noop, 0);
-	arm_interp_set_ext(ai, "pthread_setspecific", h_noop, 0);
-	arm_interp_set_ext(ai, "pthread_key_create", h_noop, 0);
+	arm_interp_set_ext(ai, "pthread_cond_signal", h_noop, 0);
+	arm_interp_set_ext(ai, "pthread_cond_broadcast", h_noop, 0);
+	arm_interp_set_ext(ai, "pthread_cond_wait", h_noop, 0);
+	arm_interp_set_ext(ai, "pthread_cond_destroy", h_noop, 0);
+	arm_interp_set_ext(ai, "pthread_self", h_one, 0);
+	arm_interp_set_ext(ai, "pthread_once", h_pthread_once, 0);
+	arm_interp_set_ext(ai, "dispatch_once", h_dispatch_once, 0);
+	arm_interp_set_ext(ai, "pthread_getspecific", h_pthread_getspecific, 0);
+	arm_interp_set_ext(ai, "pthread_setspecific", h_pthread_setspecific, 0);
+	arm_interp_set_ext(ai, "pthread_key_create", h_pthread_key_create, 0);
 	arm_interp_set_ext(ai, "getpid", h_noop, 0);
 	arm_interp_set_ext(ai, "gettid", h_noop, 0);
 	arm_interp_set_ext(ai, "syscall", h_noop, 0);
-	arm_interp_set_ext(ai, "close", h_noop, 0);
-	arm_interp_set_ext(ai, "read", h_noop, 0);
-	arm_interp_set_ext(ai, "write", h_noop, 0);
-	arm_interp_set_ext(ai, "open", h_noop, 0);
+	arm_interp_set_ext(ai, "close", h_store_fd, "close");
+	arm_interp_set_ext(ai, "read", h_store_fd, "read");
+	arm_interp_set_ext(ai, "write", h_store_fd, "write");
+	arm_interp_set_ext(ai, "open", h_store_path, "open");
 	arm_interp_set_ext(ai, "strlen", h_strlen, 0);
-	arm_interp_set_ext(ai, "strdup", h_noop, 0);
+	arm_interp_set_ext(ai, "strdup", h_strdup, 0);
 	arm_interp_set_ext(ai, "puts", h_noop1, 0);
 	arm_interp_set_ext(ai, "jni_GetEnv", h_jni_getenv, 0);
 	arm_interp_set_ext(ai, "jni_AttachCurrentThread", h_jni_attach, 0);
@@ -432,20 +817,20 @@ static void register_exts(arm_interp_t *ai) {
 	arm_interp_set_ext(ai, "__gxx_personality_v0", h_noop, 0);
 	arm_interp_set_ext(ai, "_ZSt9terminatev", h_abort, 0);
 	/* the bionic strays the core's PLT reaches */
-	arm_interp_set_ext(ai, "__errno", h_noop1, 0);
-	arm_interp_set_ext(ai, "arc4random", h_noop, 0);
-	arm_interp_set_ext(ai, "gettimeofday", h_noop, 0);
+	arm_interp_set_ext(ai, "__errno", h_errno, 0);
+	arm_interp_set_ext(ai, "arc4random", h_arc4random, 0);
+	arm_interp_set_ext(ai, "gettimeofday", h_timeofday, 0);
 	arm_interp_set_ext(ai, "__system_property_get", h_noop, 0);
 	arm_interp_set_ext(ai, "pthread_rwlock_destroy", h_noop, 0);
 	arm_interp_set_ext(ai, "pthread_rwlock_init", h_noop, 0);
 	arm_interp_set_ext(ai, "pthread_rwlock_rdlock", h_noop, 0);
 	arm_interp_set_ext(ai, "pthread_rwlock_unlock", h_noop, 0);
 	arm_interp_set_ext(ai, "pthread_rwlock_wrlock", h_noop, 0);
-	arm_interp_set_ext(ai, "chmod", h_noop, 0);
-	arm_interp_set_ext(ai, "mkdir", h_noop, 0);
-	arm_interp_set_ext(ai, "fstat", h_noop, 0);
-	arm_interp_set_ext(ai, "ftruncate", h_noop, 0);
-	arm_interp_set_ext(ai, "lstat", h_noop, 0);
+	arm_interp_set_ext(ai, "chmod", h_store_path, "chmod");
+	arm_interp_set_ext(ai, "mkdir", h_store_path, "mkdir");
+	arm_interp_set_ext(ai, "fstat", h_store_fd, "fstat");
+	arm_interp_set_ext(ai, "ftruncate", h_store_fd, "ftruncate");
+	arm_interp_set_ext(ai, "lstat", h_store_path, "lstat");
 	arm_interp_set_ext(ai, "umask", h_noop, 0);
 	arm_interp_set_ext(ai, "strncpy", h_strcpy, 0);
 	arm_interp_set_ext(ai, "__gnu_Unwind_Find_exidx", h_noop, 0);
@@ -587,9 +972,9 @@ int JNI_OnLoad(void *vm, void *reserved) {
  * the call frames, above the guard): the obfuscated dispatch mixes the
  * pointer VALUES into its frame math, and the real process hands stack
  * pointers — a heap pointer shifts the mixed values into a different
- * class. A static bump in [0x7fff0000, 0x7fff0000 + 0xe000) keeps them
- * clear of the call frames that grow down from 0x7ffff000. */
-#define SSC_STR_BASE 0x7fff0000u
+ * class. A static bump in [0x0fff0000, 0x0fff0000 + 0xe000) keeps them
+ * clear of the call frames that grow down from 0x0ffff000. */
+#define SSC_STR_BASE 0x0fff0000u
 #define SSC_STR_SIZE 0x0000e000u
 
 static uint32_t g_str_top = SSC_STR_BASE;
@@ -613,7 +998,8 @@ static int ssc_call(uint32_t entry, const uint32_t *args, int nargs,
 
 int ssc_load_library(const char *path) {
 	adi_ensure();
-	uint32_t args[4] = {ssc_str_in(g_ai, path ? path : ""), 0, 0, 0};
+	uint32_t p = ssc_str_in(g_ai, path ? path : "");
+	uint32_t args[4] = {p, 0, 0, 0};
 	return ssc_call(SSC_LOAD_LIBRARY, args, 1, NULL, 0);
 }
 
@@ -625,8 +1011,21 @@ int ssc_set_android_id(const char *id, unsigned len) {
 }
 
 int ssc_set_provisioning_path(const char *path) {
+	if (!path || !*path || strlen(path) >= sizeof(store_path)) return -1;
+	size_t n = strlen(path);
+	while (n && path[n - 1] == '/') --n;
+	if (!n) return -1;
+	for (unsigned i = 0; i < 16; ++i) {
+		if (store_fd[i]) close(store_fd[i] - 1);
+		store_fd[i] = 0;
+	}
+	if (store_dir >= 0) close(store_dir);
+	store_dir = -1;
+	memcpy(store_path, path, n);
+	store_path[n] = 0;
 	adi_ensure();
-	uint32_t args[4] = {ssc_str_in(g_ai, path ? path : ""), 0, 0, 0};
+	uint32_t p = ssc_str_in(g_ai, path ? path : "");
+	uint32_t args[4] = {p, 0, 0, 0};
 	return ssc_call(SSC_SET_PATH, args, 1, NULL, 0);
 }
 
@@ -636,61 +1035,82 @@ int ssc_get_login_code(unsigned long long ds_id) {
 	return ssc_call(SSC_GET_LOGIN_CODE, args, 2, NULL, 0);
 }
 
+/* Keep guest ownership until the caller disposes the host copy. */
+struct ssc_result {
+	struct ssc_result *next;
+	uint32_t guest;
+	unsigned char data[];
+};
+static struct ssc_result *ssc_results;
+
+static uint32_t ssc_input(const unsigned char *in, unsigned len) {
+	if (!in || !len || len > AI_HEAP_SIZE)
+		return 0;
+	uint32_t p = arm_interp_alloc(g_ai, len);
+	return p && !arm_interp_write(g_ai, p, in, len) ? p : 0;
+}
+
 int ssc_provisioning_start(unsigned long long ctx, unsigned char *in,
 			   unsigned in_len, unsigned char **out,
 			   unsigned *out_len, unsigned *type) {
+	if (!out || !out_len || !type)
+		return -1;
+	*out = NULL;
+	*out_len = *type = 0;
 	adi_ensure();
-	/* out/out_len/type are host outputs: allocate interpreter-space
-	 * words and copy back after the call */
-	uint32_t op = 0, olp = 0, tp = 0;
-	uint32_t inp = 0;
-	if (in && in_len) {
-		inp = arm_interp_alloc(g_ai, in_len);
-		arm_interp_write(g_ai, inp, in, in_len);
-	}
-	op = arm_interp_alloc(g_ai, 4);
-	olp = arm_interp_alloc(g_ai, 4);
-	tp = arm_interp_alloc(g_ai, 4);
+	uint32_t inp = ssc_input(in, in_len);
+	if (!inp) return -1;
+	uint32_t values[3] = {0};
+	uint32_t op = arm_interp_alloc(g_ai, sizeof(values));
+	if (!op || arm_interp_write(g_ai, op, values, sizeof(values))) return -1;
 	uint32_t args[4] = {(uint32_t)ctx, (uint32_t)(ctx >> 32), inp,
 			    in_len};
-	uint32_t stk[2] = {op, olp};
-	/* the 6th argument (type) rides at sp+8 */
-	uint32_t stk2[3] = {op, olp, tp};
-	(void)stk;
-	int rc = ssc_call(SSC_PROV_START, args, 4, stk2, 3);
-	if (rc == 0 && out && out_len && type) {
-		uint32_t ov = 0, ol = 0, tv = 0;
-		arm_interp_read(g_ai, op, &ov, 4);
-		arm_interp_read(g_ai, olp, &ol, 4);
-		arm_interp_read(g_ai, tp, &tv, 4);
-		*out = (unsigned char *)(uintptr_t)ov;
-		*out_len = ol;
-		*type = tv;
+	uint32_t stk[] = {op, op + 4, op + 8};
+	int rc = ssc_call(SSC_PROV_START, args, 4, stk, 3);
+	if (rc) return rc;
+	if (arm_interp_read(g_ai, op, values, sizeof(values))) return -1;
+	uint32_t p = values[0], len = values[1];
+	struct ssc_result *result = NULL;
+	if (p && len && len <= AI_HEAP_SIZE)
+		result = malloc(sizeof(*result) + len);
+	if (!result || arm_interp_read(g_ai, p, result->data, len)) {
+		free(result);
+		if (p) ssc_call(SSC_DISPOSE, &p, 1, NULL, 0);
+		uint32_t destroy[] = {values[2], 0};
+		ssc_call(SSC_PROV_DESTROY, destroy, 2, NULL, 0);
+		return -1;
 	}
-	return rc;
+	result->guest = p;
+	result->next = ssc_results;
+	ssc_results = result;
+	*out = result->data;
+	*out_len = len;
+	*type = values[2];
+	return 0;
 }
 
 int ssc_provisioning_end(unsigned sess, unsigned char *in, unsigned in_len,
-			 unsigned char *out) {
+			 unsigned char *tk, unsigned tk_len) {
 	adi_ensure();
-	uint32_t inp = 0;
-	if (in && in_len) {
-		inp = arm_interp_alloc(g_ai, in_len);
-		arm_interp_write(g_ai, inp, in, in_len);
-	}
-	uint32_t args[4] = {sess, inp, in_len,
-			    (uint32_t)(uintptr_t)out};
-	return ssc_call(SSC_PROV_END, args, 4, NULL, 0);
+	uint32_t inp = ssc_input(in, in_len), token = ssc_input(tk, tk_len);
+	if (!inp || !token) return -1;
+	uint32_t args[4] = {sess, inp, in_len, token};
+	return ssc_call(SSC_PROV_END, args, 4, &tk_len, 1);
 }
 
-int ssc_provisioning_destroy(void) {
+int ssc_provisioning_destroy(unsigned long long session) {
 	adi_ensure();
-	uint32_t args[4] = {0, 0, 0, 0};
-	return ssc_call(SSC_PROV_DESTROY, args, 1, NULL, 0);
+	uint32_t args[] = {(uint32_t)session, (uint32_t)(session >> 32)};
+	return ssc_call(SSC_PROV_DESTROY, args, 2, NULL, 0);
 }
 
 int ssc_dispose(void *p) {
-	adi_ensure();
-	uint32_t args[4] = {(uint32_t)(uintptr_t)p, 0, 0, 0};
-	return ssc_call(SSC_DISPOSE, args, 1, NULL, 0);
+	struct ssc_result **link = &ssc_results;
+	while (*link && (*link)->data != p) link = &(*link)->next;
+	if (!*link) return -1;
+	struct ssc_result *result = *link;
+	*link = result->next;
+	int rc = ssc_call(SSC_DISPOSE, &result->guest, 1, NULL, 0);
+	free(result);
+	return rc;
 }

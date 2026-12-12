@@ -20,6 +20,8 @@
 #define AVUTIL_TX_PRIV_H
 
 #include "tx.h"
+#include "libavutil/internal.h"
+#include "intmath.h"
 #include "thread.h"
 #include "mem_internal.h"
 #include "common.h"

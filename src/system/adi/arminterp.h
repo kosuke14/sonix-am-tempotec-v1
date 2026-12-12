@@ -47,6 +47,12 @@ uint32_t arm_interp_call(arm_interp_t *ai, uint32_t func,
                          const uint32_t *args, int nargs,
                          const uint32_t *stack_args, int nstack);
 
+/* Re-enter interpreted code from a host external handler (for example a
+ * pthread_once initializer). The outer register and stack state is
+ * restored before this returns; the nested function's r0 is the result. */
+uint32_t arm_interp_call_nested(arm_interp_t *ai, uint32_t func,
+                                const uint32_t *args, int nargs);
+
 /* Register a host handler for an external symbol. When mapped images
  * call the symbol (through their PLT/GOT), `fn` runs with the
  * interpreter state and its return value lands in r0. Must be called
@@ -91,7 +97,7 @@ uint32_t arm_interp_alloc(arm_interp_t *ai, size_t len);
 
 /* The reserved address regions the interpreter manages. */
 #define AI_EXT_BASE   0xf0000000u  /* external call stations */
-#define AI_HEAP_BASE  0x70000000u  /* the malloc bridge bump arena */
+#define AI_HEAP_BASE  0x08000000u  /* below the stack and SSC, as on ARM */
 #define AI_HEAP_SIZE  0x00400000u  /* 4MB */
 #define AI_SSC_BASE   0x10000000u  /* the mapped SSC image bias */
 

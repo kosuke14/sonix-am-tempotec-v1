@@ -179,3 +179,16 @@ const uint64_t ff_eac3_custom_channel_map_locations[16][2] = {
     { 0, AV_CH_LOW_FREQUENCY_2 },
     { 1, AV_CH_LOW_FREQUENCY },
 };
+
+/* Map the audio coding mode to a channel layout mask (the order is the AC-3
+ * one: acmod 0 is 1+1, 1 is mono, ...). */
+const uint16_t ff_ac3_channel_layout_tab[8] = {
+    AV_CH_LAYOUT_STEREO,
+    AV_CH_LAYOUT_MONO,
+    AV_CH_LAYOUT_STEREO,
+    AV_CH_LAYOUT_SURROUND,
+    AV_CH_LAYOUT_2_1,
+    AV_CH_LAYOUT_4POINT0,
+    AV_CH_LAYOUT_2_2,
+    AV_CH_LAYOUT_5POINT0
+};

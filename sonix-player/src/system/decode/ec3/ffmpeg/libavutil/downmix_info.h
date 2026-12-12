@@ -22,6 +22,7 @@
 #define AVUTIL_DOWNMIX_INFO_H
 
 #include "frame.h"
+#include "avcodec.h"
 
 /**
  * @file
@@ -55,7 +56,7 @@ enum AVDownmixType {
  * All fields are set by the decoder to the value indicated in the audio
  * bitstream (if present), or to a "sane" default otherwise.
  */
-typedef struct AVDownmixInfo {
+struct AVDownmixInfo {
     /**
      * Type of downmix preferred by the mastering engineer.
      */
@@ -90,7 +91,7 @@ typedef struct AVDownmixInfo {
      * mixed into L/R channels during downmixing.
      */
     double lfe_mix_level;
-} AVDownmixInfo;
+};
 
 /**
  * Get a frame's AV_FRAME_DATA_DOWNMIX_INFO side data for editing.

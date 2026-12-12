@@ -37,11 +37,13 @@ struct arm_interp {
 	uint32_t heap_top;       /* bump pointer in the heap region */
 	uint32_t r[16];          /* r0..r12, sp, lr, pc */
 	uint32_t cpsr;           /* N Z C V in bits 31..28 */
+	uint32_t fpscr;          /* VFP N Z C V in bits 31..28 */
 	uint64_t d[32];          /* the NEON/FP d registers (q = pairs) */
 	uint32_t *regs;          /* scratch: the caller's stack region */
 	uint32_t ret_sentinel;
 	uint32_t it_cond, it_mask; /* the Thumb IT block state */
 	int running;
+	int call_depth;            /* host external handlers may re-enter */
 };
 
 /* ---- the ARM address space: images, a heap, and a stack -------------- */
@@ -53,9 +55,10 @@ static void ai_ring_dump(arm_interp_t *ai);
 static uint32_t g_ring_pc[AI_RING], g_ring_w[AI_RING];
 static int g_ring_i;
 
-/* The stack: a fixed window above the bias-0 image. The obfuscated code
- * uses sp-relative addressing only. */
-#define AI_STACK_BASE 0x7ff00000u
+/* The stack sits between the heap and SSC. Besides providing normal
+ * sp-relative frames, this preserves the ARM process's unsigned pointer
+ * ordering; the obfuscated dispatch compares stack and image addresses. */
+#define AI_STACK_BASE 0x0ff00000u
 #define AI_STACK_SIZE 0x00100000u
 
 static uint8_t *ai_ptr(arm_interp_t *ai, uint32_t addr, uint32_t len) {
@@ -124,6 +127,22 @@ static void ai_setnz(arm_interp_t *ai, uint32_t v) {
 		ai->cpsr |= 0x40000000u;
 }
 
+static void ai_set_add_flags(arm_interp_t *ai, uint32_t a, uint32_t b,
+			     uint32_t res) {
+	ai_setnz(ai, res);
+	ai->cpsr = (ai->cpsr & ~(3u << 28)) |
+		   ((res < a) ? 1u : 0u) << 29 |
+		   (((~(a ^ b) & (a ^ res)) & 0x80000000u) ? 1u : 0u) << 28;
+}
+
+static void ai_set_sub_flags(arm_interp_t *ai, uint32_t a, uint32_t b,
+			     uint32_t res) {
+	ai_setnz(ai, res);
+	ai->cpsr = (ai->cpsr & ~(3u << 28)) |
+		   ((a >= b) ? 1u : 0u) << 29 |
+		   ((((a ^ b) & (a ^ res)) & 0x80000000u) ? 1u : 0u) << 28;
+}
+
 static int ai_cond(arm_interp_t *ai, uint32_t cond) {
 	uint32_t f = ai->cpsr >> 28;
 	int N = (f >> 3) & 1, Z = (f >> 2) & 1, C = (f >> 1) & 1, V = f & 1;
@@ -160,15 +179,24 @@ static uint32_t ai_shf(arm_interp_t *ai, uint32_t v, uint32_t type,
 	}
 	if (type == 1) { /* LSR */
 		if (amt == 0) { if (carry) *carry = (v >> 31) & 1; return 0; }
+		if (amt >= 32) {
+			if (carry) *carry = amt == 32 ? (v >> 31) & 1 : 0;
+			return 0;
+		}
 		if (carry) *carry = (v >> (amt - 1)) & 1;
-		return amt >= 32 ? 0 : v >> amt;
+		return v >> amt;
 	}
 	if (type == 2) { /* ASR */
-		if (amt == 0) { if (carry) *carry = (v >> 31) & 1; return v; }
+		if (amt == 0) {
+			if (carry) *carry = (v >> 31) & 1;
+			return (v & 0x80000000u) ? 0xffffffffu : 0;
+		}
+		if (amt >= 32) {
+			if (carry) *carry = (v >> 31) & 1;
+			return (v & 0x80000000u) ? 0xffffffffu : 0;
+		}
 		if (carry) *carry = (v >> (amt - 1)) & 1;
-		return amt >= 32
-			   ? ((v & 0x80000000u) ? 0xffffffffu : 0)
-			   : (uint32_t)((int32_t)v >> amt);
+		return (uint32_t)((int32_t)v >> amt);
 	}
 	/* ROR / RRX */
 	if (amt == 0) { /* RRX */
@@ -193,6 +221,31 @@ static uint32_t ai_ror_imm(arm_interp_t *ai, uint32_t imm12, int *carry) {
 /* NEON helpers: the executed subset operates on q/d registers as bytes. */
 static uint8_t *ai_dreg(arm_interp_t *ai, int d) {
 	return (uint8_t *)&ai->d[d & 31];
+}
+
+static uint32_t ai_sget(arm_interp_t *ai, uint32_t s) {
+	unsigned shift = (s & 1) * 32;
+	return (uint32_t)(ai->d[(s >> 1) & 31] >> shift);
+}
+
+static void ai_sset(arm_interp_t *ai, uint32_t s, uint32_t v) {
+	unsigned shift = (s & 1) * 32;
+	uint64_t mask = (uint64_t)0xffffffffu << shift;
+	ai->d[(s >> 1) & 31] = (ai->d[(s >> 1) & 31] & ~mask) |
+			       ((uint64_t)v << shift);
+}
+
+static float ai_sfloat(arm_interp_t *ai, uint32_t s) {
+	uint32_t v = ai_sget(ai, s);
+	float f;
+	memcpy(&f, &v, sizeof(f));
+	return f;
+}
+
+static void ai_sset_float(arm_interp_t *ai, uint32_t s, float f) {
+	uint32_t v;
+	memcpy(&v, &f, sizeof(v));
+	ai_sset(ai, s, v);
 }
 
 static void ai_ring_dump(arm_interp_t *ai) {
@@ -257,22 +310,22 @@ static void ai_thumb_undef(arm_interp_t *ai, uint32_t pc, uint16_t hw1,
 
 static uint32_t g_watch_pc;
 static int g_watch_init;
+static int g_watch_hits;
 
 static void ai_step_thumb(arm_interp_t *ai) {
 	uint32_t pc0 = ai->r[15] & ~1u; /* the Thumb pc: current + 4 base */
 	uint16_t hw = ai_ldh(ai, pc0);
 	if (!ai->running)
 		return;
-	if (pc0 >= 0x100fa114 && pc0 <= 0x100fa124)
-		fprintf(stderr, "T pc=%08x hw=%04x r0=%08x r7=%08x r15=%08x\n",
-				pc0, hw, ai->r[0], ai->r[7], ai->r[15]);
 	if (!g_watch_init) {
 		g_watch_init = 1;
 		const char *e = getenv("AI_WATCH_PC");
 		if (e)
 			g_watch_pc = (uint32_t)strtoul(e, NULL, 16);
 	}
-	if (g_watch_pc && (pc0 == g_watch_pc || (pc0 | 1u) == g_watch_pc)) {
+	if (g_watch_pc && (pc0 == g_watch_pc || (pc0 | 1u) == g_watch_pc) &&
+	    g_watch_hits < 8) {
+		g_watch_hits++;
 		fprintf(stderr,
 			"TWATCH pc=%08x: r0=%08x r1=%08x r2=%08x r3=%08x "
 			"r4=%08x r5=%08x r7=%08x r8=%08x r9=%08x sp=%08x lr=%08x "
@@ -286,6 +339,8 @@ static void ai_step_thumb(arm_interp_t *ai) {
 			arm_interp_read(ai, ai->r[0] + (uint32_t)k * 4, &v, 4);
 			fprintf(stderr, "  [r0+%02x] = %08x\n", k * 4, v);
 		}
+		if (g_watch_hits == 1 && getenv("AI_WATCH_RING"))
+			ai_ring_dump(ai);
 	}
 	g_ring_pc[g_ring_i] = pc0;
 	g_ring_w[g_ring_i] = hw;
@@ -295,12 +350,26 @@ static void ai_step_thumb(arm_interp_t *ai) {
 			       ? 4 : 2); /* 32-bit T2 instructions */
 	uint32_t nextpc = next;
 
-	/* the IT condition for this instruction */
+	/* The IT mask's low set bit is its end marker. Above that bit are
+	 * the condition-bit-0 values for instructions 2..4. Keep an
+	 * instruction index in it_cond[7:4]; the first instruction always
+	 * uses firstcond, including when the mask's top bit is set. */
 	uint32_t cond = 0xe;
+	int in_it = ai->it_mask != 0;
 	if (ai->it_mask) {
-		cond = ai->it_cond ^
-		       (((ai->it_mask >> 3) & 1) ? 0 : 1);
-		ai->it_mask = (ai->it_mask << 1) & 0xf;
+		uint32_t idx = ai->it_cond >> 4;
+		uint32_t first = ai->it_cond & 0xf;
+		uint32_t count = (ai->it_mask & 1) ? 4 :
+				 (ai->it_mask & 2) ? 3 :
+				 (ai->it_mask & 4) ? 2 : 1;
+		cond = idx ? (first & 0xe) |
+			     ((ai->it_mask >> (4 - idx)) & 1) : first;
+		if (idx + 1 == count) {
+			ai->it_cond = 0;
+			ai->it_mask = 0;
+		} else {
+			ai->it_cond += 0x10;
+		}
 	}
 	if (cond != 0xf && !ai_cond(ai, cond)) {
 		/* a conditional-fail still consumes 32-bit forms */
@@ -321,9 +390,21 @@ static void ai_step_thumb(arm_interp_t *ai) {
 		uint32_t rn = (w >> 16) & 0xf;
 		uint32_t rd = (w >> 8) & 0xf;
 		uint32_t rm = w & 0xf;
+		/* Memory barriers and CLREX have no ordering work to do in
+		 * this single-threaded interpreter, but must not enter the
+		 * wide conditional-branch decoder below. */
+		if (hw == 0xF3BF &&
+		    ((hw2 & 0xFFF0) == 0x8F20 ||
+		     (hw2 & 0xFFF0) == 0x8F40 ||
+		     (hw2 & 0xFFF0) == 0x8F50 ||
+		     (hw2 & 0xFFF0) == 0x8F60)) {
+			ai->r[15] = nextpc | 1u;
+			return;
+		}
 		/* the branch family: hw2 bits 15..14 = 11 (BL/BLX) or
 		 * 10 (B.W T3/T4); the DP/load-store use 00/01 */
-		if ((hw2 & 0xC000) == 0xC000) {
+		if ((hw & 0xF800) == 0xF000 &&
+		    (hw2 & 0xC000) == 0xC000) {
 			/* BL (bit 12 = 1, the Thumb target) / BLX (bit
 			 * 12 = 0, the ARM target) */
 			int32_t off = ((w >> 26) & 1) << 24;
@@ -332,14 +413,18 @@ static void ai_step_thumb(arm_interp_t *ai) {
 			off |= ((~((hw2 >> 11) & 1) ^ ((w >> 26) & 1)) & 1)
 				       << 22;
 			off |= (hw & 0x3ff) << 12;
-			off |= ((hw2 >> 1) & 0x7ff) << 1;
+			off |= (hw2 & 0x7ff) << 1;
 			if (off & 0x1000000)
 				off -= 0x2000000;
 			ai->r[14] = nextpc | 1u;
-			ai->r[15] = (pc0 + off) | ((hw2 & 0x1000) ? 1u : 0u);
+			uint32_t base = pc0 + 4;
+			if (!(hw2 & 0x1000))
+				base &= ~3u; /* BLX immediate uses Align(PC, 4) */
+			ai->r[15] = (base + off) | ((hw2 & 0x1000) ? 1u : 0u);
 			return;
 		}
-		if ((hw2 & 0xC000) == 0x8000) {
+		if ((hw & 0xF800) == 0xF000 &&
+		    (hw2 & 0xC000) == 0x8000) {
 			if (hw2 & 0x1000) {
 				/* B.W (T4) */
 				int32_t off = ((w >> 26) & 1) << 24;
@@ -353,23 +438,55 @@ static void ai_step_thumb(arm_interp_t *ai) {
 				off |= (hw2 & 0x7ff) << 1;
 				if (off & 0x1000000)
 					off -= 0x2000000;
-				ai->r[15] = (pc0 + off) | 1u;
+				ai->r[15] = (pc0 + 4 + off) | 1u;
 				return;
 			}
-			/* B<cc>.W (T3) */
+			/* B<cc>.W (T3); AL/NV encodings belong to other
+			 * system instructions, not this branch form. */
 			uint32_t c = (hw >> 6) & 0xf;
+			if (c >= 0xe) {
+				ai_thumb_undef(ai, pc0, hw, hw2);
+				return;
+			}
 			int32_t off = ((w >> 26) & 1) << 20;
-			off |= ((~((hw2 >> 13) & 1) ^ ((w >> 26) & 1)) & 1)
-				       << 19;
-			off |= ((~((hw2 >> 11) & 1) ^ ((w >> 26) & 1)) & 1)
-				       << 18;
+			/* T3 uses J1/J2 directly; the NOT(J^S) transform
+			 * belongs to the T4/BL encodings above. */
+			off |= ((hw2 >> 13) & 1) << 19;
+			off |= ((hw2 >> 11) & 1) << 18;
 			off |= (hw & 0x3f) << 12;
 			off |= (hw2 & 0x7ff) << 1;
 			if (off & 0x100000)
 				off -= 0x200000;
 			if (ai_cond(ai, c)) {
-				ai->r[15] = (pc0 + off) | 1u;
+				ai->r[15] = (pc0 + 4 + off) | 1u;
 				return;
+			}
+			ai->r[15] = nextpc | 1u;
+			return;
+		}
+		/* VLD1/VST1.64, one or two consecutive D registers, no
+		 * writeback. This is the block-copy form used by libc++. */
+		if ((hw & 0xFF80) == 0xF900 && (hw2 & 0xf) == 0xf) {
+			uint32_t L = (hw >> 5) & 1;
+			uint32_t vd = ((hw >> 2) & 0x10) | ((hw2 >> 12) & 0xf);
+			uint32_t type = (hw2 >> 8) & 0xf;
+			uint32_t count = type == 7 ? 1 : type == 0xa ? 2 : 0;
+			if (!count) {
+				ai_thumb_undef(ai, pc0, hw, hw2);
+				return;
+			}
+			uint32_t addr = ai->r[rn];
+			for (uint32_t k = 0; k < count; k++) {
+				uint8_t *p = ai_mem(ai, addr, 8);
+				if (!p) {
+					ai->running = 0;
+					return;
+				}
+				if (L)
+					memcpy(ai_dreg(ai, vd + k), p, 8);
+				else
+					memcpy(p, ai_dreg(ai, vd + k), 8);
+				addr += 8;
 			}
 			ai->r[15] = nextpc | 1u;
 			return;
@@ -404,6 +521,25 @@ static void ai_step_thumb(arm_interp_t *ai) {
 				ai->r[15] = nextpc | 1u;
 			return;
 		}
+		/* LDREX / STREX word. Calls are single-threaded, so the
+		 * exclusive monitor always succeeds; keep the shared-memory
+		 * read/modify/write sequence and return a zero STREX status. */
+		if ((hw & 0xFFF0) == 0xE850 && (hw2 & 0x0F00) == 0x0F00) {
+			uint32_t rt = (hw2 >> 12) & 0xf;
+			uint32_t addr = ai->r[rn] + (hw2 & 0xff) * 4;
+			ai->r[rt] = ai_ld(ai, addr);
+			ai->r[15] = nextpc | 1u;
+			return;
+		}
+		if ((hw & 0xFFF0) == 0xE840 && !(hw2 & 0x00F0)) {
+			uint32_t rt = (hw2 >> 12) & 0xf;
+			uint32_t status = (hw2 >> 8) & 0xf;
+			uint32_t addr = ai->r[rn] + (hw2 & 0xff) * 4;
+			ai_st(ai, addr, ai->r[rt]);
+			ai->r[status] = 0;
+			ai->r[15] = nextpc | 1u;
+			return;
+		}
 		/* LDRD / STRD (T1) */
 		if ((hw & 0xFE40) == 0xE840) {
 			uint32_t P = (hw >> 8) & 1, U = (hw >> 7) & 1;
@@ -428,35 +564,33 @@ static void ai_step_thumb(arm_interp_t *ai) {
 			ai->r[15] = nextpc | 1u;
 			return;
 		}
-		/* load/store single (T2/T3): 0xf8xx */
-		if ((hw & 0xFFF0) == 0xF890 || (hw & 0xFFF0) == 0xF8D0 ||
-		    (hw & 0xFFF0) == 0xF810 || (hw & 0xFFF0) == 0xF850 ||
-		    (hw & 0xFFF0) == 0xF800 || (hw & 0xFFF0) == 0xF840 ||
-		    (hw & 0xFFF0) == 0xF8A0 || (hw & 0xFFF0) == 0xF8C0 ||
-		    (hw & 0xFFF0) == 0xF820 || (hw & 0xFFF0) == 0xF860) {
-			uint32_t size = 4, sgn = 0;
+		/* Load/store single: immediate T3/T4 and register T2.
+		 * Bits 6..5 select byte/halfword/word, bit 4 is L, and
+		 * bit 8 selects the signed-load forms. */
+		if ((hw & 0xFE00) == 0xF800 && ((hw >> 5) & 3) != 3) {
+			uint32_t rt = (hw2 >> 12) & 0xf;
+			uint32_t size = 1u << ((hw >> 5) & 3);
 			uint32_t L = (hw >> 4) & 1;
-			/* bits 5..4 of hw1 + the encoding nuance: use the
-			 * standard table via (hw>>4)&1 and bits 6/5 */
-			uint32_t tt = (hw >> 4) & 3;
-			if (tt == 1)
-				size = 1; /* B */
-			if (tt == 2)
-				size = 2; /* H */
-			if ((hw & 0xF0) == 0xF0 || (hw & 0xF0) == 0xD0)
-				sgn = 1; /* SB/SH */
-			uint32_t P = (hw2 >> 10) & 1, U = (hw2 >> 9) & 1;
-			uint32_t Wb = (hw2 >> 8) & 1;
-			uint32_t off;
-			if (P && !(hw2 & 0x800)) { /* T3: imm12 */
+			uint32_t sgn = L && ((hw >> 8) & 1);
+			uint32_t P, U, Wb, off;
+			if (hw & 0x80) { /* immediate T3: imm12 */
+				P = 1;
+				U = 1;
+				Wb = 0;
 				off = hw2 & 0xfff;
-			} else { /* T1/T2: Rn, Rm, shift */
-				uint32_t sh = (hw2 >> 4) & 3;
-				off = ai_shf(ai, ai->r[rm], sh,
-					     (hw2 >> 6) & 0x1f, 0);
+			} else if (!(hw2 & 0x0fc0)) { /* register T2 */
+				P = 1;
+				U = 1;
+				Wb = 0;
+				off = ai->r[rm] << ((hw2 >> 4) & 3);
+			} else { /* immediate T4: pre/post-indexed imm8 */
+				P = (hw2 >> 10) & 1;
+				U = (hw2 >> 9) & 1;
+				Wb = (hw2 >> 8) & 1;
+				off = hw2 & 0xff;
 			}
-			uint32_t addr = ai->r[rn] +
-					(P ? (U ? off : -off) : 0);
+			uint32_t rnv = rn == 15 ? ((pc0 + 4) & ~3u) : ai->r[rn];
+			uint32_t addr = P ? rnv + (U ? off : -off) : rnv;
 			if (L) {
 				uint32_t v;
 				if (size == 4)
@@ -467,20 +601,16 @@ static void ai_step_thumb(arm_interp_t *ai) {
 						ai->running = 0;
 						return;
 					}
-					v = sgn ? (uint32_t)(int32_t)
-							  (int8_t)*q
-						: *q;
+					v = sgn ? (uint32_t)(int32_t)(int8_t)*q : *q;
 				} else {
 					uint16_t h = ai_ldh(ai, addr);
 					if (!ai->running)
 						return;
-					v = sgn ? (uint32_t)(int32_t)
-						  (int16_t)h
-						: h;
+					v = sgn ? (uint32_t)(int32_t)(int16_t)h : h;
 				}
-				ai->r[rd] = v; /* pc keeps bit 0 */
+				ai->r[rt] = v; /* a PC load keeps its target state */
 			} else {
-				uint32_t v = ai->r[rd];
+				uint32_t v = ai->r[rt];
 				if (size == 4)
 					ai_st(ai, addr, v);
 				else if (size == 1) {
@@ -501,10 +631,102 @@ static void ai_step_thumb(arm_interp_t *ai) {
 				}
 			}
 			if (Wb && rn != 15)
-				ai->r[rn] = P ? ai->r[rn] +
-							(U ? off : -off)
-					      : ai->r[rn] +
-							(U ? off : -off);
+				ai->r[rn] = rnv + (U ? off : -off);
+			if (!(L && rt == 15))
+				ai->r[15] = nextpc | 1u;
+			return;
+		}
+		/* VFP status transfer and the single-precision core/memory
+		 * moves used by the media formatting paths. */
+		if (hw == 0xEEF1 && hw2 == 0xFA10) { /* VMRS APSR, FPSCR */
+			ai->cpsr = (ai->cpsr & 0x0fffffffu) |
+				   (ai->fpscr & 0xf0000000u);
+			ai->r[15] = nextpc | 1u;
+			return;
+		}
+		if ((hw & 0xFFE0) == 0xEE00 && (hw2 & 0x007F) == 0x0010) {
+			uint32_t s = ((hw & 0xf) << 1) | ((hw2 >> 7) & 1);
+			uint32_t rt = (hw2 >> 12) & 0xf;
+			if ((hw >> 4) & 1)
+				ai->r[rt] = ai_sget(ai, s);
+			else
+				ai_sset(ai, s, ai->r[rt]);
+			ai->r[15] = nextpc | 1u;
+			return;
+		}
+		if ((hw & 0xFF20) == 0xED00) { /* VLDR/VSTR single */
+			uint32_t s = ((hw2 >> 11) & 0x1e) | ((hw >> 6) & 1);
+			uint32_t off = (hw2 & 0xff) * 4;
+			uint32_t addr = ai->r[rn] + (((hw >> 7) & 1) ? off : -off);
+			if ((hw >> 4) & 1)
+				ai_sset(ai, s, ai_ld(ai, addr));
+			else
+				ai_st(ai, addr, ai_sget(ai, s));
+			ai->r[15] = nextpc | 1u;
+			return;
+		}
+		if ((hw & 0xFF08) == 0xEE08) { /* VCVT integer <-> float */
+			uint32_t vd = ((hw2 >> 11) & 0x1e) | ((hw >> 6) & 1);
+			uint32_t vm = ((hw2 & 0xf) << 1) | ((hw2 >> 5) & 1);
+			if (hw & 0x4) {
+				float f = ai_sfloat(ai, vm);
+				uint32_t v = (hw & 1) ? (uint32_t)(int32_t)f :
+						       (uint32_t)f;
+				ai_sset(ai, vd, v);
+			} else {
+				float f = (hw2 & 0x40) ?
+					(float)(int32_t)ai_sget(ai, vm) :
+					(float)ai_sget(ai, vm);
+				ai_sset_float(ai, vd, f);
+			}
+			ai->r[15] = nextpc | 1u;
+			return;
+		}
+		if (((hw & 0xFFF0) == 0xEE20 || (hw & 0xFFF0) == 0xEE80) &&
+		    !(hw2 & 0x00F0)) { /* VMUL/VDIV f32 */
+			uint32_t vd = ((hw2 >> 11) & 0x1e) | ((hw >> 6) & 1);
+			uint32_t vn = (hw & 0xf) << 1;
+			uint32_t vm = ((hw2 & 0xf) << 1) | ((hw2 >> 5) & 1);
+			float a = ai_sfloat(ai, vn), b = ai_sfloat(ai, vm);
+			ai_sset_float(ai, vd, (hw & 0xFFF0) == 0xEE20 ? a * b : a / b);
+			ai->r[15] = nextpc | 1u;
+			return;
+		}
+		if ((hw & 0xFFF0) == 0xEEB0 && (hw2 & 0x00F0) == 0x00C0) {
+			uint32_t vd = ((hw2 >> 11) & 0x1e) | ((hw >> 6) & 1);
+			uint32_t vm = ((hw2 & 0xf) << 1) | ((hw2 >> 5) & 1);
+			float a = ai_sfloat(ai, vd), b = ai_sfloat(ai, vm);
+			uint32_t flags;
+			if (a != a || b != b)
+				flags = (1u << 29) | (1u << 28); /* unordered */
+			else
+				flags = (a < b ? 1u << 31 : 0) |
+					(a == b ? 1u << 30 : 0) |
+					(a >= b ? 1u << 29 : 0);
+			ai->fpscr = flags;
+			ai->r[15] = nextpc | 1u;
+			return;
+		}
+		/* VMOV immediate zero to a D or Q register. */
+		if ((hw & 0xFFBF) == 0xEF80 && (hw2 & 0x0FBF) == 0x0010) {
+			uint32_t vd = ((hw >> 2) & 0x10) | ((hw2 >> 12) & 0xf);
+			uint32_t q = (hw2 >> 6) & 1;
+			ai->d[vd & 31] = 0;
+			if (q)
+				ai->d[(vd + 1) & 31] = 0;
+			ai->r[15] = nextpc | 1u;
+			return;
+		}
+		/* CLZ (T1): count leading zero bits, with a defined zero input. */
+		if ((hw & 0xFFF0) == 0xFAB0 && (hw2 & 0xF0F0) == 0xF080) {
+			uint32_t v = ai->r[rm];
+			ai->r[rd] = v ? (uint32_t)__builtin_clz(v) : 32;
+			ai->r[15] = nextpc | 1u;
+			return;
+		}
+		/* MUL.W: low 32 bits of Rn * Rm. */
+		if ((hw & 0xFFF0) == 0xFB00 && (hw2 & 0xF0F0) == 0xF000) {
+			ai->r[rd] = ai->r[rn] * ai->r[rm];
 			ai->r[15] = nextpc | 1u;
 			return;
 		}
@@ -526,11 +748,31 @@ static void ai_step_thumb(arm_interp_t *ai) {
 			case 2: res = a | b; break;      /* ORR */
 			case 3: res = a | ~b; break;     /* ORN */
 			case 4: res = a ^ b; break;      /* EOR */
-			case 8: res = a + b; break;      /* ADD */
-			case 9: res = a + b + (uint32_t)carry; break; /* ADC */
-			case 11: res = a - b - (1 - (uint32_t)carry); break; /* SBC */
-			case 13: res = a - b; break;     /* SUB */
-			case 14: res = a + ~b + 1; break; /* RSB */
+			case 8: /* ADD / CMN */
+				res = a + b;
+				if (rd == 15 || S)
+					ai_set_add_flags(ai, a, b, res);
+				break;
+			case 9: /* ADC */
+				res = a + b + (uint32_t)carry;
+				if (S)
+					ai_set_add_flags(ai, a, b, res);
+				break;
+			case 11: /* SBC */
+				res = a - b - (1 - (uint32_t)carry);
+				if (S)
+					ai_set_sub_flags(ai, a, b, res);
+				break;
+			case 13: /* SUB / CMP */
+				res = a - b;
+				if (rd == 15 || S)
+					ai_set_sub_flags(ai, a, b, res);
+				break;
+			case 14: /* RSB */
+				res = b - a;
+				if (S)
+					ai_set_sub_flags(ai, b, a, res);
+				break;
 			default:
 				ai_thumb_undef(ai, pc0, hw, hw2);
 				return;
@@ -544,8 +786,10 @@ static void ai_step_thumb(arm_interp_t *ai) {
 		/* MOVW / MOVT (T2): hw1 = 11110 i 0 11 00 Rd */
 		if ((hw & 0xFBF0) == 0xF240 || (hw & 0xFBF0) == 0xF2C0) {
 			uint32_t rdt = (hw2 >> 8) & 0xf;
-			uint32_t imm16 = (((hw >> 0) & 0xf) << 12) |
-					 (hw2 & 0xfff);
+			uint32_t imm16 = ((hw & 0xf) << 12) |
+					 (((hw >> 10) & 1) << 11) |
+					 (((hw2 >> 12) & 7) << 8) |
+					 (hw2 & 0xff);
 			if ((hw & 0xFBF0) == 0xF240)
 				ai->r[rdt] = imm16;
 			else
@@ -566,9 +810,16 @@ static void ai_step_thumb(arm_interp_t *ai) {
 			uint32_t imm12 = (i << 11) | (imm3 << 8) | imm8;
 			uint32_t b;
 			if ((imm12 >> 10) == 0) {
-				uint32_t t = ((imm12 >> 8) & 3);
-				b = ((imm12 & 0xff) | (t ? 0x100 : 0)) >>
-				    (t ? (8 - t) : 0);
+				uint32_t t = (imm12 >> 8) & 3;
+				switch (t) {
+				case 0: b = imm8; break;
+				case 1: b = (imm8 << 16) | imm8; break;
+				case 2: b = (imm8 << 24) | (imm8 << 8); break;
+				default:
+					b = (imm8 << 24) | (imm8 << 16) |
+					    (imm8 << 8) | imm8;
+					break;
+				}
 			} else {
 				uint32_t rot = (imm12 >> 7) & 0x1f;
 				uint32_t v = (imm12 & 0x7f) | 0x80;
@@ -579,7 +830,8 @@ static void ai_step_thumb(arm_interp_t *ai) {
 			}
 			uint32_t op = ((hw >> 5) & 0xf);
 			uint32_t S = (hw >> 4) & 1;
-			uint32_t a = rn == 15 ? pc0 + 4 : ai->r[rn];
+			/* ORR with Rn=1111 is MOV.W: there is no PC operand. */
+			uint32_t a = rn == 15 ? (op == 2 ? 0 : pc0 + 4) : ai->r[rn];
 			uint32_t res = 0;
 			switch (op) {
 			case 0:                          /* AND / TST */
@@ -603,25 +855,37 @@ static void ai_step_thumb(arm_interp_t *ai) {
 				break;
 			case 8:                          /* ADD / CMN */
 				res = a + b;
+				if (rd == 15 || S)
+					ai_set_add_flags(ai, a, b, res);
 				if (rd == 15) {
-					ai_setnz(ai, res);
 					ai->r[15] = nextpc | 1u;
 					return;
 				}
 				break;
-			case 9: res = a + b + (uint32_t)carry; break; /* ADC */
-			case 11: res = a - b - (1 - (uint32_t)carry); break; /* SBC */
+			case 9: /* ADC */
+				res = a + b + (uint32_t)carry;
+				if (S)
+					ai_set_add_flags(ai, a, b, res);
+				break;
+			case 11: /* SBC */
+				res = a - b - (1 - (uint32_t)carry);
+				if (S)
+					ai_set_sub_flags(ai, a, b, res);
+				break;
 			case 13:                         /* SUB / CMP */
 				res = a - b;
+				if (rd == 15 || S)
+					ai_set_sub_flags(ai, a, b, res);
 				if (rd == 15) {
-					ai_setnz(ai, res);
-					ai->cpsr = (ai->cpsr & ~(1u << 29)) |
-						   (a >= b ? 1u : 0u) << 29;
 					ai->r[15] = nextpc | 1u;
 					return;
 				}
 				break;
-			case 14: res = a + ~b + 1; break; /* RSB */
+			case 14: /* RSB */
+				res = b - a;
+				if (S)
+					ai_set_sub_flags(ai, b, a, res);
+				break;
 			case 15: res = ~b; break;        /* MVN */
 			default:
 				ai_thumb_undef(ai, pc0, hw, hw2);
@@ -640,7 +904,7 @@ static void ai_step_thumb(arm_interp_t *ai) {
 	/* ---- 16-bit ---- */
 	switch (hw >> 12) {
 	case 0x0: case 0x1: { /* shifts and add/sub */
-		if ((hw & 0x1800) == 0x0000) { /* LSL/LSR/ASR imm */
+		if ((hw & 0x1800) != 0x1800) { /* LSL/LSR/ASR imm */
 			uint32_t op = (hw >> 11) & 3;
 			uint32_t rd = hw & 7, rm = (hw >> 3) & 7;
 			uint32_t imm = (hw >> 6) & 0x1f;
@@ -648,7 +912,8 @@ static void ai_step_thumb(arm_interp_t *ai) {
 			uint32_t res = ai_shf(ai, ai->r[rm], op,
 					      imm ? imm : (op == 0 ? 0 : 32),
 					      &carry);
-			ai_setnzcv(ai, res, carry, 0);
+			if (!in_it)
+				ai_setnzcv(ai, res, carry, 0);
 			ai->r[rd] = res;
 		} else { /* ADD/SUB reg or imm3 */
 			uint32_t sub = (hw >> 9) & 1;
@@ -657,41 +922,39 @@ static void ai_step_thumb(arm_interp_t *ai) {
 			uint32_t b = immf ? ((hw >> 6) & 7) : ai->r[(hw >> 6) & 7];
 			uint32_t a = ai->r[rn];
 			uint32_t res = sub ? a - b : a + b;
-			ai_setnz(ai, res);
-			ai->cpsr = (ai->cpsr & ~(1u << 29)) |
-				   ((sub ? a >= b : (a + b) < a) ? 1u : 0u)
-					   << 29;
+			if (!in_it) {
+				ai_setnz(ai, res);
+				ai->cpsr = (ai->cpsr & ~(1u << 29)) |
+					   ((sub ? a >= b : (a + b) < a) ? 1u : 0u)
+						   << 29;
+			}
 			ai->r[rd] = res;
 		}
 		break;
 	}
-	case 0x2: /* MOVS Rd, #imm8 */
-		ai->r[(hw >> 8) & 7] = hw & 0xff;
-		ai_setnz(ai, hw & 0xff);
-		break;
-	case 0x3: { /* CMP/add/sub imm8 */
+	case 0x2: case 0x3: { /* MOV/CMP/add/sub imm8 */
 		uint32_t op = (hw >> 11) & 3;
 		uint32_t rd = (hw >> 8) & 7;
 		uint32_t b = hw & 0xff;
-		if (op == 1) { /* CMP */
+		if (op == 0) { /* MOVS */
+			ai->r[rd] = b;
+			if (!in_it)
+				ai_setnz(ai, b);
+		} else if (op == 1) { /* CMP */
 			uint32_t a = ai->r[rd];
 			uint32_t res = a - b;
-			ai_setnz(ai, res);
-			ai->cpsr = (ai->cpsr & ~(1u << 29)) |
-				   (a >= b ? 1u : 0u) << 29;
+			ai_set_sub_flags(ai, a, b, res);
 		} else if (op == 2) { /* ADDS */
 			uint32_t a = ai->r[rd];
 			uint32_t res = a + b;
-			ai_setnz(ai, res);
-			ai->cpsr = (ai->cpsr & ~(1u << 29)) |
-				   (res < a ? 1u : 0u) << 29;
+			if (!in_it)
+				ai_set_add_flags(ai, a, b, res);
 			ai->r[rd] = res;
 		} else if (op == 3) { /* SUBS */
 			uint32_t a = ai->r[rd];
 			uint32_t res = a - b;
-			ai_setnz(ai, res);
-			ai->cpsr = (ai->cpsr & ~(1u << 29)) |
-				   (a >= b ? 1u : 0u) << 29;
+			if (!in_it)
+				ai_set_sub_flags(ai, a, b, res);
 			ai->r[rd] = res;
 		}
 		break;
@@ -707,16 +970,15 @@ static void ai_step_thumb(arm_interp_t *ai) {
 			int carry = (int)((ai->cpsr >> 29) & 1);
 			uint32_t a = ai->r[rd], b = ai->r[rm];
 			uint32_t res = 0;
-			if (pc0 == 0x100fa11e)
 			switch (op) {
 			case 0: res = a & b; break;
 			case 1: res = a ^ b; break;
 			case 2: res = ai_shf(ai, a, 0, b, &carry); break;
-			case 3: res = ai_shf(ai, a, 1, b, &carry); break;
-			case 4: res = ai_shf(ai, a, 2, b, &carry); break;
+			case 3: res = b ? ai_shf(ai, a, 1, b, &carry) : a; break;
+			case 4: res = b ? ai_shf(ai, a, 2, b, &carry) : a; break;
 			case 5: res = a + b + carry; break;
 			case 6: res = a - b - (1 - carry); break;
-			case 7: res = ai_shf(ai, a, 3, b, &carry); break;
+			case 7: res = b ? ai_shf(ai, a, 3, b, &carry) : a; break;
 			case 8: ai_setnz(ai, a & b); break;
 			case 9: res = b - a; break;
 			case 10: { /* CMP */
@@ -739,21 +1001,19 @@ static void ai_step_thumb(arm_interp_t *ai) {
 			case 15: res = ~b; break;
 			}
 			if (op != 8 && op != 10 && op != 11) {
-				if (op <= 7 || op >= 12)
+				if (!in_it && (op <= 7 || op >= 12))
 					ai_setnz(ai, res);
 				ai->r[rd] = res;
 			}
 			break;
 		}
-		if ((hw & 0x8700) == 0x4700) { /* BX/BLX reg */
+		if ((hw & 0xFF00) == 0x4700) { /* BX/BLX reg */
 			uint32_t target = ai->r[(hw >> 3) & 0xf];
-			if ((hw & 0x80) && !(hw & 0x40))
-				ai->r[14] = nextpc | 1u; /* BLX: the
-							  * return = Thumb */
+			if (hw & 0x80)
+				ai->r[14] = nextpc | 1u; /* BLX: return in Thumb */
 			ai->r[15] = target; /* bit 0 = the state */
 			return;
 		}
-		if (pc0 == 0x100fa11c)
 		/* LDR literal lives at 0100 1xxx (0x4800..0x4fff). The old
 		 * mask tested 0100 01xx -- the high-register ADD/CMP/MOV
 		 * space -- so `add r0, pc` was decoded as an LDR and the
@@ -776,7 +1036,6 @@ static void ai_step_thumb(arm_interp_t *ai) {
 			 * shifted GOT addresses by 2 and made them
 			 * unaligned, which read garbage pointers. */
 			uint32_t rmv = (rm == 15) ? (pc0 + 4) : ai->r[rm];
-			if (pc0 >= 0x8ba7c && pc0 <= 0x8ba84)
 			if (op == 0)
 				ai->r[rd] = ai->r[rd] + rmv;
 			else if (op == 1) { /* CMP */
@@ -968,11 +1227,11 @@ static void ai_step_thumb(arm_interp_t *ai) {
 	case 0xa: { /* ADR / ADD Rd, sp, imm */
 		uint32_t rd = (hw >> 8) & 7;
 		uint32_t off = (hw & 0xff) * 4;
-		ai->r[rd] = ((hw & 0x800) ? ai->r[13] : pc0 + 4) + off;
+		ai->r[rd] = ((hw & 0x800) ? ai->r[13] : ((pc0 + 4) & ~3u)) + off;
 		break;
 	}
 	case 0xb: { /* misc: extends, add/sub sp, cbz/cbnz, push/pop, it */
-		if ((hw & 0xF800) == 0xB000) { /* SXTH/SXTB/UXTH/UXTB */
+		if ((hw & 0xFF00) == 0xB200) { /* SXTH/SXTB/UXTH/UXTB */
 			uint32_t rd = hw & 7, rm = (hw >> 3) & 7;
 			uint32_t op = (hw >> 6) & 3;
 			uint32_t v = ai->r[rm] & 0xffff;
@@ -984,30 +1243,30 @@ static void ai_step_thumb(arm_interp_t *ai) {
 			}
 			break;
 		}
-		if ((hw & 0xFF00) == 0xB000) { /* ADD sp, imm7 */
+		if ((hw & 0xFF80) == 0xB000) { /* ADD sp, imm7 */
 			ai->r[13] += ((hw & 0x7f)) * 4;
 			break;
 		}
-		if ((hw & 0xFF00) == 0xB080) { /* SUB sp, imm7 */
+		if ((hw & 0xFF80) == 0xB080) { /* SUB sp, imm7 */
 			ai->r[13] -= ((hw & 0x7f)) * 4;
 			break;
 		}
-		if ((hw & 0xF500) == 0xB100) { /* CBZ */
+		if ((hw & 0xFD00) == 0xB100) { /* CBZ */
 			uint32_t rn = hw & 7;
 			uint32_t i = (hw >> 9) & 1;
 			uint32_t imm = ((i << 6) | ((hw >> 3) & 0x1f)) << 1;
 			if (ai->r[rn] == 0) {
-				ai->r[15] = ((pc0 + 4 + imm) & ~3u) | 1u;
+				ai->r[15] = (pc0 + 4 + imm) | 1u;
 				return;
 			}
 			break;
 		}
-		if ((hw & 0xF500) == 0xB900) { /* CBNZ */
+		if ((hw & 0xFD00) == 0xB900) { /* CBNZ */
 			uint32_t rn = hw & 7;
 			uint32_t i = (hw >> 9) & 1;
 			uint32_t imm = ((i << 6) | ((hw >> 3) & 0x1f)) << 1;
 			if (ai->r[rn] != 0) {
-				ai->r[15] = ((pc0 + 4 + imm) & ~3u) | 1u;
+				ai->r[15] = (pc0 + 4 + imm) | 1u;
 				return;
 			}
 			break;
@@ -1097,7 +1356,7 @@ static void ai_step_thumb(arm_interp_t *ai) {
 		if (off & 0x80)
 			off -= 0x100;
 		if (ai_cond(ai, c)) {
-			ai->r[15] = (pc0 + off * 2) | 1u;
+			ai->r[15] = (pc0 + 4 + off * 2) | 1u;
 			return;
 		}
 		break;
@@ -1107,7 +1366,7 @@ static void ai_step_thumb(arm_interp_t *ai) {
 			int32_t off = hw & 0x7ff;
 			if (off & 0x400)
 				off -= 0x800;
-			ai->r[15] = (pc0 + off * 2) | 1u;
+			ai->r[15] = (pc0 + 4 + off * 2) | 1u;
 			return;
 		}
 		ai_thumb_undef(ai, pc0, hw, 0);
@@ -1128,6 +1387,21 @@ static int g_pctrace = -1;
 
 static void ai_step(arm_interp_t *ai) {
 	uint32_t pc = ai->r[15];
+	if ((pc & ~1u) < 0x1000 && getenv("AI_LOWPC_LOG")) {
+		fprintf(stderr, "arminterp: low pc=%#x lr=%#x sp=%#x\n",
+			pc, ai->r[14], ai->r[13]);
+		ai_ring_dump(ai);
+		ai->running = 0;
+		return;
+	}
+	if (pc >= AI_HEAP_BASE && pc < AI_HEAP_BASE + AI_HEAP_SIZE &&
+	    getenv("AI_HEAPPC_LOG")) {
+		fprintf(stderr, "arminterp: heap pc=%#x lr=%#x sp=%#x\n",
+			pc, ai->r[14], ai->r[13]);
+		ai_ring_dump(ai);
+		ai->running = 0;
+		return;
+	}
 	if (pc & 1) {
 		ai->r[15] = pc & ~1u;
 		ai_step_thumb(ai);
@@ -1142,7 +1416,8 @@ static void ai_step(arm_interp_t *ai) {
 		if (e)
 			g_watch_pc = (uint32_t)strtoul(e, NULL, 16);
 	}
-	if (g_watch_pc && pc == g_watch_pc) {
+	if (g_watch_pc && pc == g_watch_pc && g_watch_hits < 8) {
+		g_watch_hits++;
 		fprintf(stderr,
 			"WATCH pc=%08x: r0=%08x r1=%08x r2=%08x r3=%08x "
 			"r4=%08x r5=%08x r7=%08x r9=%08x sp=%08x\n",
@@ -1153,6 +1428,8 @@ static void ai_step(arm_interp_t *ai) {
 			arm_interp_read(ai, ai->r[4] + (uint32_t)k * 4, &v, 4);
 			fprintf(stderr, "  [r4+%02x] = %08x\n", k * 4, v);
 		}
+		if (g_watch_hits == 1 && getenv("AI_WATCH_RING"))
+			ai_ring_dump(ai);
 	}
 	if (g_pctrace < 0)
 		g_pctrace = getenv("ARMINT_PCTRACE") ? 1 : 0;
@@ -1174,12 +1451,24 @@ static void ai_step(arm_interp_t *ai) {
 		ai->r[15] = pc + 4;
 		return;
 	}
+	/* ARM barriers and CLREX need no ordering work in this
+	 * single-threaded interpreter. In particular, DMB is not an
+	 * immediate load into the PC. */
+	if ((w & 0xFFFFFFF0) == 0xF57FF040 ||
+	    (w & 0xFFFFFFF0) == 0xF57FF050 ||
+	    (w & 0xFFFFFFF0) == 0xF57FF060 || w == 0xF57FF02F) {
+		ai->r[15] = pc + 4;
+		return;
+	}
 	uint32_t op = (w >> 20) & 0xff; /* bits 27..20 */
 	uint32_t rn = (w >> 16) & 0xf, rd = (w >> 12) & 0xf;
 	uint32_t rm = w & 0xf, rs = (w >> 8) & 0xf;
 	uint32_t S = (w >> 20) & 1;
 	int carry = (int)((ai->cpsr >> 29) & 1);
 	uint32_t next = pc + 4;
+	/* Unconditional SIMD shares opcode bits with scalar data processing. */
+	if ((w & 0xfe000000u) == 0xf2000000u)
+		goto neon_data;
 
 	/* ---- B / BL (immediate) ------------------------------------- */
 	if ((op & 0xE0) == 0xA0) {
@@ -1199,13 +1488,11 @@ static void ai_step(arm_interp_t *ai) {
 		uint32_t U = (w >> 23) & 1, Wb = (w >> 21) & 1;
 		uint32_t L = (w >> 20) & 1;
 		uint32_t list = w & 0xffff;
-		uint32_t addr = ai->r[rn];
-		uint32_t wb_base = ai->r[rn];
-		if (!U) { /* decrement before */
-			int cnt = __builtin_popcount(list);
-			addr -= cnt * 4;
-			wb_base = addr;
-		}
+		uint32_t P = (w >> 24) & 1;
+		uint32_t bytes = 4u * __builtin_popcount(list);
+		uint32_t base = ai->r[rn];
+		/* Registers transfer in ascending address order for IA/IB/DA/DB. */
+		uint32_t addr = U ? base + 4 * P : base - bytes + 4 * (1 - P);
 		for (int i = 0; i < 16; i++) {
 			if (!(list & (1u << i)))
 				continue;
@@ -1216,18 +1503,105 @@ static void ai_step(arm_interp_t *ai) {
 			addr += 4;
 		}
 		if (Wb && rn != 15)
-			ai->r[rn] = U ? ai->r[rn] + __builtin_popcount(list) * 4
-				      : wb_base;
+			ai->r[rn] = U ? base + bytes : base - bytes;
 		/* a pc in the list (pop {.., pc}) wins over the fallthrough */
 		if (!(list & 0x8000))
 			ai->r[15] = next;
+		return;
+	}
+	/* ARM LDREX/STREX word. Calls are single-threaded, so the
+	 * exclusive monitor always succeeds. */
+	if (op == 0x19 && (w & 0x0fff) == 0x0f9f) {
+		ai->r[rd] = ai_ld(ai, ai->r[rn]);
+		ai->r[15] = next;
+		return;
+	}
+	if (op == 0x18 && (w & 0x0ff0) == 0x0f90) {
+		ai_st(ai, ai->r[rn], ai->r[rm]);
+		ai->r[rd] = 0;
+		ai->r[15] = next;
+		return;
+	}
+	/* SMMUL/SMMULR: signed high word, with Rd in bits 19:16 and
+	 * bits 15:12 reserved. The R form rounds before the high-word take. */
+	if ((w & 0x0FF0F0D0) == 0x0750F010) {
+		uint32_t dst = (w >> 16) & 0xf;
+		int64_t prod = (int64_t)(int32_t)ai->r[rm] *
+			       (int64_t)(int32_t)ai->r[rs];
+		if (w & 0x20)
+			prod += 0x80000000LL;
+		ai->r[dst] = (uint32_t)((uint64_t)prod >> 32);
+		ai->r[15] = next;
+		return;
+	}
+	/* Sign/zero extension with an optional rotated source byte/halfword. */
+	if ((w & 0x0FFF00F0) == 0x06AF0070 ||
+	    (w & 0x0FFF00F0) == 0x06BF0070 ||
+	    (w & 0x0FFF00F0) == 0x06EF0070 ||
+	    (w & 0x0FFF00F0) == 0x06FF0070) {
+		uint32_t rot = ((w >> 10) & 3) * 8;
+		uint32_t v = ai->r[rm];
+		if (rot)
+			v = (v >> rot) | (v << (32 - rot));
+		switch ((w >> 20) & 0xf) {
+		case 0xa: /* SXTB */
+			ai->r[rd] = (uint32_t)(int32_t)(int8_t)v;
+			break;
+		case 0xb: /* SXTH */
+			ai->r[rd] = (uint32_t)(int32_t)(int16_t)v;
+			break;
+		case 0xe: /* UXTB */
+			ai->r[rd] = v & 0xff;
+			break;
+		default: /* UXTH */
+			ai->r[rd] = v & 0xffff;
+			break;
+		}
+		ai->r[15] = next;
+		return;
+	}
+	/* Bitfield operations share the load/store major opcode space and
+	 * must be recognized before the generic memory/media decoder. */
+	if ((w & 0x0FE00070) == 0x07E00050 ||
+	    (w & 0x0FE00070) == 0x07A00050) {
+		uint32_t lsb = (w >> 7) & 0x1f;
+		uint32_t width = ((w >> 16) & 0x1f) + 1;
+		/* SBFX/UBFX encode width-1 in bits 20:16, source in 3:0. */
+		uint32_t v = ai->r[rm] >> lsb;
+		if ((w & 0x0FE00070) == 0x07A00050) {
+			uint32_t sbits = 32 - width;
+			ai->r[rd] = (uint32_t)(((int32_t)(v << sbits)) >> sbits);
+		} else {
+			uint32_t mask = width == 32 ? 0xffffffffu :
+					(1u << width) - 1;
+			ai->r[rd] = v & mask;
+		}
+		ai->r[15] = next;
+		return;
+	}
+	if ((w & 0x0FE00070) == 0x07C00010) {
+		uint32_t msb = (w >> 16) & 0x1f;
+		uint32_t lsb = (w >> 7) & 0x1f;
+		uint32_t width = msb - lsb + 1;
+		if (msb < lsb) {
+			ai_undef_op(ai, w);
+			return;
+		}
+		uint32_t mask = width == 32 ? 0xffffffffu :
+				((1u << width) - 1) << lsb;
+		if (rm == 15) /* BFC */
+			ai->r[rd] &= ~mask;
+		else /* BFI: msb occupies bits 19..16; the source is Rm */
+			ai->r[rd] = (ai->r[rd] & ~mask) |
+				    ((ai->r[rm] << lsb) & mask);
+		ai->r[15] = next;
 		return;
 	}
 	/* ---- the 01 space: load/store (immediate + register offset) and
 	 * the media family. The split is bit 25: 0 = immediate offset
 	 * (the 010 space), 1 = register offset (the 011 space); bit 4
 	 * picks the media family only inside the 011 space. ---- */
-	if ((op & 0xC0) == 0x40) {
+	if ((op & 0xC0) == 0x40 && (w & 0xFF000000) != 0xF4000000) {
 		if (g_trace) fprintf(stderr, "   class: 011\n");
 		if (!(op & 0x20)) {
 			/* the 010 space: load/store immediate (word/byte);
@@ -1257,7 +1631,7 @@ static void ai_step(arm_interp_t *ai) {
 					ai_st(ai, addr, ai->r[rd]);
 				}
 			}
-			if (Wb && rn != 15)
+			if ((!P || Wb) && rn != 15)
 				ai->r[rn] = P ? addr
 					      : rnv + (U ? off : -off);
 			/* a pc load carries the target (the PLT jump) */
@@ -1293,7 +1667,7 @@ static void ai_step(arm_interp_t *ai) {
 					ai_st(ai, addr, ai->r[rd]);
 				}
 			}
-			if (Wb && rn != 15)
+			if ((!P || Wb) && rn != 15)
 				ai->r[rn] = P ? addr
 					      : rnv + (U ? off : -off);
 			ai->r[15] = next;
@@ -1387,14 +1761,13 @@ static void ai_step(arm_interp_t *ai) {
 	 *   classic multiplies    bits 7:4 = 1001, bit 24 = 0
 	 *   halfword multiplies   bit 24 = 1, bit 4 = 0,
 	 *                         bits 23..20 = 0000 (SMLAxy) / 0110 (SMULxy)
-	 *   halfword load/store   bit 24 = 1, bits 7:4 = 1SH1 (never on the
-	 *                         executed path; kept for completeness)
+	 *   extra load/store      bits 7:4 = 1SH1, SH != 0 (P may be zero)
 	 * everything else falls through to the DP space below. */
 	if ((op & 0xC0) == 0x00 && !(w & 0x02000000) && (w & 0x80)) {
 		int halfmul = !(w & 0x10) && (op & 0x18) == 0x10 &&
 			      ((op & 0x0f) == 0x0 || (op & 0x0f) == 0x6);
 		int classic = (w & 0x10) && !(w & 0x60) && !(op & 0x10);
-		int hword = (w & 0x10) && (w & 0x60) && (op & 0x10);
+		int hword = (w & 0x10) && (w & 0x60);
 		if (halfmul || classic || hword) {
 			if (g_trace)
 				fprintf(stderr, "   class: media-misc\n");
@@ -1409,9 +1782,20 @@ static void ai_step(arm_interp_t *ai) {
 				uint32_t off = (w & 0x00400000) ?
 					((w & 0xf) | ((w >> 4) & 0xf0)) :
 					ai->r[rm];
-				uint32_t addr = ai->r[rn] + (U ? off : -off);
+				uint32_t base = rn == 15 ? pc + 8 : ai->r[rn];
+				uint32_t adjusted = base + (U ? off : -off);
+				uint32_t addr = P ? adjusted : base;
 				uint8_t *p;
-				if (!L) {
+				if (!L && SH >= 2) {
+					if ((rd & 1) || rd >= 14) { ai->running = 0; return; }
+					if (SH == 2) { /* LDRD */
+						ai->r[rd] = ai_ld(ai, addr);
+						ai->r[rd + 1] = ai_ld(ai, addr + 4);
+					} else { /* STRD */
+						ai_st(ai, addr, ai->r[rd]);
+						ai_st(ai, addr + 4, ai->r[rd + 1]);
+					}
+				} else if (!L) {
 					p = ai_mem(ai, addr, 2);
 					if (!p) { ai->running = 0; return; }
 					p[0] = ai->r[rd] & 0xff;
@@ -1429,8 +1813,8 @@ static void ai_step(arm_interp_t *ai) {
 						(uint32_t)(int32_t)(int16_t)v :
 						v;
 				}
-				if (P && Wb && rn != 15)
-					ai->r[rn] = addr;
+				if ((!P || Wb) && rn != 15)
+					ai->r[rn] = adjusted;
 				ai->r[15] = next;
 				return;
 			}
@@ -1529,12 +1913,9 @@ static void ai_step(arm_interp_t *ai) {
 			return;
 		}
 		/* CLZ */
-		if ((w & 0x0F0000F0) == 0x01600010) {
+		if ((w & 0x0FFF0FF0) == 0x016F0F10) {
 			uint32_t v = ai->r[rm];
-			uint32_t n = 32;
-			while (n > 0 && !((v >> (n - 1)) & 1))
-				n--;
-			ai->r[rd] = 32 - n;
+			ai->r[rd] = v ? (uint32_t)__builtin_clz(v) : 32;
 			ai->r[15] = next;
 			return;
 		}
@@ -1565,7 +1946,11 @@ static void ai_step(arm_interp_t *ai) {
 				amt = ai->r[rs] & 0xff;
 			else
 				amt = (w >> 7) & 0x1f;
-			b = ai_shf(ai, ai->r[rm], shift_t, amt, &sh_carry);
+			uint32_t rmv = ai->r[rm] + (rm == 15 ? 8 : 0);
+			/* A register shift count of zero preserves the operand;
+			 * immediate zero selects LSR/ASR #32 or RRX in ai_shf. */
+			b = ((w & 0x10) && amt == 0) ? rmv :
+			    ai_shf(ai, rmv, shift_t, amt, &sh_carry);
 		}
 		if (g_trace)
 			fprintf(stderr, "   decode: opc=%u rd=%u rn=%u rm=%u rs=%u is_imm=%u shift_t=%u amt=%u a=%08x b=%08x\n",
@@ -1588,39 +1973,39 @@ static void ai_step(arm_interp_t *ai) {
 			ai->r[rd] = res; break;
 		case 2: res = a - b;
 			if (setflags) { ai_setnz(ai, res);
-				ai->cpsr = (ai->cpsr & ~(3u << 29)) |
+				ai->cpsr = (ai->cpsr & ~(3u << 28)) |
 					   ((a >= b) ? 1u : 0u) << 29 |
 					   ((((a ^ b) & (a ^ res)) &
-					     0x80000000u) ? 2u : 0u) << 29; }
+					     0x80000000u) ? 1u : 0u) << 28; }
 			ai->r[rd] = res; break;
 		case 3: res = b - a;
 			if (setflags) { ai_setnz(ai, res);
-				ai->cpsr = (ai->cpsr & ~(3u << 29)) |
+				ai->cpsr = (ai->cpsr & ~(3u << 28)) |
 					   ((b >= a) ? 1u : 0u) << 29 |
 					   ((((b ^ a) & (b ^ res)) &
-					     0x80000000u) ? 2u : 0u) << 29; }
+					     0x80000000u) ? 1u : 0u) << 28; }
 			ai->r[rd] = res; break;
 		case 4: res = a + b;
 			if (setflags) { ai_setnz(ai, res);
-				ai->cpsr = (ai->cpsr & ~(3u << 29)) |
+				ai->cpsr = (ai->cpsr & ~(3u << 28)) |
 					   ((res < a) ? 1u : 0u) << 29 |
 					   (((~(a ^ b) & (a ^ res)) &
-					     0x80000000u) ? 2u : 0u) << 29; }
+					     0x80000000u) ? 1u : 0u) << 28; }
 			ai->r[rd] = res; break;
 		case 5: res = a + b + (uint32_t)carry;
 			if (setflags) { ai_setnz(ai, res);
-				ai->cpsr = (ai->cpsr & ~(3u << 29)) |
+				ai->cpsr = (ai->cpsr & ~(3u << 28)) |
 					   ((res < a) ? 1u : 0u) << 29 |
 					   (((~(a ^ b) & (a ^ res)) &
-					     0x80000000u) ? 2u : 0u) << 29; }
+					     0x80000000u) ? 1u : 0u) << 28; }
 			ai->r[rd] = res; break;
 		case 6: { uint32_t sub = b + (uint32_t)(1 - carry);
 			res = a - sub;
 			if (setflags) { ai_setnz(ai, res);
-				ai->cpsr = (ai->cpsr & ~(3u << 29)) |
+				ai->cpsr = (ai->cpsr & ~(3u << 28)) |
 					   ((a >= sub) ? 1u : 0u) << 29 |
 					   ((((a ^ b) & (a ^ res)) &
-					     0x80000000u) ? 2u : 0u) << 29; }
+					     0x80000000u) ? 1u : 0u) << 28; }
 			ai->r[rd] = res; break; }
 		case 7: { uint32_t sub = a + (uint32_t)(1 - carry);
 			res = b - sub;
@@ -1631,16 +2016,16 @@ static void ai_step(arm_interp_t *ai) {
 			break;
 		case 9: res = a ^ b; ai_setnz(ai, res); break;
 		case 10: res = a - b; ai_setnz(ai, res);
-			ai->cpsr = (ai->cpsr & ~(3u << 29)) |
+			ai->cpsr = (ai->cpsr & ~(3u << 28)) |
 				   ((a >= b) ? 1u : 0u) << 29 |
 				   ((((a ^ b) & (a ^ res)) & 0x80000000u)
-					    ? 2u : 0u) << 29;
+					    ? 1u : 0u) << 28;
 			break;
 		case 11: res = a + b; ai_setnz(ai, res);
-			ai->cpsr = (ai->cpsr & ~(3u << 29)) |
+			ai->cpsr = (ai->cpsr & ~(3u << 28)) |
 				   ((res < a) ? 1u : 0u) << 29 |
 				   (((~(a ^ b) & (a ^ res)) & 0x80000000u)
-					    ? 2u : 0u) << 29;
+					    ? 1u : 0u) << 28;
 			break;
 		case 12: res = a | b; if (setflags) ai_setnz(ai, res);
 			ai->r[rd] = res; break;
@@ -1655,7 +2040,8 @@ static void ai_step(arm_interp_t *ai) {
 		case 15: res = ~b; if (setflags) ai_setnz(ai, res);
 			ai->r[rd] = res; break;
 		}
-		ai->r[15] = next;
+		if (rd != 15 || (opc >= 8 && opc <= 11))
+			ai->r[15] = next;
 		return;
 	}
 	/* ---- the NEON / VFP space ------------------------------------- */
@@ -1713,20 +2099,37 @@ static void ai_step(arm_interp_t *ai) {
 		ai_undef_op(ai, w);
 		return;
 	}
-	/* VLD1/VST1 (multiple) */
-	if ((w & 0xFF000000) == 0xF4000000 || (w & 0xFF000000) == 0xF4200000) {
-		uint32_t L = (w >> 20) & 1;
+	/* VLD1/VST1: one 32-bit lane, or multiple complete D registers. */
+	if ((w & 0xFF000000) == 0xF4000000) {
+		uint32_t L = (w >> 21) & 1;
 		uint32_t rd_v = ((w >> 18) & 0x10) | ((w >> 12) & 0xf);
 		uint32_t type = (w >> 8) & 0xf;
-		uint32_t nregs = 1;
+		uint32_t rm2 = w & 0xf;
+		uint32_t addr = ai->r[rn];
+		if (type == 8 && rm2 == 0xf) {
+			uint32_t lane = (w >> 7) & 1;
+			uint32_t v = L ? ai_ld(ai, addr) : ai_sget(ai, rd_v * 2 + lane);
+			if (L)
+				ai_sset(ai, rd_v * 2 + lane, v);
+			else
+				ai_st(ai, addr, v);
+			ai->r[15] = next;
+			return;
+		}
+		if (type == 0 || type == 4) {
+			ai_undef_op(ai, w); /* 8/16-bit lane forms not yet used */
+			return;
+		}
+		uint32_t nregs;
 		switch (type) {
 		case 0x2: nregs = 4; break;
-		case 0x4: nregs = 2; break;
-		case 0x8: nregs = 3; break;
-		case 0x0: nregs = 4; break;
-		default: nregs = 1; break;
+		case 0x6: nregs = 3; break;
+		case 0xa: nregs = 2; break;
+		case 0x7: nregs = 1; break;
+		default:
+			ai_undef_op(ai, w);
+			return;
 		}
-		uint32_t addr = ai->r[rn];
 		for (uint32_t k = 0; k < nregs; k++) {
 			uint8_t *dr = ai_dreg(ai, rd_v + k);
 			uint8_t *p = ai_mem(ai, addr, 8);
@@ -1737,39 +2140,95 @@ static void ai_step(arm_interp_t *ai) {
 				memcpy(p, dr, 8);
 			addr += 8;
 		}
-		if (w & 0x01000000) {
-			uint32_t rm2 = w & 0xf;
-			if (rm2 == 0xf)
-				ai->r[rn] += nregs * 8;
-			else
-				ai->r[rn] += (w & 0x20) ? ai->r[rm2]
-							: nregs * 8;
+		if (rm2 == 0xd)
+			ai->r[rn] += nregs * 8;
+		else if (rm2 != 0xf)
+			ai->r[rn] += ai->r[rm2];
+		ai->r[15] = next;
+		return;
+	}
+	/* VFP double immediate used by CF's wall-clock conversion. */
+	if (w == 0xEEB72B00) { /* VMOV.F64 d2, #1.0 */
+		double one = 1.0;
+		memcpy(&ai->d[2], &one, sizeof(one));
+		ai->r[15] = next;
+		return;
+	}
+	/* VCVT between integer S registers and double D registers. */
+	if ((w & 0x0FF00FF0) == 0x0EB00B40 ||
+	    (w & 0x0FF00FF0) == 0x0EB00BC0) {
+		uint32_t vd = ((w >> 18) & 0x10) | ((w >> 12) & 0xf);
+		uint32_t vm = (w & 0xf) * 2 + ((w >> 5) & 1);
+		if (w & 0x4) { /* double -> signed/unsigned integer */
+			double v;
+			uint32_t dreg = ((w >> 5) & 0x10) | (w & 0xf);
+			memcpy(&v, &ai->d[dreg & 31], sizeof(v));
+			ai_sset(ai, vd, (w & 1) ? (uint32_t)(int32_t)v : (uint32_t)v);
+		} else {
+			double v = (w & 0x40) ? (double)(int32_t)ai_sget(ai, vm) :
+						 (double)ai_sget(ai, vm);
+			memcpy(&ai->d[vd & 31], &v, sizeof(v));
 		}
 		ai->r[15] = next;
 		return;
 	}
-	/* VLDR/VSTR (single) */
-	if ((w & 0x0F000000) == 0x0C000000 && (w & 0x02000000) == 0) {
+	/* VMUL/VDIV double. */
+	if ((w & 0x0FF00FF0) == 0x0E200B00 ||
+	    (w & 0x0FF00FF0) == 0x0E800B00) {
+		uint32_t vd = ((w >> 18) & 0x10) | ((w >> 12) & 0xf);
+		uint32_t vn = ((w >> 7) & 0x10) | ((w >> 16) & 0xf);
+		uint32_t vm = ((w >> 5) & 0x10) | (w & 0xf);
+		double a, b, v;
+		memcpy(&a, &ai->d[vn & 31], sizeof(a));
+		memcpy(&b, &ai->d[vm & 31], sizeof(b));
+		v = (w & 0x0FF00FF0) == 0x0E200B00 ? a * b : a / b;
+		memcpy(&ai->d[vd & 31], &v, sizeof(v));
+		ai->r[15] = next;
+		return;
+	}
+	/* VLDR/VSTR single and double. */
+	if ((w & 0x0F000000) == 0x0D000000 && (w & 0x02000000) == 0 &&
+	    (((w >> 8) & 0xf) == 0xa || ((w >> 8) & 0xf) == 0xb)) {
 		uint32_t L = (w >> 20) & 1;
 		uint32_t Vd = ((w >> 22) & 0x10) | ((w >> 12) & 0xf);
 		uint32_t U = (w >> 23) & 1;
 		uint32_t imm8 = w & 0xff;
 		uint32_t addr = ai->r[rn] + (U ? imm8 * 4 : -imm8 * 4);
-		if (L) {
-			uint8_t *p = ai_mem(ai, addr, 4);
-			if (!p) { ai->running = 0; return; }
-			uint32_t v = p[0] | (p[1] << 8) | (p[2] << 16) |
-				     (p[3] << 24);
-			memcpy(&ai->d[Vd & 31], &v, 4);
+		uint32_t size = ((w >> 8) & 0xf) == 0xb ? 8 : 4;
+		uint8_t *p = ai_mem(ai, addr, size);
+		if (!p) { ai->running = 0; return; }
+		if (size == 8) {
+			if (L)
+				memcpy(&ai->d[Vd & 31], p, 8);
+			else
+				memcpy(p, &ai->d[Vd & 31], 8);
 		} else {
-			uint32_t v;
-			memcpy(&v, &ai->d[Vd & 31], 4);
-			ai_st(ai, addr, v);
+			uint32_t s = Vd * 2;
+			if (L)
+				ai_sset(ai, s, ai_ld(ai, addr));
+			else
+				ai_st(ai, addr, ai_sget(ai, s));
 		}
 		ai->r[15] = next;
 		return;
 	}
 	/* VMOV 2-core<->d, VMOV core<->scalar, VDUP */
+	if ((w & 0x0fd00f7f) == 0x0e800b10 ||
+	    (w & 0x0fc00f7f) == 0x0e000b10) {
+		uint32_t d = rn | ((w >> 3) & 16);
+		uint32_t lane = (w >> 21) & 1;
+		if (w & (1u << 23)) { /* VDUP.32 */
+			uint64_t pair = (uint64_t)ai->r[rd] * 0x100000001ULL;
+			ai->d[d] = pair;
+			if (lane) ai->d[d | 1] = pair;
+		} else if (w & (1u << 20)) {
+			ai->r[rd] = ai_sget(ai, 2 * d + lane);
+		} else {
+			ai_sset(ai, 2 * d + lane, ai->r[rd]);
+		}
+		ai->r[15] = next;
+		return;
+	}
 	if ((w & 0xFE000000) == 0xEC000000 ||
 	    (w & 0xFE000000) == 0xEE000000) {
 		uint32_t L = (w >> 20) & 1;
@@ -1795,21 +2254,26 @@ static void ai_step(arm_interp_t *ai) {
 			uint32_t opc1 = (w >> 21) & 7, opc2 = (w >> 5) & 3;
 			uint32_t off = ((opc1 & 1) << 2) | (opc2 & 3);
 			uint32_t isbyte = (w >> 16) & 1;
-			if (isbyte) {
+			if (opc1 & 1) { /* 32-bit lane at byte offset `off` */
+				uint32_t word;
+				if (L) {
+					memcpy(&word, ai_dreg(ai, Vd & 31) + off, 4);
+					ai->r[rt] = word;
+				} else {
+					memcpy(ai_dreg(ai, Vd & 31) + off, &ai->r[rt], 4);
+				}
+			} else if (isbyte) {
 				if (L)
-					ai->r[rt] =
-						ai_dreg(ai, Vd & 31)[off];
+					ai->r[rt] = ai_dreg(ai, Vd & 31)[off];
 				else
-					ai_dreg(ai, Vd & 31)[off] =
-						ai->r[rt] & 0xff;
+					ai_dreg(ai, Vd & 31)[off] = ai->r[rt] & 0xff;
 			} else {
 				uint32_t word;
-				memcpy(&word, ai_dreg(ai, Vd & 31), 4);
+				memcpy(&word, ai_dreg(ai, Vd & 31) + off, 4);
 				if (L)
 					ai->r[rt] = word;
 				else
-					memcpy(ai_dreg(ai, Vd & 31), &ai->r[rt],
-					       4);
+					memcpy(ai_dreg(ai, Vd & 31) + off, &ai->r[rt], 4);
 			}
 			ai->r[15] = next;
 			return;
@@ -1860,6 +2324,98 @@ static void ai_step(arm_interp_t *ai) {
 		ai->r[15] = next;
 		return;
 	}
+neon_data:
+	/* A32 SIMD: D/N/M extension bits are 22, 7 and 5. */
+	{
+		unsigned d = rd | ((w >> 18) & 16), n = rn | ((w >> 3) & 16);
+		unsigned m = rm | ((w >> 1) & 16), lanes = (w & 64) ? 4 : 2;
+		unsigned key = w & 0xffb00f10u, imm = (w >> 16) & 63;
+		/* Widen/narrow through a temporary: source and destination may overlap. */
+		if ((w & 0xff800fd0) == 0xf3800a10 && !(d & 1) &&
+		    (imm == 8 || imm == 16 || imm == 32)) {
+			unsigned width = imm / 8;
+			uint8_t tmp[16] = {0};
+			for (unsigned i = 0; i < 8; i += width)
+				memcpy(tmp + 2*i, ai_dreg(ai, m) + i, width);
+			memcpy(ai->d + d, tmp, sizeof(tmp));
+			ai->r[15] = next;
+			return;
+		}
+		if ((w & 0xffb30fd0) == 0xf3b20200 && !(m & 1) && (rn >> 2) < 3) {
+			unsigned width = 1u << (rn >> 2);
+			uint8_t tmp[8];
+			for (unsigned i = 0; i < 8; i += width)
+				memcpy(tmp + i, ai_dreg(ai, m) + 2*i, width);
+			memcpy(ai->d + d, tmp, sizeof(tmp));
+			ai->r[15] = next;
+			return;
+		}
+		for (unsigned i = 0; i < lanes; ++i) {
+			uint32_t a = ai_sget(ai, 2*n+i), b = ai_sget(ai, 2*m+i), v;
+			switch (key) {
+			case 0xf2000110: v = a & b; break;
+			case 0xf2200110: v = a | b; break;
+			case 0xf3000110: v = a ^ b; break;
+			case 0xf3100110: v = b ^ ((a ^ b) & ai_sget(ai, 2*d+i)); break;
+			case 0xf3100810:
+				v = ((a ^ b) & 0xffff ? 0 : 0xffffu) |
+				    ((a ^ b) >> 16 ? 0 : 0xffff0000u);
+				break;
+			case 0xf3200810: v = a == b ? ~0u : 0; break;
+			case 0xf2200800: v = a + b; break;
+			case 0xf3200800: v = a - b; break;
+			case 0xf2200910: v = a * b; break;
+			case 0xf2200400:
+			case 0xf3200400: { /* VSHL: signed shift in low byte of Vn */
+				int shift = (int8_t)a;
+				if (shift < 0 && key == 0xf2200400)
+					v = (int32_t)b >> (shift <= -32 ? 31 : -shift);
+				else v = shift <= -32 || shift >= 32 ? 0 :
+				    shift < 0 ? b >> -shift : b << shift;
+				break;
+			}
+			default:
+				if ((w & 0xffbf0f90) == 0xf3b90380) v = 0u - b;
+				else if ((w & 0xffbf0f90) == 0xf3b00580) v = ~b;
+				else if ((w & 0xffbf0f90) == 0xf3b90100) v = b ? 0 : ~0u;
+				else if ((w & 0xfeb00c90) == 0xf2800810 && !(w & 0x80000)) {
+					uint32_t x = ((w >> 17) & 128) | ((rn & 7) << 4) | rm;
+					x = (x << ((w & 512) ? 8 : 0)) * 0x10001u;
+					if (w & 32) x = ~x;
+					v = !(w & 256) ? x : (w & 32) ? ai_sget(ai, 2*d+i) & x : ai_sget(ai, 2*d+i) | x;
+				}
+				else if ((w & 0xffa00f90) == 0xf2a00510) v = b << (imm - 32);
+				else if ((w & 0xffa00f90) == 0xf3a00010) v = imm == 32 ? 0 : b >> (64 - imm);
+				else goto other_simd;
+			}
+			ai_sset(ai, 2*d+i, v);
+		}
+		ai->r[15] = next;
+		return;
+	}
+other_simd:
+	/* NEON modified immediate: bit 24 is the high immediate bit.
+	 * The executed forms are an unshifted value (cmode 0) and a
+	 * byte shifted to bits 31:24 (cmode 6). */
+	if ((w & 0xfeb800b0) == 0xf2800010 &&
+	    (((w >> 8) & 0xf) == 0 || ((w >> 8) & 0xf) == 6)) {
+		uint32_t cmode = (w >> 8) & 0xf;
+		uint32_t abc = ((w >> 24) & 1) << 7 |
+			       (((w >> 16) & 7) << 4) | (w & 0xf);
+		uint32_t val = cmode == 0 ? abc : abc << 24;
+		uint32_t Vd = ((w >> 18) & 0x10) | ((w >> 12) & 0xf);
+		uint32_t Q = (w >> 6) & 1;
+		uint8_t *dst = ai_dreg(ai, Vd);
+		memset(dst, 0, Q ? 16 : 8);
+		for (uint32_t off = 0; off < (Q ? 16u : 8u); off += 4) {
+			dst[off + 0] = val & 0xff;
+			dst[off + 1] = (val >> 8) & 0xff;
+			dst[off + 2] = (val >> 16) & 0xff;
+			dst[off + 3] = (val >> 24) & 0xff;
+		}
+		ai->r[15] = next;
+		return;
+	}
 	/* 3-register NEON data processing */
 	if ((w & 0xFE000000) == 0xF2000000 || (w & 0xFE000000) == 0xF3000000) {
 		uint32_t a2 = (w >> 19) & 1, b2 = (w >> 21) & 1;
@@ -1873,6 +2429,59 @@ static void ai_step(arm_interp_t *ai) {
 		int dlen = Q ? 16 : 8;
 		uint8_t *dst = ai_dreg(ai, Vd), *na = ai_dreg(ai, Vn),
 			*nb = ai_dreg(ai, Vm);
+		if (a2 == 0 && b2 == 0 && op_hi == 1 && op_lo == 7) { /* VAND */
+			for (int i = 0; i < dlen; i++) dst[i] = na[i] & nb[i];
+			ai->r[15] = next;
+			return;
+		}
+		if (a2 == 0 && b2 == 0 && op_hi == 1 && op_lo == 5) { /* VEOR */
+			for (int i = 0; i < dlen; i++) dst[i] = na[i] ^ nb[i];
+			ai->r[15] = next;
+			return;
+		}
+		if (a2 == 0 && b2 == 1 && op_hi == 1 && op_lo == 0xd) { /* VORR */
+			for (int i = 0; i < dlen; i++) dst[i] = na[i] | nb[i];
+			ai->r[15] = next;
+			return;
+		}
+		if (b2 == 1 && op_hi == 8 && op_lo == 0xc && a2 == 0) { /* VADD.i32 */
+			for (int i = 0; i < dlen; i += 4) {
+				uint32_t av, bv, v;
+				memcpy(&av, na + i, 4);
+				memcpy(&bv, nb + i, 4);
+				v = av + bv;
+				memcpy(dst + i, &v, 4);
+			}
+			ai->r[15] = next;
+			return;
+		}
+		if (b2 == 1 && op_hi == 8 && op_lo == 4 && a2 == 1) { /* VSUB.i32 */
+			for (int i = 0; i < dlen; i += 4) {
+				uint32_t av, bv, v;
+				memcpy(&av, na + i, 4);
+				memcpy(&bv, nb + i, 4);
+				v = av - bv;
+				memcpy(dst + i, &v, 4);
+			}
+			ai->r[15] = next;
+			return;
+		}
+		if (a2 == 0 && b2 == 1 && op_hi == 5 && op_lo == 5) { /* VSHL.s32 imm */
+			uint32_t imm6 = (w >> 16) & 0x3f;
+			if (imm6 < 32) {
+				ai_undef_op(ai, w);
+				return;
+			}
+			uint32_t sh = imm6 - 32;
+			for (int i = 0; i < dlen; i += 4) {
+				uint32_t v;
+				memcpy(&v, nb + i, 4);
+				v <<= sh;
+				memcpy(dst + i, &v, 4);
+			}
+			ai->r[15] = next;
+			return;
+		}
 		if (a2 == 0 && b2 == 0 && op_lo >= 8) {
 			switch (op_lo) {
 			case 0x8: /* integer ops by op_hi */
@@ -2083,38 +2692,6 @@ static void ai_step(arm_interp_t *ai) {
 		ai->r[15] = next;
 		return;
 	}
-	/* UBFX / SBFX */
-	if ((op & 0x3F) == 0x3E && (w & 0x02000000)) {
-		uint32_t lsb = ((w >> 6) & 0x1f) | ((w >> 7) & 0x20);
-		uint32_t width = ((w >> 16) & 0x1f) + 1;
-		uint32_t v = ai->r[rn] >> lsb;
-		if ((op & 0x40) == 0x40) { /* SBFX */
-			uint32_t sbits = 32 - width;
-			ai->r[rd] = (uint32_t)(((int32_t)(v << sbits)) >> sbits);
-		} else {
-			uint32_t mask = width == 32 ? 0xffffffffu
-						    : ((1u << width) - 1);
-			ai->r[rd] = v & mask;
-		}
-		ai->r[15] = next;
-		return;
-	}
-	/* BFC / BFI */
-	if (op == 0x3E) {
-		uint32_t msb = rd;
-		uint32_t lsb = ((w >> 6) & 0x1f) | ((w >> 7) & 0x20);
-		uint32_t width = msb - lsb + 1;
-		uint32_t mask = width == 32 ? 0xffffffffu
-					    : ((1u << width) - 1) << lsb;
-		if (rn == 15) { /* BFC */
-			ai->r[rd] &= ~mask;
-		} else { /* BFI */
-			ai->r[rd] = (ai->r[rd] & ~mask) |
-				    ((ai->r[rn] << lsb) & mask);
-		}
-		ai->r[15] = next;
-		return;
-	}
 	ai_undef_op(ai, w);
 }
 
@@ -2198,7 +2775,7 @@ int arm_interp_read_str(arm_interp_t *ai, uint32_t addr, char *out,
 
 uint32_t arm_interp_alloc(arm_interp_t *ai, size_t len) {
 	uint32_t p = (ai->heap_top + 15u) & ~15u;
-	if (p + len > AI_HEAP_BASE + AI_HEAP_SIZE)
+	if (len > AI_HEAP_BASE + AI_HEAP_SIZE - p)
 		return 0;
 	ai->heap_top = p + (uint32_t)len;
 	return p;
@@ -2207,9 +2784,14 @@ uint32_t arm_interp_alloc(arm_interp_t *ai, size_t len) {
 uint32_t arm_interp_call(arm_interp_t *ai, uint32_t func,
 			 const uint32_t *args, int nargs,
 			 const uint32_t *stack_args, int nstack) {
-	uint32_t sp = AI_STACK_BASE + AI_STACK_SIZE - 0x1000;
+	if (func < 0x1000 && getenv("AI_LOWCALL_LOG"))
+		fprintf(stderr, "arminterp: low call func=%#x from pc=%#x lr=%#x depth=%d sp=%#x\n",
+			func, ai->r[15], ai->r[14], ai->call_depth, ai->r[13]);
+	uint32_t sp = ai->call_depth ? ai->r[13] - 0x1000 :
+		      AI_STACK_BASE + AI_STACK_SIZE - 0x1000;
 	ai->ret_sentinel = 0xdead0000;
-	/* push the stack args */
+	/* AAPCS32: keep SP 8-byte aligned, padding above the arguments. */
+	sp = (sp & ~7u) - 4u * (nstack & 1);
 	for (int i = nstack - 1; i >= 0; i--) {
 		sp -= 4;
 		ai_st(ai, sp, stack_args[i]);
@@ -2227,6 +2809,7 @@ uint32_t arm_interp_call(arm_interp_t *ai, uint32_t func,
 	memset(g_ring_pc, 0, sizeof(g_ring_pc));
 	memset(g_ring_w, 0, sizeof(g_ring_w));
 	long steps = 0;
+	ai->call_depth++;
 	while (ai->running) {
 		if (ai->r[15] == ai->ret_sentinel)
 			break;
@@ -2241,10 +2824,40 @@ uint32_t arm_interp_call(arm_interp_t *ai, uint32_t func,
 			break;
 		}
 	}
+	ai->call_depth--;
+	if (ai->r[15] != ai->ret_sentinel && !ai->running) {
+		fprintf(stderr, "arminterp: call %#x stopped at pc=%#x\n", func, ai->r[15]);
+		if (getenv("AI_WATCH_RING"))
+			ai_ring_dump(ai);
+	}
 	if (g_trace)
 		fprintf(stderr, "call done: pc=%#x steps=%ld r0=%#x\n",
 			ai->r[15], steps, ai->r[0]);
 	return ai->r[0];
+}
+
+uint32_t arm_interp_call_nested(arm_interp_t *ai, uint32_t func,
+				const uint32_t *args, int nargs) {
+	uint32_t saved_r[16];
+	uint64_t saved_d[32];
+	memcpy(saved_r, ai->r, sizeof(saved_r));
+	memcpy(saved_d, ai->d, sizeof(saved_d));
+	uint32_t saved_cpsr = ai->cpsr, saved_fpscr = ai->fpscr;
+	uint32_t saved_it_cond = ai->it_cond, saved_it_mask = ai->it_mask;
+	uint32_t saved_sentinel = ai->ret_sentinel;
+	int saved_running = ai->running;
+
+	uint32_t ret = arm_interp_call(ai, func, args, nargs, NULL, 0);
+	int nested_running = ai->running;
+	memcpy(ai->r, saved_r, sizeof(saved_r));
+	memcpy(ai->d, saved_d, sizeof(saved_d));
+	ai->cpsr = saved_cpsr;
+	ai->fpscr = saved_fpscr;
+	ai->it_cond = saved_it_cond;
+	ai->it_mask = saved_it_mask;
+	ai->ret_sentinel = saved_sentinel;
+	ai->running = saved_running && nested_running;
+	return ret;
 }
 
 /* ---- ELF parsing helpers (ARM ELF32 little-endian images) ------------- */
@@ -2404,10 +3017,17 @@ uint32_t arm_interp_img_lookup(arm_interp_t *ai, int img, const char *name) {
 			    ai->imgs[img].bias, name);
 }
 
-/* The loud missing station: names the symbol the run demands. */
+/* The loud missing station: names the symbol the run demands. A caller that
+ * polls a missing routine would otherwise bury the log, so the loudness is
+ * bounded and the rest stays visible only through the symbol table. */
 static uint32_t ext_missing(arm_interp_t *ai, void *ud) {
-	fprintf(stderr, "arminterp: MISSING external '%s' called from pc=%#x\n",
-		(const char *)ud, ai->r[15]);
+	static int logged;
+	if (logged < 16)
+		fprintf(stderr, "arminterp: MISSING external '%s' called from pc=%#x\n",
+			(const char *)ud, ai->r[15]);
+	else if (logged == 16)
+		fprintf(stderr, "arminterp: further missing external calls suppressed\n");
+	logged++;
 	return 0;
 }
 
@@ -2457,7 +3077,7 @@ static int apply_relocs(arm_interp_t *ai, const void *elf, size_t len,
 		for (uint32_t j = 0; j + 8 <= dynsz; j += 8) {
 			uint32_t tag = rd32(d + j);
 			uint32_t val = rd32(d + j + 4);
-			if (tag == 17) { rel = val; relsz = 0; }        /* DT_REL */
+			if (tag == 17) rel = val;                       /* DT_REL */
 			else if (tag == 18) relsz = val;               /* DT_RELSZ */
 			else if (tag == 23) jmprel = val;              /* DT_JMPREL */
 			else if (tag == 2) pltrelsz = val;             /* DT_PLTRELSZ */
@@ -2510,7 +3130,7 @@ static int apply_relocs(arm_interp_t *ai, const void *elf, size_t len,
 					uint32_t value = rd32(sym + 4);
 					uint16_t shndx = rd16(sym + 14);
 					uint32_t nameoff = rd32(sym + 0);
-					sym_type = sym[4] & 0xf; /* st_info: OBJECT=1, FUNC=2 */
+					sym_type = sym[12] & 0xf; /* st_info: OBJECT=1, FUNC=2 */
 					snprintf(name, sizeof(name), "%s",
 						 (const char *)elf + strva +
 							 nameoff);
@@ -2547,24 +3167,20 @@ static int apply_relocs(arm_interp_t *ai, const void *elf, size_t len,
 				if (!v) {
 					int xi = ext_find(ai, name);
 					if (xi < 0) {
-						fprintf(stderr,
-							"arminterp: unresolved "
-							"'%s' (bias=%#x off=%#x)\n",
-							name, bias, off);
+						if (getenv("AI_RELOC_LOG"))
+							fprintf(stderr,
+								"arminterp: unresolved "
+								"'%s' (bias=%#x off=%#x)\n",
+								name, bias, off);
 						xi = ext_add(ai, name,
 							     ext_missing,
 							     strdup(name));
 					}
 					if (xi < 0)
 						continue;
-					/* a station is an absolute jump
-					 * target: it replaces the slot
-					 * outright for every reloc type --
-					 * adding it to the REL addend would
-					 * corrupt the address */
+					/* A station supplies S, just like a mapped symbol.
+					 * ABS32 still requires the in-place addend. */
 					v = AI_EXT_BASE + (uint32_t)xi * 4;
-					memcpy(slot, &v, 4);
-					continue;
 				}
 				if (type == 22) { /* JUMP_SLOT: replace */
 					memcpy(slot, &v, 4);
@@ -2604,7 +3220,7 @@ static int run_init(arm_interp_t *ai, const void *elf, size_t len,
 		for (uint32_t j = 0; j + 8 <= dynsz; j += 8) {
 			uint32_t tag = rd32(d + j);
 			uint32_t val = rd32(d + j + 4);
-			if (tag == 32) init = val;        /* DT_INIT */
+			if (tag == 12) init = val;        /* DT_INIT */
 			else if (tag == 25) arr = val;    /* DT_INIT_ARRAY */
 			else if (tag == 27) arrsz = val;  /* DT_INIT_ARRAYSZ */
 		}
@@ -2645,10 +3261,12 @@ static int run_init(arm_interp_t *ai, const void *elf, size_t len,
 						arm_interp_read(ai, bias + 0x1cafa6,
 								&after_b, 4);
 						fprintf(stderr,
-							"ctor[%u] %#x: data[0x1bd114] %#x -> %#x [0x1cafa6] %#x -> %#x (running=%d)\n",
+							"ctor[%u] %#x: data[0x1bd114] %#x -> %#x [0x1cafa6] %#x -> %#x (running=%d pc=%#x)\n",
 							j / 4, fn, watch_before,
 							after, watch_b, after_b,
-							ai->running);
+							ai->running, ai->r[15]);
+						if (!ai->running)
+							ai_ring_dump(ai);
 					}
 				}
 			}

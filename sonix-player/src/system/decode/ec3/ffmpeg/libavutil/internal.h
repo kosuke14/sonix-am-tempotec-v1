@@ -26,6 +26,16 @@
 #ifndef AVUTIL_INTERNAL_H
 #define AVUTIL_INTERNAL_H
 
+#include "config.h"
+#include "attributes.h"
+#include "mem_internal.h"
+
+#if CONFIG_SMALL
+#define NULL_IF_CONFIG_SMALL(x) NULL
+#else
+#define NULL_IF_CONFIG_SMALL(x) x
+#endif
+
 #if !defined(DEBUG) && !defined(NDEBUG)
 #    define NDEBUG
 #endif

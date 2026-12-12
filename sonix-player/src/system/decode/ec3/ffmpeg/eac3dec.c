@@ -45,6 +45,10 @@
 #include "ac3dec_data.h"
 #include "eac3_data.h"
 
+#ifndef avpriv_request_sample
+#define avpriv_request_sample(avctx, ...) ((void)(avctx))
+#endif
+
 /** gain adaptive quantization mode */
 typedef enum {
     EAC3_GAQ_NO =0,
