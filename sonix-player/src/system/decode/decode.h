@@ -47,6 +47,9 @@ typedef enum {
 	// decoder is the vendored FFmpeg one in decode/ec3; an index built at open
 	// gives duration and seeking.
 	DECODE_FORMAT_EC3,
+	// The same codec inside MP4/M4A (sample entries `ac-3`/`ec-3`). The
+	// container supplies the sample index; each access unit is one syncframe.
+	DECODE_FORMAT_EC3_MP4,
 	// Monkey's Audio: .ape files, 8 to 24 bit, every compression level. The
 	// codec is FFmpeg's, compiled in; see apedec.h.
 	DECODE_FORMAT_APE,
