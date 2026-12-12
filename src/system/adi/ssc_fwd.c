@@ -17,6 +17,8 @@ int ssc_provisioning_end(unsigned sess, unsigned char *in, unsigned in_len,
 			 unsigned char *tk, unsigned tk_len);
 int ssc_provisioning_destroy(unsigned long long session);
 int ssc_dispose(void *p);
+int ssc_otp_request(unsigned long long ctx, unsigned char **mid,
+		    unsigned *mid_len, unsigned char **otp, unsigned *otp_len);
 
 int kq56gsgHG6(const char *path) {
 	return ssc_load_library(path);
@@ -50,4 +52,9 @@ int fy34trz2st(unsigned long long session) {
 
 int jk24uiwqrg(void *p) {
 	return ssc_dispose(p);
+}
+
+int qi864985u0(unsigned long long ctx, unsigned char **mid, unsigned *mid_len,
+	       unsigned char **otp, unsigned *otp_len) {
+	return ssc_otp_request(ctx, mid, mid_len, otp, otp_len);
 }

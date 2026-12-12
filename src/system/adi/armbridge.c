@@ -16,6 +16,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <pthread.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -41,6 +42,21 @@ extern const unsigned char adi_z_end[];
 
 static arm_interp_t *g_ai;
 static int g_inited;
+static pthread_once_t g_init_once = PTHREAD_ONCE_INIT;
+
+/* The daemon calls the ADI surface from its IPC worker and its account
+ * worker. The interpreter keeps one register file and one heap, so every
+ * guest entry is serialized. A recursive mutex lets an external handler
+ * re-enter the interpreter (pthread_once initializers) on the same thread. */
+static pthread_mutex_t g_call_lock;
+
+static void ai_lock(void) {
+	pthread_mutex_lock(&g_call_lock);
+}
+
+static void ai_unlock(void) {
+	pthread_mutex_unlock(&g_call_lock);
+}
 
 #define AI_ALLOC_TRACK_MAX 1024
 static struct { uint32_t ptr, size; } g_alloc_track[AI_ALLOC_TRACK_MAX];
@@ -372,6 +388,26 @@ static uint32_t h_strncmp(arm_interp_t *ai, void *ud) {
 	return (uint32_t)(int32_t)strncmp(a, b, n);
 }
 
+static uint32_t h_strchr(arm_interp_t *ai, void *ud) {
+	char buf[1024];
+	uint32_t base = arm_interp_arg(ai, 0);
+	int ch = (int)(arm_interp_arg(ai, 1) & 0xff);
+	if (arm_interp_read_str(ai, base, buf, sizeof(buf)) < 0)
+		return 0;
+	char *hit = strchr(buf, ch);
+	return hit ? base + (uint32_t)(hit - buf) : 0;
+}
+
+static uint32_t h_strrchr(arm_interp_t *ai, void *ud) {
+	char buf[1024];
+	uint32_t base = arm_interp_arg(ai, 0);
+	int ch = (int)(arm_interp_arg(ai, 1) & 0xff);
+	if (arm_interp_read_str(ai, base, buf, sizeof(buf)) < 0)
+		return 0;
+	char *hit = strrchr(buf, ch);
+	return hit ? base + (uint32_t)(hit - buf) : 0;
+}
+
 static uint32_t h_strstr(arm_interp_t *ai, void *ud) {
 	(void)ud;
 	char a[256], b[256];
@@ -380,6 +416,38 @@ static uint32_t h_strstr(arm_interp_t *ai, void *ud) {
 	arm_interp_read_str(ai, arm_interp_arg(ai, 1), b, sizeof(b));
 	char *hit = strstr(a, b);
 	return hit ? base + (uint32_t)(hit - a) : 0;
+}
+
+/* getenv: the interpreted libc asks for the guest process's own variables.
+ * The values are copied into the interpreter heap once per name; the
+ * returned pointer is not something the caller frees. */
+#define AI_ENV_CACHE 32
+static struct { char name[48]; uint32_t value; } g_env_cache[AI_ENV_CACHE];
+static int g_env_used;
+
+static uint32_t h_getenv(arm_interp_t *ai, void *ud) {
+	(void)ud;
+	char name[64];
+	if (arm_interp_read_str(ai, arm_interp_arg(ai, 0), name, sizeof(name)) < 0)
+		return 0;
+	for (int i = 0; i < g_env_used; i++)
+		if (strcmp(g_env_cache[i].name, name) == 0)
+			return g_env_cache[i].value;
+	const char *v = getenv(name);
+	if (!v)
+		return 0;
+	size_t n = strlen(v) + 1;
+	uint32_t p = arm_interp_alloc(ai, n);
+	if (!p)
+		return 0;
+	arm_interp_write(ai, p, v, n);
+	if (g_env_used < AI_ENV_CACHE) {
+		snprintf(g_env_cache[g_env_used].name,
+			 sizeof(g_env_cache[g_env_used].name), "%s", name);
+		g_env_cache[g_env_used].value = p;
+		g_env_used++;
+	}
+	return p;
 }
 
 static uint32_t h_strdup(arm_interp_t *ai, void *ud) {
@@ -549,9 +617,10 @@ static uint32_t h_store_path(arm_interp_t *ai, void *ud) {
 		store_dir = open(store_path, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
 	if (store_dir < 0) return io_error(ai, errno);
 	uint32_t arg = arm_interp_arg(ai, 1);
-	if (!strcmp(op, "lstat")) {
+	if (!strcmp(op, "lstat") || !strcmp(op, "stat")) {
 		struct stat st;
-		if (fstatat(store_dir, *name ? name : ".", &st, AT_SYMLINK_NOFOLLOW))
+		int fl = op[0] == 'l' ? AT_SYMLINK_NOFOLLOW : 0;
+		if (fstatat(store_dir, *name ? name : ".", &st, fl))
 			return io_error(ai, errno);
 		return guest_stat(ai, arg, &st);
 	}
@@ -617,6 +686,38 @@ static uint32_t h_store_fd(arm_interp_t *ai, void *ud) {
 		if ((unsigned)rc < chunk) break;
 	}
 	return done;
+}
+
+static uint32_t h_readlink(arm_interp_t *ai, void *ud) {
+	(void)ud;
+	char path[512], buf[1024];
+	if (arm_interp_read_str(ai, arm_interp_arg(ai, 0), path, sizeof(path)) < 0)
+		return UINT32_MAX;
+	ssize_t n = readlink(path, buf, sizeof(buf));
+	if (n < 0)
+		return io_error(ai, errno);
+	uint32_t len = arm_interp_arg(ai, 2);
+	if ((uint32_t)n > len)
+		n = len;
+	if (arm_interp_write(ai, arm_interp_arg(ai, 1), buf, (size_t)n))
+		return io_error(ai, EFAULT);
+	return (uint32_t)n;
+}
+
+static uint32_t h_access(arm_interp_t *ai, void *ud) {
+	(void)ud;
+	char path[768];
+	if (arm_interp_read_str(ai, arm_interp_arg(ai, 0), path, sizeof(path)) < 0)
+		return UINT32_MAX;
+	int mode = (int)arm_interp_arg(ai, 1);
+	int host_mode = 0;
+	if (mode & 4) host_mode |= R_OK;
+	if (mode & 2) host_mode |= W_OK;
+	if (mode & 1) host_mode |= X_OK;
+	if (!mode) host_mode = F_OK;
+	if (access(path, host_mode) != 0)
+		return io_error(ai, errno);
+	return 0;
 }
 
 static uint32_t h_timeofday(arm_interp_t *ai, void *ud) {
@@ -814,6 +915,9 @@ static void register_exts(arm_interp_t *ai) {
 	arm_interp_set_ext(ai, "dlclose", h_dlclose, 0);
 	arm_interp_set_ext(ai, "dlerror", h_dlerror, 0);
 	arm_interp_set_ext(ai, "malloc", h_malloc, 0);
+	arm_interp_set_ext(ai, "getenv", h_getenv, 0);
+	arm_interp_set_ext(ai, "readlink", h_readlink, 0);
+	arm_interp_set_ext(ai, "access", h_access, 0);
 	arm_interp_set_ext(ai, "memalign", h_memalign, 0);
 	arm_interp_set_ext(ai, "ceilf", h_ceilf, 0);
 	arm_interp_set_ext(ai, "floor", h_floor, 0);
@@ -831,6 +935,8 @@ static void register_exts(arm_interp_t *ai) {
 	arm_interp_set_ext(ai, "strcmp", h_strcmp, 0);
 	arm_interp_set_ext(ai, "strncmp", h_strncmp, 0);
 	arm_interp_set_ext(ai, "strstr", h_strstr, 0);
+	arm_interp_set_ext(ai, "strchr", h_strchr, 0);
+	arm_interp_set_ext(ai, "strrchr", h_strrchr, 0);
 	arm_interp_set_ext(ai, "strcpy", h_strcpy, 0);
 	arm_interp_set_ext(ai, "__aeabi_memcpy", h_aeabi_memcpy, 0);
 	arm_interp_set_ext(ai, "__aeabi_memcpy4", h_aeabi_memcpy, 0);
@@ -904,6 +1010,7 @@ static void register_exts(arm_interp_t *ai) {
 	arm_interp_set_ext(ai, "fstat", h_store_fd, "fstat");
 	arm_interp_set_ext(ai, "ftruncate", h_store_fd, "ftruncate");
 	arm_interp_set_ext(ai, "lstat", h_store_path, "lstat");
+	arm_interp_set_ext(ai, "stat", h_store_path, "stat");
 	arm_interp_set_ext(ai, "umask", h_noop, 0);
 	arm_interp_set_ext(ai, "strncpy", h_strcpy, 0);
 	arm_interp_set_ext(ai, "__gnu_Unwind_Find_exidx", h_noop, 0);
@@ -933,9 +1040,12 @@ int armbridge_core_lookup(const char *name, uint32_t *out) {
 	return 0;
 }
 
-static void adi_ensure(void) {
-	if (g_inited)
-		return;
+static void adi_init_once(void) {
+	pthread_mutexattr_t attr;
+	pthread_mutexattr_init(&attr);
+	pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+	pthread_mutex_init(&g_call_lock, &attr);
+	pthread_mutexattr_destroy(&attr);
 	size_t len = (size_t)(adi_arm_elf_end - adi_arm_elf_data);
 	g_ai = arm_interp_create(adi_arm_elf_data, len);
 	if (g_ai == NULL) {
@@ -943,6 +1053,13 @@ static void adi_ensure(void) {
 		abort();
 	}
 	register_exts(g_ai);
+	if (!store_path[0]) {
+		const char *base = getenv("AMP_BASE_DIR");
+		if (!base || !base[0])
+			base = getenv("ANDROID_DATA");
+		if (base && base[0] && strlen(base) < sizeof(store_path))
+			snprintf(store_path, sizeof(store_path), "%s", base);
+	}
 	/* map EVERYTHING first (no relocations), then activate in the
 	 * dependency order -- the cross-image symbol resolution only
 	 * sees the images mapped before the relocation pass, and the
@@ -985,6 +1102,10 @@ static void adi_ensure(void) {
 	g_inited = 1;
 }
 
+static void adi_ensure(void) {
+	pthread_once(&g_init_once, adi_init_once);
+}
+
 /* ---- the core's entries (bias 0) --------------------------------------- */
 
 /* The core's entry: 19 words, r0..r3 plus the stack. */
@@ -997,13 +1118,24 @@ unsigned vdfut768ig(unsigned a1, unsigned a2, unsigned a3, unsigned a4,
 	uint32_t args[4] = {a1, a2, a3, a4};
 	uint32_t stk[15] = {a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15,
 			    a16, a17, a18, a19};
-	return arm_interp_call(g_ai, 0x8a9b0u, args, 4, stk, 15);
+	ai_lock();
+	uint32_t rc = arm_interp_call(g_ai, 0x8a9b0u, args, 4, stk, 15);
+	ai_unlock();
+	if (getenv("AI_CORE_LOG"))
+		fprintf(stderr, "core vdfut(%08x,%08x,%08x,%08x)=%08x\n",
+			a1, a2, a3, a4, rc);
+	return rc;
 }
 
 unsigned cvu8io98wun(unsigned a1) {
 	adi_ensure();
 	uint32_t args[4] = {a1, 0, 0, 0};
-	return arm_interp_call(g_ai, 0x1a20u, args, 1, NULL, 0);
+	ai_lock();
+	uint32_t rc = arm_interp_call(g_ai, 0x1a20u, args, 1, NULL, 0);
+	ai_unlock();
+	if (getenv("AI_CORE_LOG"))
+		fprintf(stderr, "core cvu8(%08x)=%08x\n", a1, rc);
+	return rc;
 }
 
 /* JNI_OnLoad(vm, reserved): the ARM original registers the JavaVM
@@ -1024,7 +1156,10 @@ int JNI_OnLoad(void *vm, void *reserved) {
 	arm_interp_write(g_ai, funcs + 6 * 4, &getenv_addr, 4);
 	arm_interp_write(g_ai, vmobj, &funcs, 4);
 	uint32_t args[4] = {vmobj, (uint32_t)(uintptr_t)reserved, 0, 0};
-	return (int)arm_interp_call(g_ai, 0x63ab0u, args, 2, NULL, 0);
+	ai_lock();
+	int rc = (int)arm_interp_call(g_ai, 0x63ab0u, args, 2, NULL, 0);
+	ai_unlock();
+	return rc;
 }
 
 /* ---- the SSC entries (AI_SSC_BASE) -------------------------------------
@@ -1040,6 +1175,7 @@ int JNI_OnLoad(void *vm, void *reserved) {
 #define SSC_PROV_END         0x149d48u
 #define SSC_PROV_DESTROY     0x139510u
 #define SSC_DISPOSE          0x138fbcu
+#define SSC_OTP_REQUEST      0x1383f0u
 
 /* The string arguments ride in the interpreter's stack window (below
  * the call frames, above the guard): the obfuscated dispatch mixes the
@@ -1065,8 +1201,11 @@ static uint32_t ssc_str_in(arm_interp_t *ai, const char *s) {
 static int ssc_call(uint32_t entry, const uint32_t *args, int nargs,
 		    const uint32_t *stk, int nstk) {
 	adi_ensure();
-	return (int)arm_interp_call(g_ai, AI_SSC_BASE + entry, args, nargs,
-				    stk, nstk);
+	ai_lock();
+	int rc = (int)arm_interp_call(g_ai, AI_SSC_BASE + entry, args, nargs,
+				      stk, nstk);
+	ai_unlock();
+	return rc;
 }
 
 int ssc_load_library(const char *path) {
@@ -1159,6 +1298,55 @@ int ssc_provisioning_start(unsigned long long ctx, unsigned char *in,
 	*out = result->data;
 	*out_len = len;
 	*type = values[2];
+	return 0;
+}
+
+/* Copies a guest-owned byte buffer into host memory and remembers the guest
+ * pointer so the caller's dispose releases both. */
+static int ssc_take_result(uint32_t guest, unsigned len, unsigned char **out) {
+	*out = NULL;
+	if (!guest || !len || len > AI_HEAP_SIZE)
+		return -1;
+	struct ssc_result *result = malloc(sizeof(*result) + len);
+	if (!result || arm_interp_read(g_ai, guest, result->data, len)) {
+		free(result);
+		if (guest) ssc_call(SSC_DISPOSE, &guest, 1, NULL, 0);
+		return -1;
+	}
+	result->guest = guest;
+	result->next = ssc_results;
+	ssc_results = result;
+	*out = result->data;
+	return 0;
+}
+
+/* ADIOTPRequest: (u64 context, mid**, mid_len*, otp**, otp_len*). */
+int ssc_otp_request(unsigned long long ctx, unsigned char **mid,
+		    unsigned *mid_len, unsigned char **otp, unsigned *otp_len) {
+	if (!mid || !mid_len || !otp || !otp_len)
+		return -1;
+	*mid = NULL;
+	*mid_len = 0;
+	*otp = NULL;
+	*otp_len = 0;
+	adi_ensure();
+	uint32_t values[4] = {0};
+	uint32_t p = arm_interp_alloc(g_ai, sizeof(values));
+	if (!p || arm_interp_write(g_ai, p, values, sizeof(values)))
+		return -1;
+	uint32_t args[4] = {(uint32_t)ctx, (uint32_t)(ctx >> 32), p, p + 4};
+	uint32_t stk[2] = {p + 8, p + 12};
+	int rc = ssc_call(SSC_OTP_REQUEST, args, 4, stk, 2);
+	if (rc)
+		return rc;
+	if (arm_interp_read(g_ai, p, values, sizeof(values)))
+		return -1;
+	if (ssc_take_result(values[0], values[1], mid))
+		return -1;
+	*mid_len = values[1];
+	if (ssc_take_result(values[2], values[3], otp))
+		return -1;
+	*otp_len = values[3];
 	return 0;
 }
 

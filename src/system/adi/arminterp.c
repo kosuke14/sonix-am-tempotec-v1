@@ -224,15 +224,17 @@ static uint8_t *ai_dreg(arm_interp_t *ai, int d) {
 }
 
 static uint32_t ai_sget(arm_interp_t *ai, uint32_t s) {
-	unsigned shift = (s & 1) * 32;
-	return (uint32_t)(ai->d[(s >> 1) & 31] >> shift);
+	uint32_t halves[2];
+	memcpy(halves, &ai->d[(s >> 1) & 31], sizeof(halves));
+	return halves[s & 1];
 }
 
 static void ai_sset(arm_interp_t *ai, uint32_t s, uint32_t v) {
-	unsigned shift = (s & 1) * 32;
-	uint64_t mask = (uint64_t)0xffffffffu << shift;
-	ai->d[(s >> 1) & 31] = (ai->d[(s >> 1) & 31] & ~mask) |
-			       ((uint64_t)v << shift);
+	uint32_t halves[2];
+	uint64_t *dst = &ai->d[(s >> 1) & 31];
+	memcpy(halves, dst, sizeof(halves));
+	halves[s & 1] = v;
+	memcpy(dst, halves, sizeof(halves));
 }
 
 static float ai_sfloat(arm_interp_t *ai, uint32_t s) {
@@ -1420,9 +1422,9 @@ static void ai_step(arm_interp_t *ai) {
 		g_watch_hits++;
 		fprintf(stderr,
 			"WATCH pc=%08x: r0=%08x r1=%08x r2=%08x r3=%08x "
-			"r4=%08x r5=%08x r7=%08x r9=%08x sp=%08x\n",
+			"r4=%08x r5=%08x r6=%08x r7=%08x r9=%08x sp=%08x\n",
 			pc, ai->r[0], ai->r[1], ai->r[2], ai->r[3], ai->r[4],
-			ai->r[5], ai->r[7], ai->r[9], ai->r[13]);
+			ai->r[5], ai->r[6], ai->r[7], ai->r[9], ai->r[13]);
 		for (int k = 0; k < 16; k++) {
 			uint32_t v = 0;
 			arm_interp_read(ai, ai->r[4] + (uint32_t)k * 4, &v, 4);
@@ -2106,18 +2108,29 @@ static void ai_step(arm_interp_t *ai) {
 		uint32_t type = (w >> 8) & 0xf;
 		uint32_t rm2 = w & 0xf;
 		uint32_t addr = ai->r[rn];
-		if (type == 8 && rm2 == 0xf) {
-			uint32_t lane = (w >> 7) & 1;
-			uint32_t v = L ? ai_ld(ai, addr) : ai_sget(ai, rd_v * 2 + lane);
-			if (L)
-				ai_sset(ai, rd_v * 2 + lane, v);
-			else
-				ai_st(ai, addr, v);
+		if (type == 0 || type == 4 || type == 8) {
+			/* Single-element VLD1/VST1: 8, 16 or 32-bit lane. */
+			int size = type == 8 ? 4 : type == 4 ? 2 : 1;
+			int lanes = 8 / size;
+			int shift = size == 4 ? 7 : size == 2 ? 6 : 5;
+			uint32_t lane = (w >> shift) & (uint32_t)(lanes - 1);
+			uint32_t count = 1;
+			if (size == 4 && (w & 0x40))
+				count = 2; /* the Q form: two consecutive D registers */
+			for (uint32_t k = 0; k < count; k++) {
+				uint8_t *p = ai_mem(ai, addr + k * (uint32_t)size, (uint32_t)size);
+				if (!p) { ai->running = 0; return; }
+				uint8_t *dr = ai_dreg(ai, rd_v + k);
+				if (L)
+					memcpy(dr + lane * size, p, (size_t)size);
+				else
+					memcpy(p, dr + lane * size, (size_t)size);
+			}
+			if (rm2 == 0xd)
+				ai->r[rn] += (uint32_t)size * count;
+			else if (rm2 != 0xf)
+				ai->r[rn] += ai->r[rm2];
 			ai->r[15] = next;
-			return;
-		}
-		if (type == 0 || type == 4) {
-			ai_undef_op(ai, w); /* 8/16-bit lane forms not yet used */
 			return;
 		}
 		uint32_t nregs;
@@ -2161,7 +2174,7 @@ static void ai_step(arm_interp_t *ai) {
 		uint32_t vm = (w & 0xf) * 2 + ((w >> 5) & 1);
 		if (w & 0x4) { /* double -> signed/unsigned integer */
 			double v;
-			uint32_t dreg = ((w >> 5) & 0x10) | (w & 0xf);
+			uint32_t dreg = ((w >> 1) & 0x10) | (w & 0xf);
 			memcpy(&v, &ai->d[dreg & 31], sizeof(v));
 			ai_sset(ai, vd, (w & 1) ? (uint32_t)(int32_t)v : (uint32_t)v);
 		} else {
@@ -2176,8 +2189,8 @@ static void ai_step(arm_interp_t *ai) {
 	if ((w & 0x0FF00FF0) == 0x0E200B00 ||
 	    (w & 0x0FF00FF0) == 0x0E800B00) {
 		uint32_t vd = ((w >> 18) & 0x10) | ((w >> 12) & 0xf);
-		uint32_t vn = ((w >> 7) & 0x10) | ((w >> 16) & 0xf);
-		uint32_t vm = ((w >> 5) & 0x10) | (w & 0xf);
+		uint32_t vn = ((w >> 3) & 0x10) | ((w >> 16) & 0xf);
+		uint32_t vm = ((w >> 1) & 0x10) | (w & 0xf);
 		double a, b, v;
 		memcpy(&a, &ai->d[vn & 31], sizeof(a));
 		memcpy(&b, &ai->d[vm & 31], sizeof(b));
@@ -2355,8 +2368,24 @@ neon_data:
 			switch (key) {
 			case 0xf2000110: v = a & b; break;
 			case 0xf2200110: v = a | b; break;
+			case 0xf2100110: v = a & ~b; break;
+			case 0xf2300110: v = a | ~b; break;
 			case 0xf3000110: v = a ^ b; break;
 			case 0xf3100110: v = b ^ ((a ^ b) & ai_sget(ai, 2*d+i)); break;
+			case 0xf3300110: v = (a & b) | (ai_sget(ai, 2*d+i) & ~b); break;
+			case 0xf3b00110: v = (a & ~b) | (ai_sget(ai, 2*d+i) & b); break;
+			case 0xf2000300: v = (int32_t)(int8_t)a > (int32_t)(int8_t)b ? ~0u : 0; break;
+			case 0xf2100300: v = (int32_t)(int16_t)a > (int32_t)(int16_t)b ? ~0u : 0; break;
+			case 0xf2200300: v = (int32_t)a > (int32_t)b ? ~0u : 0; break;
+			case 0xf3000300: v = (a & 0xff) > (b & 0xff) ? ~0u : 0; break;
+			case 0xf3100300: v = (a & 0xffff) > (b & 0xffff) ? ~0u : 0; break;
+			case 0xf3200300: v = a > b ? ~0u : 0; break;
+			case 0xf2000310: v = (int32_t)(int8_t)a >= (int32_t)(int8_t)b ? ~0u : 0; break;
+			case 0xf2100310: v = (int32_t)(int16_t)a >= (int32_t)(int16_t)b ? ~0u : 0; break;
+			case 0xf2200310: v = (int32_t)a >= (int32_t)b ? ~0u : 0; break;
+			case 0xf3000310: v = (a & 0xff) >= (b & 0xff) ? ~0u : 0; break;
+			case 0xf3100310: v = (a & 0xffff) >= (b & 0xffff) ? ~0u : 0; break;
+			case 0xf3200310: v = a >= b ? ~0u : 0; break;
 			case 0xf3100810:
 				v = ((a ^ b) & 0xffff ? 0 : 0xffffu) |
 				    ((a ^ b) >> 16 ? 0 : 0xffff0000u);
@@ -2394,24 +2423,45 @@ neon_data:
 		return;
 	}
 other_simd:
-	/* NEON modified immediate: bit 24 is the high immediate bit.
-	 * The executed forms are an unshifted value (cmode 0) and a
-	 * byte shifted to bits 31:24 (cmode 6). */
-	if ((w & 0xfeb800b0) == 0xf2800010 &&
-	    (((w >> 8) & 0xf) == 0 || ((w >> 8) & 0xf) == 6)) {
+	/* NEON modified immediate (VMOV/VORR): bit 24 is the high
+	 * immediate bit, bits 11:8 the cmode (size and shift). */
+	if ((w & 0xfeb800b0) == 0xf2800010) {
 		uint32_t cmode = (w >> 8) & 0xf;
 		uint32_t abc = ((w >> 24) & 1) << 7 |
 			       (((w >> 16) & 7) << 4) | (w & 0xf);
-		uint32_t val = cmode == 0 ? abc : abc << 24;
 		uint32_t Vd = ((w >> 18) & 0x10) | ((w >> 12) & 0xf);
 		uint32_t Q = (w >> 6) & 1;
+		int dlen = Q ? 16 : 8;
 		uint8_t *dst = ai_dreg(ai, Vd);
-		memset(dst, 0, Q ? 16 : 8);
-		for (uint32_t off = 0; off < (Q ? 16u : 8u); off += 4) {
-			dst[off + 0] = val & 0xff;
-			dst[off + 1] = (val >> 8) & 0xff;
-			dst[off + 2] = (val >> 16) & 0xff;
-			dst[off + 3] = (val >> 24) & 0xff;
+		uint8_t pat[4];
+		int esz;
+		if (cmode <= 7 || cmode >= 12) {
+			uint32_t v;
+			switch (cmode) {
+			case 0: case 1: v = abc; break;
+			case 2: case 3: v = abc << 8; break;
+			case 4: case 5: v = abc << 16; break;
+			case 6: case 7: v = abc << 24; break;
+			case 12: v = 0xffu | (abc << 8); break;
+			case 13: v = 0xffffu | (abc << 16); break;
+			default: v = abc; break; /* 15: float immediate, not used */
+			}
+			pat[0] = v; pat[1] = v >> 8;
+			pat[2] = v >> 16; pat[3] = v >> 24;
+			esz = 4;
+		} else if (cmode <= 11) {
+			uint16_t v = cmode <= 9 ? (uint16_t)abc
+						: (uint16_t)(abc << 8);
+			pat[0] = v; pat[1] = v >> 8;
+			esz = 2;
+		} else {
+			pat[0] = abc;
+			esz = 1;
+		}
+		int orr = cmode & 1; /* odd cmode is the VORR form */
+		for (int off = 0; off < dlen; off++) {
+			uint8_t v = pat[off % esz];
+			dst[off] = orr ? (dst[off] | v) : v;
 		}
 		ai->r[15] = next;
 		return;
@@ -2423,8 +2473,8 @@ other_simd:
 		uint32_t op_lo = (w >> 4) & 0xf;
 		uint32_t Q = (w >> 6) & 1;
 		uint32_t Vd = ((w >> 18) & 0x10) | ((w >> 12) & 0xf);
-		uint32_t Vn = ((w >> 7) & 0x10) | ((w >> 16) & 0xf);
-		uint32_t Vm = ((w >> 5) & 0x10) | (w & 0xf);
+		uint32_t Vn = ((w >> 3) & 0x10) | ((w >> 16) & 0xf);
+		uint32_t Vm = ((w >> 1) & 0x10) | (w & 0xf);
 		uint32_t sz = (w >> 20) & 3;
 		int dlen = Q ? 16 : 8;
 		uint8_t *dst = ai_dreg(ai, Vd), *na = ai_dreg(ai, Vn),
@@ -2612,7 +2662,7 @@ other_simd:
 		uint32_t op_hi = (w >> 8) & 0xf;
 		uint32_t op_lo = (w >> 4) & 0xf;
 		uint32_t Vd = ((w >> 18) & 0x10) | ((w >> 12) & 0xf);
-		uint32_t Vm = ((w >> 5) & 0x10) | (w & 0xf);
+		uint32_t Vm = ((w >> 1) & 0x10) | (w & 0xf);
 		uint32_t sz = (w >> 18) & 3;
 		int dlen = 8;
 		uint8_t *dst = ai_dreg(ai, Vd), *na = ai_dreg(ai, Vm);
@@ -2636,7 +2686,7 @@ other_simd:
 			return;
 		}
 		if (U == 0 && op_hi == 0x4) { /* VSHL (register shift) */
-			uint32_t Vn2 = ((w >> 7) & 0x10) | ((w >> 16) & 0xf);
+			uint32_t Vn2 = ((w >> 3) & 0x10) | ((w >> 16) & 0xf);
 			uint8_t *nb = ai_dreg(ai, Vn2);
 			int esz = sz == 0 ? 8 : sz == 1 ? 16 : sz == 2 ? 32 : 64;
 			int n = dlen * 8 / esz;

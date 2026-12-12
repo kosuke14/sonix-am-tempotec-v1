@@ -34,7 +34,7 @@ COMMON="-O2 -march=mips32r2 -fPIC -shared -Wl,-Bsymbolic -Wl,--hash-style=sysv"
 "$CC" $COMMON -I"$SRC" \
 	"$SRC/arminterp.c" "$SRC/armbridge.c" \
 	"$AOT/adi_arm_elf.S" "$AOT/adi_ssc_elf.S" "$AOT/adi_closure.S" \
-	-o "$OUT/libCoreADI.so"
+	-lpthread -o "$OUT/libCoreADI.so"
 
 # shellcheck disable=SC2086
 "$CC" $COMMON -I"$SRC" "$SRC/ssc_fwd.c" \
