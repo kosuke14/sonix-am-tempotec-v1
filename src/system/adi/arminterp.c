@@ -2999,7 +2999,8 @@ uint32_t arm_interp_call(arm_interp_t *ai, uint32_t func,
 	while (ai->running) {
 		if (ai->r[15] == ai->ret_sentinel)
 			break;
-		if (ai->r[15] >= AI_EXT_BASE) {
+		if (ai->r[15] >= AI_EXT_BASE &&
+		    ai->r[15] < AI_EXT_BASE + (uint32_t)ai->next_ext * 4u) {
 			ai_ext_call(ai);
 			continue;
 		}
