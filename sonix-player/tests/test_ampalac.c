@@ -6,6 +6,7 @@
 // length framing instead of ADTS, the codec hand-off through ampstream_info(),
 // and alac_fill()'s buffered path. No Apple anything, no wrapper, no files.
 #include "src/system/streaming/ampstream.h"
+#include "src/system/streaming/ampfp4.h"
 #include "src/system/streaming/amphls.h"
 #include "src/system/decode/decode.h"
 #include "src/system/core/config.h"
@@ -195,6 +196,84 @@ static void build_init(fbuf_t *b) {
 	fbox_end(b, mdia);
 	fbox_end(b, trak);
 	fbox_end(b, moov);
+}
+
+// An `enca` entry whose sinf/frma says `ec-3`: Apple's Atmos rendition has no
+// esds and no AudioSpecificConfig, and the sample entry is where the codec is
+// learned before the first syncframe arrives.
+static void build_ec3_init(fbuf_t *b) {
+	size_t ftyp = fbox(b, "ftyp");
+	fpush(b, "M4A ", 4);
+	fu32(b, 0);
+	fpush(b, "M4A mp42isom", 12);
+	fbox_end(b, ftyp);
+
+	size_t moov = fbox(b, "moov");
+	size_t trak = fbox(b, "trak");
+	size_t tkhd = fbox(b, "tkhd");
+	fu32(b, 0x00000007);
+	fu32(b, 0);
+	fu32(b, 0);
+	fu32(b, 1); // track id
+	fu32(b, 0);
+	fu32(b, 1000);
+	fbox_end(b, tkhd);
+
+	size_t hdlr = fbox(b, "hdlr");
+	fu32(b, 0);
+	fu32(b, 0);
+	fpush(b, "soun", 4);
+	fu32(b, 0);
+	fu32(b, 0);
+	fu32(b, 0);
+	fbox_end(b, hdlr);
+
+	size_t mdia = fbox(b, "mdia");
+	size_t minf = fbox(b, "minf");
+	size_t stbl = fbox(b, "stbl");
+	size_t stsd = fbox(b, "stsd");
+	fu32(b, 0);
+	fu32(b, 1);
+	size_t entry = fbox(b, "enca");
+	for (int i = 0; i < 6; i++) {
+		fu8(b, 0);
+	}
+	fu16(b, 1);
+	fu32(b, 0);
+	fu32(b, 0);
+	fu16(b, 6); // channel count, as Apple writes the 5.1 bed
+	fu16(b, 16);
+	fu16(b, 0);
+	fu16(b, 0);
+	fu32(b, 48000u << 16);
+
+	size_t sinf = fbox(b, "sinf");
+	size_t frma = fbox(b, "frma");
+	fpush(b, "ec-3", 4);
+	fbox_end(b, frma);
+	fbox_end(b, sinf);
+	fbox_end(b, entry);
+	fbox_end(b, stsd);
+	fbox_end(b, stbl);
+	fbox_end(b, minf);
+	fbox_end(b, mdia);
+	fbox_end(b, trak);
+	fbox_end(b, moov);
+}
+
+static void ec3_init_parse_check(void) {
+	fbuf_t b = {0};
+	build_ec3_init(&b);
+	ampfp4_init_t init;
+	char error[128] = "";
+	assert(ampfp4_parse_init(b.buf, b.len, &init, error, sizeof(error)));
+	assert(init.is_ec3);
+	assert(init.eac3);
+	assert(!init.is_alac);
+	assert(init.channels == 6);
+	assert(init.sample_rate == 48000);
+	free(b.buf);
+	puts("PASS E-AC-3 init: frma ec-3 recognised, 5.1/48 kHz kept for the stereo fold");
 }
 
 // moof{mfhd,traf{tfhd,trun}} followed by mdat. No senc: the samples are clear,
@@ -483,10 +562,60 @@ static void pick_filter_checks(void) {
 	puts("PASS variant pick keeps the hi-res rendition and drops what cannot fit");
 }
 
+// Dolby Atmos is the E-AC-3 rendition in the master, named by an
+// `audio-atmos` group or an ec-3 CODECS attribute. It is quality 4; when a
+// track has no Atmos variant the ladder steps to the stereo lossless tier,
+// then to AAC.
+static void pick_atmos_checks(void) {
+	const char *master =
+		"#EXTM3U\n"
+		"#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=258769,BANDWIDTH=270006,CODECS=\"mp4a.40.2\","
+		"AUDIO=\"audio-stereo-256\"\n"
+		"aac256.m3u8\n"
+		"#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=768000,BANDWIDTH=800000,CODECS=\"ec-3\","
+		"AUDIO=\"audio-atmos-2768\"\n"
+		"atmos.m3u8\n"
+		"#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=2843645,BANDWIDTH=3097138,CODECS=\"alac\","
+		"AUDIO=\"audio-alac-stereo-96000-24\"\n"
+		"alac96.m3u8\n"
+		"#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=1710975,BANDWIDTH=1868094,CODECS=\"alac\","
+		"AUDIO=\"audio-alac-stereo-48000-24\"\n"
+		"alac48.m3u8\n";
+	const char *no_atmos =
+		"#EXTM3U\n"
+		"#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=258769,BANDWIDTH=270006,CODECS=\"mp4a.40.2\"\n"
+		"aac256.m3u8\n"
+		"#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=1710975,BANDWIDTH=1868094,CODECS=\"alac\","
+		"AUDIO=\"audio-alac-stereo-48000-24\"\n"
+		"alac48.m3u8\n";
+	char url[640];
+	assert(amphls_pick_variant(master, "http://x/P_default.m3u8", AMPHLS_CODEC_EC3, url,
+							   sizeof(url), 0, 0, 0) &&
+		   strstr(url, "atmos.m3u8"));
+	config_set_int("applemusic", "quality", 4);
+	assert(amphls_preferred_codec() == AMPHLS_CODEC_EC3);
+	assert(amphls_pick_preferred(master, "http://x/P_default.m3u8", url, sizeof(url), 0, 0, 0) &&
+		   strstr(url, "atmos.m3u8"));
+	// No Atmos in this master: the lossless 48 kHz rendition is the next rung.
+	assert(amphls_pick_preferred(no_atmos, "http://x/P_default.m3u8", url, sizeof(url), 0, 0, 0) &&
+		   strstr(url, "alac48.m3u8"));
+	// A plain ec-3 variant with no AUDIO group is still E-AC-3.
+	const char *plain =
+		"#EXTM3U\n"
+		"#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=768000,BANDWIDTH=800000,CODECS=\"ec-3\"\n"
+		"plain-atmos.m3u8\n";
+	assert(amphls_pick_variant(plain, "http://x/P_default.m3u8", AMPHLS_CODEC_EC3, url,
+							   sizeof(url), 0, 0, 0) &&
+		   strstr(url, "plain-atmos.m3u8"));
+	config_set_int("applemusic", "quality", 0);
+	puts("PASS Atmos/E-AC-3 classification, quality 4 and the lossless fallback");
+}
+
 int main(void) {
 	setvbuf(stdout, NULL, _IONBF, 0);
 
 	pick_filter_checks();
+	ec3_init_parse_check();
 
 	build_init(&g_init);
 	build_segment(&g_seg);
@@ -512,6 +641,7 @@ int main(void) {
 	(void)config_init(config_path); // no file yet: defaults are fine
 	config_set_int("applemusic", "translate", 1);
 	config_set_int("applemusic", "decrypt_port", dec_port);
+	pick_atmos_checks();
 	config_set_int("applemusic", "quality", 2);
 	config_set("applemusic", "storefront", "jp");
 

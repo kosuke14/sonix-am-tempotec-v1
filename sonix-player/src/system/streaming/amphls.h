@@ -15,7 +15,8 @@
 typedef enum {
 	AMPHLS_CODEC_AAC = 0,	 // audio-stereo-<rate>: AAC-LC, the device's default
 	AMPHLS_CODEC_HE_AAC,	 // audio-HE-stereo-<rate>: the fallback that fits
-	AMPHLS_CODEC_ALAC,		 // audio-alac-...: noted for later, not played yet
+	AMPHLS_CODEC_ALAC,		 // audio-alac-...: the lossless rendition
+	AMPHLS_CODEC_EC3,		 // audio-atmos/audio-ec3/audio-ac3: E-AC-3 or AC-3
 	AMPHLS_CODEC_COUNT,
 } amphls_codec_t;
 
@@ -67,9 +68,9 @@ bool amphls_pick_variant(const char *master_text, const char *master_url, amphls
 						 char *variant_url, size_t variant_size, size_t max_fragment_bytes,
 						 int alac_rate_cap, int alac_rate_floor);
 
-// The codec the [applemusic] quality setting asks for (AAC 256, HE-AAC 64 or
-// the lossless ALAC rendition), and a pick that tries it first and falls back
-// to the playable codecs below it. The same fragment-size cap as
+// The codec the [applemusic] quality setting asks for (AAC 256, HE-AAC 64,
+// the lossless ALAC rendition, or the Dolby Atmos/AC-3 E-AC-3 rendition), and
+// a pick that tries it first and falls back to the playable codecs below it. The same fragment-size cap as
 // amphls_pick_variant() applies to every choice.
 amphls_codec_t amphls_preferred_codec(void);
 

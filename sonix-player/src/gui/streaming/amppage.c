@@ -48,7 +48,7 @@ static lv_obj_t *report_card, *report_switch;
 static lv_obj_t *singlestep_card, *singlestep_switch;
 static lv_obj_t *quality_card, *lyrics_card, *lyrics_switch, *note_quality, *note_2fa,
 	*note_settings;
-static lv_obj_t *quality_pill[4], *quality_pills_parent;
+static lv_obj_t *quality_pill[5], *quality_pills_parent;
 static lv_obj_t *login_user_field, *login_pass_field, *login_eye_icon, *remember_switch;
 static lv_obj_t *edit_field, *edit_title;
 static keyboard_t *keyboard, *login_keyboard;
@@ -643,7 +643,7 @@ static void settings_refresh(void) {
 	}
 	// The quality pills: the current setting is the lit one.
 	int quality = config_get_int("applemusic", "quality", 0);
-	for (int i = 0; i < 4; i++) {
+	for (int i = 0; i < 5; i++) {
 		settingsrow_pill_active(quality_pill[i], i == quality);
 	}
 	if (report_switch) {
@@ -1711,8 +1711,8 @@ void amppage_init(gui_config_t *cfg) {
 	settingsrow_add_icon(guest_row, &icon_download, THEME_SEMANTIC_CYAN);
 	note_guest = add_note(container, "amp_guest_note");
 
-	// Sound quality: AAC 256, the data-saver HE-AAC, or the lossless ALAC
-	// rendition. Dolby Atmos exists in the master too and is not offered.
+	// Sound quality: AAC 256, the data-saver HE-AAC, the lossless ALAC
+	// renditions, or Dolby Atmos (the E-AC-3 bed).
 	quality_card = settingsrow_pills(container, "amp_quality", &quality_pills_parent);
 	quality_pill[0] = settingsrow_pill_text(quality_pills_parent, tr("amp_quality_aac"), 0,
 		quality_pill_cb);
@@ -1721,6 +1721,8 @@ void amppage_init(gui_config_t *cfg) {
 	quality_pill[2] = settingsrow_pill_text(quality_pills_parent, tr("amp_quality_lossless"), 2,
 		quality_pill_cb);
 	quality_pill[3] = settingsrow_pill_text(quality_pills_parent, tr("amp_quality_hires"), 3,
+		quality_pill_cb);
+	quality_pill[4] = settingsrow_pill_text(quality_pills_parent, tr("amp_quality_atmos"), 4,
 		quality_pill_cb);
 	note_quality = add_note(container, "amp_quality_note");
 

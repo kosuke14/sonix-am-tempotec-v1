@@ -300,7 +300,11 @@ static bool plain_init(const uint8_t *init, size_t init_len, const ampfp4_init_t
 	size_t entry_header = 36; // box header + AudioSampleEntry fixed fields
 	uint8_t *children = NULL;
 	size_t children_len = 0, children_cap = 0;
-	if (parsed->is_alac) {
+	if (parsed->is_ec3) {
+		// E-AC-3 and AC-3 are self-describing: the syncframes carry the
+		// configuration, so the plain entry has no esds or dac3/dec3 child.
+		// The type is the one the frma named, not the `enca` wrapper.
+	} else if (parsed->is_alac) {
 		// The ALAC stream: the plain sample entry carries the 24-byte
 		// ALACSpecificConfig in an `alac` box (version/flags + config),
 		// not an esds.
@@ -351,7 +355,10 @@ static bool plain_init(const uint8_t *init, size_t init_len, const ampfp4_init_t
 	memcpy(buf + before, entry_begin, entry_header);
 	if (memcmp(buf + before + 4, "enca", 4) == 0 ||
 		memcmp(buf + before + 4, "drms", 4) == 0) {
-		memcpy(buf + before + 4, parsed->is_alac ? "alac" : "mp4a", 4);
+		const char *plain = parsed->is_alac ? "alac"
+						   : parsed->is_ec3 ? (parsed->eac3 ? "ec-3" : "ac-3")
+											: "mp4a";
+		memcpy(buf + before + 4, plain, 4);
 	}
 	// patch the entry size
 	uint32_t be_size = (uint32_t)new_entry_len;

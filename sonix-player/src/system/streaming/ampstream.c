@@ -646,14 +646,19 @@ static bool amp_source_open(streambridge_source_t *src, char *error, size_t erro
 		return false;
 	}
 	// Lossless on this service lives only in the _default master. When the
-	// dispatch's master has no variant inside the quality's ALAC tier, try
-	// the sibling before settling for any lossy fallback.
+	// dispatch's master has no variant of the chosen kind -- the lossless
+	// tier, or the Atmos rendition -- try the sibling before settling for
+	// the lossy fallback. An Atmos track is in the dispatch master itself,
+	// so the probe only fetches _default when there is nothing to pick.
 	int tier_cap = 0, tier_floor = 0;
 	amphls_alac_tier(&tier_cap, &tier_floor);
-	if (amphls_preferred_codec() == AMPHLS_CODEC_ALAC) {
+	amphls_codec_t preferred = amphls_preferred_codec();
+	if (preferred == AMPHLS_CODEC_ALAC || preferred == AMPHLS_CODEC_EC3) {
 		char probe[640];
-		if (!amphls_pick_variant((const char *)st->text, master_url, AMPHLS_CODEC_ALAC, probe,
-								 sizeof(probe), pick_budget(), tier_cap, tier_floor)) {
+		int probe_cap = preferred == AMPHLS_CODEC_ALAC ? tier_cap : 0;
+		int probe_floor = preferred == AMPHLS_CODEC_ALAC ? tier_floor : 0;
+		if (!amphls_pick_variant((const char *)st->text, master_url, preferred, probe,
+								 sizeof(probe), pick_budget(), probe_cap, probe_floor)) {
 			char alt[640];
 			if (default_master_url(master_url, alt, sizeof(alt))) {
 				if (fetch_text(src, alt, st->text, AMP_TEXT_SIZE, &len, error, error_size)) {

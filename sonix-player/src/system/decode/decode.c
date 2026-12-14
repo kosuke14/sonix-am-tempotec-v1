@@ -2557,6 +2557,7 @@ static decoder_t *decoder_open_buffered(const char *path, decode_format_t format
 		}
 		dec->impl.adtsb->duration = duration;
 		break;
+#ifndef SONIX_NO_EC3
 	case DECODE_FORMAT_EC3_STREAM: {
 		// Apple Music's E-AC-3: one marker+length record per access unit.
 		// The syncframe carries everything, so the decoder opens on the
@@ -2589,6 +2590,7 @@ static decoder_t *decoder_open_buffered(const char *path, decode_format_t format
 		}
 		break;
 	}
+#endif
 	default:
 		free(dec);
 		release_buffered(source, path);
@@ -3287,6 +3289,7 @@ static uint64_t decoder_read_s16_inner(decoder_t *dec, uint64_t frame_count, sho
 		}
 		return written;
 	}
+#endif
 
 	case DECODE_FORMAT_ALAC_MP4: {
 		// The samples are already left-justified in 32 bits: they are narrowed
@@ -3370,7 +3373,6 @@ static uint64_t decoder_read_s16_inner(decoder_t *dec, uint64_t frame_count, sho
 		s->pos += written;
 		return written;
 	}
-#endif
 
 	default:
 		return 0;

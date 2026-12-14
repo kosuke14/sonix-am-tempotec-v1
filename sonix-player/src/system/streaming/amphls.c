@@ -105,10 +105,16 @@ static bool tag_attribute(const char *line, const char *name, char *out, size_t 
 // ---------------------------------------------------------------------------
 
 // The AUDIO group of an enhanced-HLS variant ("audio-stereo-256") or the
-// CODECS attribute of a plain one ("mp4a.40.2"). The device plays AAC-LC and
-// HE-AAC; ALAC is recognised so a pick can refuse it cleanly rather than
-// mistaking it for something else.
+// CODECS attribute of a plain one ("mp4a.40.2"). The device plays AAC-LC,
+// HE-AAC, ALAC and (through the vendored AC-3 front end) E-AC-3/AC-3, so all
+// four are named here; the Atmos group is the E-AC-3 one with a JOC object
+// layer this decoder ignores and the spatial filter virtualises.
 static amphls_codec_t classify(const char *value) {
+	if (strstr(value, "atmos") || strncmp(value, "audio-ec3", 9) == 0 ||
+		strncmp(value, "audio-ac3", 9) == 0 || strstr(value, "ec-3") ||
+		strstr(value, "ac-3")) {
+		return AMPHLS_CODEC_EC3;
+	}
 	if (strncmp(value, "audio-HE-stereo", 15) == 0) {
 		return AMPHLS_CODEC_HE_AAC;
 	}
@@ -124,7 +130,7 @@ static amphls_codec_t classify(const char *value) {
 	if (strstr(value, "mp4a.40.5")) {
 		return AMPHLS_CODEC_HE_AAC;
 	}
-	return AMPHLS_CODEC_COUNT; // everything else: atmos, ac-3, ec-3, video
+	return AMPHLS_CODEC_COUNT; // everything else: video, subtitles
 }
 
 // ---------------------------------------------------------------------------
@@ -439,10 +445,12 @@ const char *amphls_key_for(const amphls_playlist_t *list, int index) {
 // ---------------------------------------------------------------------------
 
 // [applemusic] quality: 0 = AAC 256 (the master's default pick), 1 = the
-// data-saver HE-AAC 64, 2 = the lossless ALAC variant. The pick only names
-// the rendition; whether the stream opens is the producer's business, which
-// falls back to AAC when lossless is not in the master or cannot be
-// decrypted. Dolby Atmos exists in the master too and is not a choice.
+// data-saver HE-AAC 64, 2/3 = the lossless ALAC variants, 4 = the Dolby
+// Atmos / E-AC-3 rendition. The pick only names the rendition; whether the
+// stream opens is the producer's business, which falls back down the ladder
+// when a rendition is not in the master or cannot be decrypted. Atmos plays
+// its 5.1/7.1 bed: the JOC objects are not decoded by the bundled E-AC-3
+// front end, and the Spatial Audio filter virtualises the bed.
 amphls_codec_t amphls_preferred_codec(void) {
 	int q = config_get_int("applemusic", "quality", 0);
 	if (q == 1) {
@@ -450,6 +458,9 @@ amphls_codec_t amphls_preferred_codec(void) {
 	}
 	if (q == 2 || q == 3) {
 		return AMPHLS_CODEC_ALAC; // the tier (rate window) rides amphls_alac_tier()
+	}
+	if (q == 4) {
+		return AMPHLS_CODEC_EC3;
 	}
 	return AMPHLS_CODEC_AAC;
 }
@@ -468,23 +479,36 @@ void amphls_alac_tier(int *cap, int *floor) {
 bool amphls_pick_preferred(const char *master_text, const char *master_url, char *variant_url,
 		size_t variant_size, size_t max_fragment_bytes,
 		int alac_rate_cap, int alac_rate_floor) {
-	// The tier ladder: Hi-Res steps down to Lossless before it steps down
-	// to AAC, and Lossless steps to AAC. The ALAC rate window rides each
-	// rung so the tiers stay honest as the pick descends.
-	amphls_codec_t ladder[3] = {amphls_preferred_codec(), AMPHLS_CODEC_AAC,
-								AMPHLS_CODEC_HE_AAC};
-	int caps[3] = {alac_rate_cap, 48000, 0};
-	int floors[3] = {alac_rate_floor, 0, 0};
-	int n = 1;
-	if (ladder[0] != AMPHLS_CODEC_AAC) {
-		ladder[n++] = AMPHLS_CODEC_AAC;
-		caps[1] = 48000;
-		floors[1] = 0;
+	// The tier ladder: Hi-Res steps down to Lossless before it steps down to
+	// AAC, Lossless steps to AAC, and Atmos steps to the stereo lossless
+	// rendition first. The ALAC rate window rides each rung so the tiers stay
+	// honest as the pick descends.
+	amphls_codec_t ladder[4];
+	int caps[4];
+	int floors[4];
+	int n = 0;
+	amphls_codec_t pref = amphls_preferred_codec();
+	ladder[n] = pref;
+	caps[n] = alac_rate_cap;
+	floors[n] = alac_rate_floor;
+	n++;
+	if (pref == AMPHLS_CODEC_EC3) {
+		ladder[n] = AMPHLS_CODEC_ALAC;
+		caps[n] = 48000;
+		floors[n] = 0;
+		n++;
 	}
-	if (ladder[0] != AMPHLS_CODEC_HE_AAC) {
-		ladder[n++] = AMPHLS_CODEC_HE_AAC;
-		caps[2] = 0;
-		floors[2] = 0;
+	if (pref != AMPHLS_CODEC_AAC) {
+		ladder[n] = AMPHLS_CODEC_AAC;
+		caps[n] = 48000;
+		floors[n] = 0;
+		n++;
+	}
+	if (pref != AMPHLS_CODEC_HE_AAC) {
+		ladder[n] = AMPHLS_CODEC_HE_AAC;
+		caps[n] = 0;
+		floors[n] = 0;
+		n++;
 	}
 	for (int i = 0; i < n; i++) {
 		if (amphls_pick_variant(master_text, master_url, ladder[i], variant_url,
