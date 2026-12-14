@@ -320,7 +320,7 @@ $(BUILD)/test_swvolume: $(SWVOL_SRC) $(ROOT)/src/system/audio/swvolume.h \
 
 # The graphic EQ, PEQ and MSEB on stereo PCM -- the same eq_process() radio
 # stations go through. Plain C, no ALSA and no LVGL.
-EQ_SRC = test_eq.c $(ROOT)/src/system/audio/eq.c $(ROOT)/src/system/core/config.c $(ROOT)/src/system/addons/addons.c
+EQ_SRC = test_eq.c $(ROOT)/src/system/audio/eq.c $(ROOT)/src/system/audio/spatial.c $(ROOT)/src/system/core/config.c $(ROOT)/src/system/addons/addons.c
 .PHONY: eq
 eq: $(BUILD)/test_eq
 	$(BUILD)/test_eq
@@ -328,6 +328,16 @@ eq: $(BUILD)/test_eq
 $(BUILD)/test_eq: $(EQ_SRC) $(ROOT)/src/system/audio/eq.h $(ROOT)/src/system/core/config.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(EQ_SRC) $(LDFLAGS) $(LDLIBS)
+
+# Spatial Audio: a pure DSP stage over stereo PCM -- no ALSA, no LVGL.
+SPATIAL_SRC = test_spatial.c $(ROOT)/src/system/audio/spatial.c $(ROOT)/src/system/core/config.c $(ROOT)/src/system/addons/addons.c
+.PHONY: spatial
+spatial: $(BUILD)/test_spatial
+	$(BUILD)/test_spatial
+
+$(BUILD)/test_spatial: $(SPATIAL_SRC) $(ROOT)/src/system/audio/spatial.h $(ROOT)/src/system/core/config.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(SPATIAL_SRC) $(LDFLAGS) $(LDLIBS)
 
 # Equal-power Q15 crossfade mixer, stateful resampler/channel-mapper,
 # ReplayGain Q15 precomputation, and deterministic shuffle-repeat look-ahead.
@@ -434,7 +444,7 @@ $(BUILD)/test_usbdac_eq: test_usbdac_eq.c $(ROOT)/src/system/audio/usbdac.c \
                          $(ROOT)/src/system/core/config.c $(ROOT)/src/system/core/config.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CPPFLAGS) -Istubs $(CFLAGS) -o $@ test_usbdac_eq.c \
-		$(ROOT)/src/system/audio/eq.c $(ROOT)/src/system/core/config.c $(ROOT)/src/system/addons/addons.c $(LDFLAGS) $(LDLIBS)
+		$(ROOT)/src/system/audio/eq.c $(ROOT)/src/system/audio/spatial.c $(ROOT)/src/system/core/config.c $(ROOT)/src/system/addons/addons.c $(LDFLAGS) $(LDLIBS)
 
 # The opt-in USB DAC low-latency profile: off by default, persistent across a
 # simulated restart, and compatible with the existing manual buffer override.
@@ -451,7 +461,7 @@ $(BUILD)/test_usbdac_latency: test_usbdac_latency.c $(ROOT)/src/system/audio/usb
                               $(ROOT)/src/system/core/config.c $(ROOT)/src/system/core/config.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CPPFLAGS) -Istubs $(CFLAGS) -o $@ test_usbdac_latency.c \
-		$(ROOT)/src/system/audio/eq.c $(ROOT)/src/system/core/config.c $(ROOT)/src/system/addons/addons.c $(LDFLAGS) $(LDLIBS)
+		$(ROOT)/src/system/audio/eq.c $(ROOT)/src/system/audio/spatial.c $(ROOT)/src/system/core/config.c $(ROOT)/src/system/addons/addons.c $(LDFLAGS) $(LDLIBS)
 
 .PHONY: usbdac-gadget
 usbdac-gadget: $(BUILD)/test_usbdac_gadget
@@ -1489,7 +1499,7 @@ GAMES_OBJ = $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(GAMES_SRC)) \
 # gain, Q) on the real page and DSP engine, with the shell and network AutoEq
 # browser stubbed. No audio device or network is needed.
 PEQPAGE_SRC = $(ROOT)/tests/ui/test_peq_profiles.c $(ROOT)/src/gui/audio/peqpage.c \
-              $(ROOT)/src/system/audio/eq.c $(ROOT)/src/system/addons/addons.c \
+              $(ROOT)/src/system/audio/eq.c $(ROOT)/src/system/audio/spatial.c $(ROOT)/src/system/addons/addons.c \
               $(ROOT)/src/gui/shell/settingsrow.c \
               $(ROOT)/src/gui/shell/theme.c $(ROOT)/src/gui/shell/icons.c \
               $(ROOT)/src/gui/board_profile.c $(ROOT)/src/system/core/config.c \

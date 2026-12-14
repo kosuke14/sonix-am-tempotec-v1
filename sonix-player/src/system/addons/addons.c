@@ -47,6 +47,7 @@ static const addon_t ADDONS[] = {
 	{"autoeq", "addon_autoeq_label", "addon_autoeq_note", "plugins_section_features"},
 	{"mono", "musicsettings_mono_audio", "addon_mono_note", "plugins_section_features"},
 	{"soundfield", "musicsettings_soundfield", "addon_soundfield_note", "plugins_section_features"},
+	{"spatial", "musicsettings_spatial", "addon_spatial_note", "plugins_section_features"},
 	{"crossfeed", "musicsettings_crossfeed", "addon_crossfeed_note", "plugins_section_features"},
 	{"channel_balance", "musicsettings_channel_balance", "addon_channel_balance_note", "plugins_section_features"},
 	{"volume_limit", "musicsettings_volume_limit", "addon_volume_limit_note", "plugins_section_features"},
@@ -115,6 +116,7 @@ static bool addon_is_default_on(const char *id) {
 	if (strcmp(id, "mseb") == 0) return true;
 	if (strcmp(id, "mono") == 0) return true;
 	if (strcmp(id, "soundfield") == 0) return true;
+	if (strcmp(id, "spatial") == 0) return true;
 	if (strcmp(id, "crossfeed") == 0) return true;
 	if (strcmp(id, "channel_balance") == 0) return true;
 	if (strcmp(id, "volume_limit") == 0) return true;

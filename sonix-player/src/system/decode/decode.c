@@ -829,7 +829,7 @@ static bool ec3_open_state(decoder_t *dec, const char *filepath) {
 		return false;
 	}
 	dec->impl.ec3 = s;
-	dec->channels = s->channels;
+	dec->channels = s->channels > 2 ? 2 : s->channels;
 	dec->sample_rate = s->sample_rate;
 	dec->total_pcm_frames = s->frame_cum[s->frame_count - 1];
 	return true;
@@ -837,6 +837,81 @@ static bool ec3_open_state(decoder_t *dec, const char *filepath) {
 
 // Decodes until PCM is available or the stream ends. Frames that fail (a
 // damaged syncframe) are stepped over, as the decoder itself would.
+// The stereo fold-down of one decoded E-AC-3 frame. The device's output is
+// two channels, so a 5.1/7.1 frame is mixed here with the standard Dolby
+// coefficients -- centre and surrounds at -3 dB, LFE left out -- instead of
+// being handed to ALSA as six channels it cannot route. Mono stays mono and
+// stereo is copied, so the caller's channel count is the return value.
+static int ec3_mix_to_s16(const float *pcm, int channels, int frames, const int plan[9], short *out) {
+	if (!pcm || !out || channels <= 0 || frames <= 0) {
+		return 0;
+	}
+	int fl = plan[0], fr = plan[1], fc = plan[2], bl = plan[4], br = plan[5],
+		sl = plan[6], sr = plan[7], bc = plan[8];
+	if (channels <= 2 || fl < 0 || fr < 0) {
+		int total = channels * frames;
+		for (int i = 0; i < total; i++) {
+			float v = pcm[i];
+			if (v > 1.0f) {
+				v = 1.0f;
+			} else if (v < -1.0f) {
+				v = -1.0f;
+			}
+			int sample = (int)(v * 32768.0f + (v >= 0 ? 0.5f : -0.5f));
+			if (sample > 32767) {
+				sample = 32767;
+			} else if (sample < -32768) {
+				sample = -32768;
+			}
+			out[i] = (short)sample;
+		}
+		return channels;
+	}
+	const float k = 0.70710678f; // -3 dB
+	for (int i = 0; i < frames; i++) {
+		const float *f = pcm + (size_t)i * channels;
+		float l = f[fl];
+		float r = f[fr];
+		if (fc >= 0) {
+			float c = f[fc] * k;
+			l += c;
+			r += c;
+		}
+		if (bl >= 0) {
+			l += f[bl] * k;
+		}
+		if (br >= 0) {
+			r += f[br] * k;
+		}
+		if (sl >= 0) {
+			l += f[sl] * k;
+		}
+		if (sr >= 0) {
+			r += f[sr] * k;
+		}
+		if (bc >= 0) {
+			l += f[bc] * k;
+			r += f[bc] * k;
+		}
+		// Half gain leaves headroom for the sum; the clamp catches the rest.
+		l *= 0.5f;
+		r *= 0.5f;
+		if (l > 1.0f) {
+			l = 1.0f;
+		} else if (l < -1.0f) {
+			l = -1.0f;
+		}
+		if (r > 1.0f) {
+			r = 1.0f;
+		} else if (r < -1.0f) {
+			r = -1.0f;
+		}
+		out[i * 2] = (short)(int)(l * 32768.0f + (l >= 0 ? 0.5f : -0.5f));
+		out[i * 2 + 1] = (short)(int)(r * 32768.0f + (r >= 0 ? 0.5f : -0.5f));
+	}
+	return 2;
+}
+
 static bool ec3_fill(decoder_t *dec) {
 	ec3_state_t *s = dec->impl.ec3;
 	for (;;) {
@@ -857,9 +932,12 @@ static bool ec3_fill(decoder_t *dec) {
 		if (ec3dec_decode(s->dec, s->frame, len, &pcm, &ch, &rate, &frames) < 0 || !pcm || ch <= 0 ||
 			frames <= 0)
 			continue;
-		if (ch != dec->channels || (rate > 0 && rate != dec->sample_rate))
+		int plan[9];
+		ec3dec_plan(s->dec, plan);
+		int out_ch = (ch > 2 && plan[0] >= 0 && plan[1] >= 0) ? 2 : ch;
+		if (out_ch != dec->channels || (rate > 0 && rate != dec->sample_rate))
 			continue; // a format change mid-file: not something to paper over
-		int need = ch * frames;
+		int need = out_ch * frames;
 		if (need > s->pcm_cap) {
 			short *p = realloc(s->pcm, (size_t)need * sizeof(short));
 			if (!p)
@@ -867,19 +945,7 @@ static bool ec3_fill(decoder_t *dec) {
 			s->pcm = p;
 			s->pcm_cap = need;
 		}
-		for (int i = 0; i < need; i++) {
-			float v = pcm[i];
-			if (v > 1.0f)
-				v = 1.0f;
-			else if (v < -1.0f)
-				v = -1.0f;
-			int sample = (int)(v * 32768.0f + (v >= 0 ? 0.5f : -0.5f));
-			if (sample > 32767)
-				sample = 32767;
-			else if (sample < -32768)
-				sample = -32768;
-			s->pcm[i] = (short)sample;
-		}
+		ec3_mix_to_s16(pcm, ch, frames, plan, s->pcm);
 		s->pcm_frames = frames;
 		s->pcm_read = 0;
 
@@ -955,13 +1021,18 @@ static bool ec3stream_fill(decoder_t *dec) {
 		if (ec3dec_decode(s->dec, s->au, (int)len, &pcm, &ch, &rate, &frames) < 0 ||
 		    !pcm || frames <= 0)
 			continue;
+		int plan[9];
+		ec3dec_plan(s->dec, plan);
+		int out_ch = (ch > 2 && plan[0] >= 0 && plan[1] >= 0) ? 2 : ch;
 		if (dec->channels <= 0) {
-			dec->channels = ch;
-			dec->sample_rate = rate;
-			if (!dec->total_pcm_frames && s->duration > 0 && rate > 0)
-				dec->total_pcm_frames = (uint64_t)(s->duration * rate);
+			dec->channels = out_ch;
 		}
-		int need = ch * frames;
+		if (dec->sample_rate <= 0) {
+			dec->sample_rate = rate;
+		}
+		if (!dec->total_pcm_frames && s->duration > 0 && rate > 0)
+			dec->total_pcm_frames = (uint64_t)(s->duration * rate);
+		int need = out_ch * frames;
 		if (need > s->pcm_cap) {
 			short *p = realloc(s->pcm, (size_t)need * sizeof(short));
 			if (!p)
@@ -969,19 +1040,7 @@ static bool ec3stream_fill(decoder_t *dec) {
 			s->pcm = p;
 			s->pcm_cap = need;
 		}
-		for (int i = 0; i < need; i++) {
-			float v = pcm[i];
-			if (v > 1.0f)
-				v = 1.0f;
-			else if (v < -1.0f)
-				v = -1.0f;
-			int sample = (int)(v * 32768.0f + (v >= 0 ? 0.5f : -0.5f));
-			if (sample > 32767)
-				sample = 32767;
-			else if (sample < -32768)
-				sample = -32768;
-			s->pcm[i] = (short)sample;
-		}
+		ec3_mix_to_s16(pcm, ch, frames, plan, s->pcm);
 		s->pcm_frames = frames;
 		s->pcm_read = 0;
 		return true;
@@ -1012,9 +1071,14 @@ static bool mp4ec3_fill(decoder_t *dec) {
 		const float *pcm = NULL;
 		int ch = 0, rate = 0, frames = 0;
 		if (ec3dec_decode(s->dec, s->au, n, &pcm, &ch, &rate, &frames) < 0 || !pcm ||
-			ch != dec->channels || frames <= 0)
+			frames <= 0)
 			continue;
-		int need = ch * frames;
+		int plan[9];
+		ec3dec_plan(s->dec, plan);
+		int out_ch = (ch > 2 && plan[0] >= 0 && plan[1] >= 0) ? 2 : ch;
+		if (out_ch != dec->channels)
+			continue;
+		int need = out_ch * frames;
 		if (need > s->pcm_cap) {
 			short *p = realloc(s->pcm, (size_t)need * sizeof(short));
 			if (!p)
@@ -1022,19 +1086,7 @@ static bool mp4ec3_fill(decoder_t *dec) {
 			s->pcm = p;
 			s->pcm_cap = need;
 		}
-		for (int i = 0; i < need; i++) {
-			float v = pcm[i];
-			if (v > 1.0f)
-				v = 1.0f;
-			else if (v < -1.0f)
-				v = -1.0f;
-			int sample = (int)(v * 32768.0f + (v >= 0 ? 0.5f : -0.5f));
-			if (sample > 32767)
-				sample = 32767;
-			else if (sample < -32768)
-				sample = -32768;
-			s->pcm[i] = (short)sample;
-		}
+		ec3_mix_to_s16(pcm, ch, frames, plan, s->pcm);
 		s->pcm_frames = frames;
 		s->pcm_read = 0;
 		if (s->skip) {
@@ -2530,7 +2582,7 @@ static decoder_t *decoder_open_buffered(const char *path, decode_format_t format
 		dec->impl.ec3s = s;
 		// The init segment's entry is a hint; the first syncframe settles
 		// the real rate and channel count.
-		dec->channels = amp_info.channels > 0 ? amp_info.channels : 2;
+		dec->channels = amp_info.channels > 2 ? 2 : (amp_info.channels > 0 ? amp_info.channels : 2);
 		dec->sample_rate = amp_info.sample_rate;
 		if (duration > 0 && dec->sample_rate > 0) {
 			dec->total_pcm_frames = (uint64_t)duration * (uint64_t)dec->sample_rate;
@@ -2861,7 +2913,7 @@ static decoder_t *decoder_open_file(const char *filepath, decode_format_t format
 			s->frame_samples = info.samples;
 			dec->format = DECODE_FORMAT_EC3_MP4;
 			dec->impl.ec3m = s;
-			dec->channels = info.channels;
+			dec->channels = info.channels > 2 ? 2 : info.channels;
 			dec->sample_rate = info.sample_rate;
 			dec->total_pcm_frames = (uint64_t)s->frame_total * (uint64_t)info.samples;
 			break;

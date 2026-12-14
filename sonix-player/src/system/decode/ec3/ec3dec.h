@@ -26,6 +26,12 @@ int ec3dec_probe(const uint8_t *data, int len, ec3_info_t *info);
  * syntax is recognised from the syncframe itself. Returns NULL on failure. */
 ec3dec_t *ec3dec_open(int want_eac3);
 
+/* The output channel plan of the last decoded frame, as planar indices:
+ * 0 = FL, 1 = FR, 2 = FC, 3 = LFE, 4 = BL, 5 = BR, 6 = SL, 7 = SR, 8 = BC.
+ * An absent channel is -1. The caller uses this to fold a 5.1/7.1 frame down to the
+ * two channels the device has. */
+void ec3dec_plan(const ec3dec_t *d, int idx[9]);
+
 /* Decode one syncframe. On a decoded frame, *out receives a pointer owned by
  * the decoder (valid until the next call or close): *channels interleaved
  * float samples, *samples frames. Returns the number of input bytes consumed

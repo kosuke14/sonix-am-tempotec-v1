@@ -115,6 +115,17 @@ int ec3dec_decode(ec3dec_t *d, const uint8_t *data, int len,
 	return used;
 }
 
+void ec3dec_plan(const ec3dec_t *d, int idx[9])
+{
+	static const enum AVChannel order[9] = {
+		AV_CHAN_FRONT_LEFT, AV_CHAN_FRONT_RIGHT, AV_CHAN_FRONT_CENTER,
+		AV_CHAN_LOW_FREQUENCY, AV_CHAN_BACK_LEFT, AV_CHAN_BACK_RIGHT,
+		AV_CHAN_SIDE_LEFT, AV_CHAN_SIDE_RIGHT, AV_CHAN_BACK_CENTER,
+	};
+	for (int i = 0; i < 9; i++)
+		idx[i] = d ? av_channel_layout_index_from_channel(&d->avctx.ch_layout, order[i]) : -1;
+}
+
 int ec3dec_sample_rate(const ec3dec_t *d)
 {
 	return d ? d->avctx.sample_rate : 0;

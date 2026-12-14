@@ -12,6 +12,7 @@
 #include "src/system/audio/speed.h"
 #include "src/system/audio/swvolume.h"
 #include "src/system/audio/eq.h"
+#include "src/system/audio/spatial.h"
 #include "src/system/audio/decimate.h"
 #include "src/system/audio/usbaudio.h"
 #include "src/system/core/config.h"
@@ -3782,6 +3783,7 @@ static void play_wav_file(const char *filepath) {
 				// module sits at the end of the chain too, taking whatever the
 				// tone shaping left it and widening that.
 				soundfield_process((short *)buffer, frames_read, info.channels);
+				spatial_process((short *)buffer, frames_read, info.channels, info.sample_rate);
 				crossfeed_process((short *)buffer, frames_read, info.channels, info.sample_rate);
 				mono_process((short *)buffer, frames_read, info.channels);
 				balance_process((short *)buffer, frames_read, info.channels);
@@ -3791,6 +3793,7 @@ static void play_wav_file(const char *filepath) {
 							   pos_now, total_secs, false, 1.0);
 				eq_process_s32((int32_t *)buffer, frames_read, info.channels, info.sample_rate);
 				soundfield_process_s32((int32_t *)buffer, frames_read, info.channels);
+				spatial_process_s32((int32_t *)buffer, frames_read, info.channels, info.sample_rate);
 				crossfeed_process_s32((int32_t *)buffer, frames_read, info.channels, info.sample_rate);
 				mono_process_s32((int32_t *)buffer, frames_read, info.channels);
 				balance_process_s32((int32_t *)buffer, frames_read, info.channels);
@@ -4102,6 +4105,7 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 	// crossfade overlap.
 	if (!from_xfade) {
 		crossfeed_reset();
+		spatial_reset();
 	}
 
 	// DoP: the frames are DSD bits with a marker byte the DAC watches for, not
@@ -4360,6 +4364,7 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 			// the point just left, which without this is heard crossing from
 			// one ear to the other.
 			crossfeed_reset();
+			spatial_reset();
 			if (decim_factor > 1) {
 				decimate_reset(&decim);
 			}
@@ -4591,6 +4596,7 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 							   pos_now, total_secs, passthrough, 1.0);
 				eq_process_s32((int32_t *)buffer, (int)frames_read, channels, out_rate);
 				soundfield_process_s32((int32_t *)buffer, (int)frames_read, channels);
+				spatial_process_s32((int32_t *)buffer, (int)frames_read, channels, out_rate);
 				// Crossfeed after soundfield and before balance: one widens the
 				// image, this pulls it back inside the head, and balance stays
 				// the last word on what reaches each ear.
@@ -4620,6 +4626,7 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 				eq_process((short *)buffer, (int)frames_read, channels, sample_rate);
 				// ...then the stereo width, at the end of the chain.
 				soundfield_process((short *)buffer, (int)frames_read, channels);
+				spatial_process((short *)buffer, (int)frames_read, channels, sample_rate);
 				// Crossfeed right after: what soundfield widened, this pulls
 				// back inside the head.
 				crossfeed_process((short *)buffer, (int)frames_read, channels, sample_rate);
