@@ -55,6 +55,7 @@ static void ai_ring_dump(arm_interp_t *ai);
 static uint32_t g_ring_pc[AI_RING], g_ring_w[AI_RING];
 static int g_ring_i;
 
+
 /* The stack sits between the heap and SSC. Besides providing normal
  * sp-relative frames, this preserves the ARM process's unsigned pointer
  * ordering; the obfuscated dispatch compares stack and image addresses. */
@@ -262,6 +263,7 @@ static void ai_ring_dump(arm_interp_t *ai) {
 	fprintf(stderr, "  r0=%08x r1=%08x r2=%08x r3=%08x r4=%08x r5=%08x\n",
 		ai->r[0], ai->r[1], ai->r[2], ai->r[3], ai->r[4], ai->r[5]);
 }
+
 
 static void ai_undef_op(arm_interp_t *ai, uint32_t w) {
 	fprintf(stderr, "arminterp: unhandled instruction %#x at pc=%#x\n",
@@ -2423,19 +2425,111 @@ neon_data:
 		return;
 	}
 other_simd:
-	/* NEON modified immediate (VMOV/VORR): bit 24 is the high
-	 * immediate bit, bits 11:8 the cmode (size and shift). */
-	if ((w & 0xfeb800b0) == 0xf2800010) {
+	/* VEXT: the concatenation (Vm:Vn) shifted down by imm4 bytes. */
+	if ((w & 0xffb00010) == 0xf2b00000) {
+		uint32_t Vd = ((w >> 18) & 0x10) | ((w >> 12) & 0xf);
+		uint32_t Vn = ((w >> 3) & 0x10) | ((w >> 16) & 0xf);
+		uint32_t Vm = ((w >> 1) & 0x10) | (w & 0xf);
+		uint32_t Q = (w >> 6) & 1;
+		uint32_t imm = (w >> 8) & 0xf;
+		int dlen = Q ? 16 : 8;
+		uint8_t tmp[16], tn[16], tm[16];
+		uint8_t *dst = ai_dreg(ai, Vd);
+		memcpy(tn, ai_dreg(ai, Vn), (size_t)dlen);
+		memcpy(tm, ai_dreg(ai, Vm), (size_t)dlen);
+		for (int i = 0; i < dlen; i++) {
+			uint32_t s = (uint32_t)i + imm;
+			tmp[i] = s < (uint32_t)dlen ? tn[s] : tm[s - dlen];
+		}
+		memcpy(dst, tmp, (size_t)dlen);
+		ai->r[15] = next;
+		return;
+	}
+	/* VREV64/32/16: reverse the element order inside each 64-bit
+	 * doubleword. bits 11:7 select the direction (64/32/16) and the
+	 * element size is bits 19:18 (the .8 forms are what the crypto
+	 * paths use). */
+	if ((w & 0xffb30010) == 0xf3b00000 &&
+	    ((w >> 7) & 0x1f) <= 2) {
+		uint32_t Vd = ((w >> 18) & 0x10) | ((w >> 12) & 0xf);
+		uint32_t Vm = ((w >> 1) & 0x10) | (w & 0xf);
+		uint32_t Q = (w >> 6) & 1;
+		uint32_t op = (w >> 7) & 0x1f;
+		uint32_t size = (w >> 18) & 3;
+		int dlen = Q ? 16 : 8;
+		int grp = op == 0 ? 8 : op == 1 ? 4 : op == 2 ? 2 : 0;
+		int esz = 1 << size;
+		uint8_t tmp[16];
+		if (!grp) {
+			ai_undef_op(ai, w);
+			return;
+		}
+		uint8_t *dst = ai_dreg(ai, Vd), *na = ai_dreg(ai, Vm);
+		memcpy(tmp, na, (size_t)dlen);
+		for (int i = 0; i < dlen; i += grp)
+			for (int e = 0; e < grp; e += esz)
+				memcpy(dst + i + e,
+				       tmp + i + (grp - esz - e), (size_t)esz);
+		ai->r[15] = next;
+		return;
+	}
+	/* VSHL (immediate): imm6 (bits 21:16) is the element size plus the
+	 * shift; values below 8 select the 64-bit lane with shift = imm6. */
+	if ((w & 0xff800f10) == 0xf2800510) {
+		uint32_t imm6 = (w >> 16) & 0x3f;
+		uint32_t Vd = ((w >> 18) & 0x10) | ((w >> 12) & 0xf);
+		uint32_t Q = (w >> 6) & 1;
+		int dlen = Q ? 16 : 8;
+		int esz, sh;
+		if (w & 0x80) {
+			esz = 64;
+			sh = (int)imm6;
+		} else if (imm6 >= 32) {
+			esz = 32;
+			sh = (int)imm6 - 32;
+		} else if (imm6 >= 16) {
+			esz = 16;
+			sh = (int)imm6 - 16;
+		} else if (imm6 >= 8) {
+			esz = 8;
+			sh = (int)imm6 - 8;
+		} else {
+			esz = 64;
+			sh = (int)imm6;
+		}
+		uint8_t *dst = ai_dreg(ai, Vd);
+		int eb = esz / 8;
+		for (int i = 0; i < dlen; i += eb) {
+			uint64_t v = 0;
+			for (int j = eb - 1; j >= 0; j--)
+				v = (v << 8) | dst[i + j];
+			if (esz == 64) {
+				v = sh >= 64 ? 0 : v << sh;
+			} else {
+				uint64_t m = (1ULL << esz) - 1;
+				v = (v << sh) & m;
+			}
+			for (int j = 0; j < eb; j++)
+				dst[i + j] = (uint8_t)(v >> (8 * j));
+		}
+		ai->r[15] = next;
+		return;
+	}
+	/* NEON modified immediate (VMOV/VMVN/VORR/VBIC): bit 24 is the high
+	 * immediate bit, bit 5 the complement form, bits 11:8 the cmode
+	 * (size and shift). */
+	if ((w & 0xfeb80090) == 0xf2800010) {
 		uint32_t cmode = (w >> 8) & 0xf;
 		uint32_t abc = ((w >> 24) & 1) << 7 |
 			       (((w >> 16) & 7) << 4) | (w & 0xf);
 		uint32_t Vd = ((w >> 18) & 0x10) | ((w >> 12) & 0xf);
 		uint32_t Q = (w >> 6) & 1;
+		uint32_t op = (w >> 5) & 1;
 		int dlen = Q ? 16 : 8;
 		uint8_t *dst = ai_dreg(ai, Vd);
 		uint8_t pat[4];
 		int esz;
-		if (cmode <= 7 || cmode >= 12) {
+		if (cmode <= 7 || (cmode >= 12 && cmode <= 13)) {
 			uint32_t v;
 			switch (cmode) {
 			case 0: case 1: v = abc; break;
@@ -2443,8 +2537,7 @@ other_simd:
 			case 4: case 5: v = abc << 16; break;
 			case 6: case 7: v = abc << 24; break;
 			case 12: v = 0xffu | (abc << 8); break;
-			case 13: v = 0xffffu | (abc << 16); break;
-			default: v = abc; break; /* 15: float immediate, not used */
+			default: v = 0xffffu | (abc << 16); break; /* 13 */
 			}
 			pat[0] = v; pat[1] = v >> 8;
 			pat[2] = v >> 16; pat[3] = v >> 24;
@@ -2458,10 +2551,13 @@ other_simd:
 			pat[0] = abc;
 			esz = 1;
 		}
-		int orr = cmode & 1; /* odd cmode is the VORR form */
+		int orr = cmode & 1; /* odd cmode is the ORR/BIC form */
 		for (int off = 0; off < dlen; off++) {
 			uint8_t v = pat[off % esz];
-			dst[off] = orr ? (dst[off] | v) : v;
+			if (op)
+				dst[off] = orr ? (dst[off] & ~v) : (uint8_t)~v;
+			else
+				dst[off] = orr ? (dst[off] | v) : v;
 		}
 		ai->r[15] = next;
 		return;
@@ -2494,24 +2590,38 @@ other_simd:
 			ai->r[15] = next;
 			return;
 		}
-		if (b2 == 1 && op_hi == 8 && op_lo == 0xc && a2 == 0) { /* VADD.i32 */
-			for (int i = 0; i < dlen; i += 4) {
-				uint32_t av, bv, v;
-				memcpy(&av, na + i, 4);
-				memcpy(&bv, nb + i, 4);
-				v = av + bv;
-				memcpy(dst + i, &v, 4);
+		if ((w & 0xff000000) == 0xf2000000 && op_hi == 8) { /* VADD */
+			int eb = 1 << sz;
+			int n = dlen / eb;
+			for (int i = 0; i < n; i++) {
+				uint64_t av = 0, bv = 0;
+				for (int j = eb - 1; j >= 0; j--) {
+					av = (av << 8) | na[i * eb + j];
+					bv = (bv << 8) | nb[i * eb + j];
+				}
+				uint64_t m = eb == 8 ? ~0ULL
+						     : ((1ULL << (8 * eb)) - 1);
+				uint64_t v = (av + bv) & m;
+				for (int j = 0; j < eb; j++)
+					dst[i * eb + j] = (uint8_t)(v >> (8 * j));
 			}
 			ai->r[15] = next;
 			return;
 		}
-		if (b2 == 1 && op_hi == 8 && op_lo == 4 && a2 == 1) { /* VSUB.i32 */
-			for (int i = 0; i < dlen; i += 4) {
-				uint32_t av, bv, v;
-				memcpy(&av, na + i, 4);
-				memcpy(&bv, nb + i, 4);
-				v = av - bv;
-				memcpy(dst + i, &v, 4);
+		if ((w & 0xff000000) == 0xf3000000 && op_hi == 8) { /* VSUB */
+			int eb = 1 << sz;
+			int n = dlen / eb;
+			for (int i = 0; i < n; i++) {
+				uint64_t av = 0, bv = 0;
+				for (int j = eb - 1; j >= 0; j--) {
+					av = (av << 8) | na[i * eb + j];
+					bv = (bv << 8) | nb[i * eb + j];
+				}
+				uint64_t m = eb == 8 ? ~0ULL
+						     : ((1ULL << (8 * eb)) - 1);
+				uint64_t v = (av - bv) & m;
+				for (int j = 0; j < eb; j++)
+					dst[i * eb + j] = (uint8_t)(v >> (8 * j));
 			}
 			ai->r[15] = next;
 			return;
@@ -2831,6 +2941,7 @@ uint32_t arm_interp_alloc(arm_interp_t *ai, size_t len) {
 	return p;
 }
 
+
 uint32_t arm_interp_call(arm_interp_t *ai, uint32_t func,
 			 const uint32_t *args, int nargs,
 			 const uint32_t *stack_args, int nstack) {
@@ -2859,6 +2970,13 @@ uint32_t arm_interp_call(arm_interp_t *ai, uint32_t func,
 	memset(g_ring_pc, 0, sizeof(g_ring_pc));
 	memset(g_ring_w, 0, sizeof(g_ring_w));
 	long steps = 0;
+	static uint32_t watch_val;
+	static int watch_state = -1;
+	if (watch_state < 0) {
+		const char *wv = getenv("AI_WATCH_VAL");
+		watch_val = wv ? (uint32_t)strtoul(wv, NULL, 0) : 0;
+		watch_state = watch_val ? 0 : 1;
+	}
 	ai->call_depth++;
 	while (ai->running) {
 		if (ai->r[15] == ai->ret_sentinel)
@@ -2867,7 +2985,42 @@ uint32_t arm_interp_call(arm_interp_t *ai, uint32_t func,
 			ai_ext_call(ai);
 			continue;
 		}
+		uint32_t prev_pc = ai->r[15];
+		uint32_t prev_w = 0;
+		{
+			static uint32_t probe_pc;
+			static int probe_hits;
+			static int probe_init;
+			if (!probe_init) {
+				probe_init = 1;
+				const char *pp = getenv("AI_PROBE_PC");
+				probe_pc = pp ? (uint32_t)strtoul(pp, NULL, 0) : 0;
+			}
+			if (probe_pc && prev_pc == probe_pc && probe_hits < 8) {
+				probe_hits++;
+				fprintf(stderr,
+					"PROBE pc=%08x r0=%08x r1=%08x r2=%08x r3=%08x r4=%08x r5=%08x r6=%08x r7=%08x r8=%08x r9=%08x r10=%08x r11=%08x r12=%08x sp=%08x lr=%08x cpsr=%08x\n",
+					prev_pc, ai->r[0], ai->r[1], ai->r[2],
+					ai->r[3], ai->r[4], ai->r[5], ai->r[6],
+					ai->r[7], ai->r[8], ai->r[9], ai->r[10],
+					ai->r[11], ai->r[12], ai->r[13],
+					ai->r[14], ai->cpsr);
+			}
+		}
+		if (!watch_state)
+			arm_interp_read(ai, prev_pc & ~1u, &prev_w, 4);
 		ai_step(ai);
+		if (!watch_state) {
+			for (int wr = 0; wr < 4; wr++) {
+				if (ai->r[wr] == watch_val) {
+					fprintf(stderr,
+						"watch: value %#x in r%d after pc=%#x w=%#x\n",
+						watch_val, wr, prev_pc, prev_w);
+					watch_state = 1;
+					break;
+				}
+			}
+		}
 		if (++steps > 400000000L) {
 			fprintf(stderr, "arminterp: step limit at pc=%#x\n",
 				ai->r[15]);
@@ -3065,6 +3218,23 @@ uint32_t arm_interp_img_lookup(arm_interp_t *ai, int img, const char *name) {
 		return 0;
 	return image_lookup(ai, ai->imgs[img].elf, ai->imgs[img].elf_len,
 			    ai->imgs[img].bias, name);
+}
+
+int arm_interp_last_image(arm_interp_t *ai) {
+	return ai && ai->nimgs ? ai->nimgs - 1 : -1;
+}
+
+uint32_t arm_interp_lookup(arm_interp_t *ai, const char *name) {
+	if (!ai)
+		return 0;
+	for (int i = 0; i < ai->nimgs; i++) {
+		uint32_t v = image_lookup(ai, ai->imgs[i].elf,
+					  ai->imgs[i].elf_len,
+					  ai->imgs[i].bias, name);
+		if (v)
+			return v;
+	}
+	return 0;
 }
 
 /* The loud missing station: names the symbol the run demands. A caller that

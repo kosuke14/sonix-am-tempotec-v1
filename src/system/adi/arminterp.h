@@ -72,6 +72,13 @@ void arm_interp_stop(arm_interp_t *ai);
  * 0 (the bridge's dlsym equivalent for interpreter-space callers). */
 uint32_t arm_interp_img_lookup(arm_interp_t *ai, int img, const char *name);
 
+/* The index of the most recently mapped image (-1 when none). */
+int arm_interp_last_image(arm_interp_t *ai);
+
+/* Look a symbol up across every mapped image (the dlsym(RTLD_DEFAULT)
+ * equivalent); returns the biased address or 0. */
+uint32_t arm_interp_lookup(arm_interp_t *ai, const char *name);
+
 /* Argument access for handlers: n 0..3 -> r0..r3; n >= 4 -> the stack
  * word the caller pushed at sp + (n - 4) * 4. */
 uint32_t arm_interp_arg(arm_interp_t *ai, int n);

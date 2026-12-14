@@ -44,6 +44,42 @@ static arm_interp_t *g_ai;
 static int g_inited;
 static pthread_once_t g_init_once = PTHREAD_ONCE_INIT;
 
+/* The FairPlay core and the KD layer are not linked into
+ * libstoreservicescore: the real app dlopens them by name and resolves
+ * their obfuscated exports with dlsym, and the SSC image's own FairPlay
+ * entry does the same. They are mapped here as extra images, in the same
+ * directory as the tree the bridge was pointed at. The dlopen below then
+ * answers with a per-image handle instead of the generic one, and dlsym
+ * resolves inside that image.
+ *
+ * Mapping happens once, before the first interpreted call, because
+ * activation runs constructors (which would otherwise clobber the
+ * interrupted register file). */
+#define AI_EXTRA_MAX 6
+struct ai_extra {
+	char name[64];
+	int img;
+};
+static struct ai_extra g_extra[AI_EXTRA_MAX];
+static int g_nextra;
+static char g_extra_dir[256];
+
+static const struct {
+	const char *name;
+	uint32_t bias;
+} g_extra_bias[] = {
+	{"libCoreFP.so", 0x30000000u},
+	{"libCoreLSKD.so", 0x40000000u},
+	{"libFPDIFor3P.so", 0x50000000u},
+};
+
+static int extra_lookup(const char *name) {
+	for (int i = 0; i < g_nextra; i++)
+		if (strcmp(g_extra[i].name, name) == 0)
+			return i;
+	return -1;
+}
+
 /* The daemon calls the ADI surface from its IPC worker and its account
  * worker. The interpreter keeps one register file and one heap, so every
  * guest entry is serialized. A recursive mutex lets an external handler
@@ -127,6 +163,7 @@ static void free_give(uint32_t ptr, uint32_t size) {
 /* The dlopen cookies the fake dl layer hands out. */
 #define CORE_HANDLE 0xc0de0001u
 #define GEN_HANDLE  0xc0de0010u
+#define EXTRA_HANDLE 0xc0de1000u
 
 /* ---- the small libc the interpreted images may reach ------------------ */
 
@@ -139,9 +176,45 @@ static uint32_t h_dlopen(arm_interp_t *ai, void *ud) {
 	base = base ? base + 1 : name;
 	if (strcmp(base, "libCoreADI.so") == 0)
 		return CORE_HANDLE;
+	int ei = extra_lookup(base);
+	if (ei >= 0)
+		return EXTRA_HANDLE | (uint32_t)g_extra[ei].img;
 	fprintf(stderr, "armbridge: dlopen(\"%s\", %#x) -> generic handle\n",
 		name, flags);
 	return GEN_HANDLE;
+}
+
+/* --- the dlsym call tracer (AI_DLSYM_TRACE) ---------------------------
+ * The SSC's FairPlay entry resolves five CoreFP functions with dlsym and
+ * calls them through the dispatcher, so their arguments and results are
+ * otherwise invisible. The tracer hands back a station that logs the call
+ * and re-enters the real address; named after the symbol so the log reads
+ * like the reference's. */
+struct trace_sym {
+	uint32_t addr;
+	char name[128];
+};
+
+static uint32_t h_trace_call(arm_interp_t *ai, void *ud) {
+	struct trace_sym *t = ud;
+	uint32_t args[4];
+	for (int i = 0; i < 4; i++)
+		args[i] = arm_interp_arg(ai, i);
+	uint32_t rc = arm_interp_call_nested(ai, t->addr, args, 4);
+	fprintf(stderr, "trace %s(%08x, %08x, %08x, %08x) = %08x\n", t->name,
+		args[0], args[1], args[2], args[3], rc);
+	return rc;
+}
+
+static uint32_t trace_station(arm_interp_t *ai, const char *name,
+			      uint32_t addr) {
+	struct trace_sym *t = calloc(1, sizeof(*t));
+	if (!t)
+		return addr;
+	t->addr = addr;
+	snprintf(t->name, sizeof(t->name), "%s", name);
+	arm_interp_set_ext(ai, t->name, h_trace_call, t);
+	return arm_interp_ext_station(ai, t->name);
 }
 
 static uint32_t h_dlsym(arm_interp_t *ai, void *ud) {
@@ -155,12 +228,22 @@ static uint32_t h_dlsym(arm_interp_t *ai, void *ud) {
 		extern int armbridge_core_lookup(const char *name,
 						 uint32_t *out);
 		armbridge_core_lookup(name, &addr);
+	} else if ((handle & 0xfffff000u) == EXTRA_HANDLE) {
+		addr = arm_interp_img_lookup(ai, (int)(handle & 0xfffu), name);
+	} else {
+		/* RTLD_DEFAULT and the generic handle: any mapped image */
+		addr = arm_interp_lookup(ai, name);
 	}
 	if (!addr) {
 		fprintf(stderr, "armbridge: dlsym(%#x, \"%s\") unresolved\n",
 			handle, name);
 		return 0;
 	}
+	if (getenv("AI_DL_LOG"))
+		fprintf(stderr, "armbridge: dlsym(%#x, \"%s\") -> %#x\n", handle,
+			name, addr);
+	if (getenv("AI_DLSYM_TRACE") && (handle & 0xfffff000u) == EXTRA_HANDLE)
+		return trace_station(ai, name, addr);
 	return addr;
 }
 
@@ -604,6 +687,18 @@ static uint32_t h_store_path(arm_interp_t *ai, void *ud) {
 	const char *op = ud;
 	char path[768];
 	int size = arm_interp_read_str(ai, arm_interp_arg(ai, 0), path, sizeof(path));
+	/* The FairPlay cores read /dev/urandom directly (and ask the entropy
+	 * ioctl); everything else goes through the provisioning directory. */
+	if (!strcmp(op, "open") &&
+	    (!strcmp(path, "/dev/urandom") || !strcmp(path, "/dev/random"))) {
+		unsigned i = 0;
+		while (i < 16 && store_fd[i]) ++i;
+		if (i == 16) return io_error(ai, EMFILE);
+		int fd = open(path, O_RDONLY | O_CLOEXEC);
+		if (fd < 0) return io_error(ai, errno);
+		store_fd[i] = fd + 1;
+		return 3 + i;
+	}
 	size_t n = strlen(store_path);
 	if (size < 1 || size >= (int)sizeof(path)-1 || !n || strncmp(path, store_path, n) ||
 	    (path[n] && path[n] != '/')) return io_error(ai, EACCES);
@@ -688,6 +783,22 @@ static uint32_t h_store_fd(arm_interp_t *ai, void *ud) {
 	return done;
 }
 
+
+static uint32_t h_ioctl(arm_interp_t *ai, void *ud) {
+	(void)ud;
+	unsigned i = arm_interp_arg(ai, 0) - 3;
+	if (i >= 16 || !store_fd[i]) return io_error(ai, EBADF);
+	uint32_t req = arm_interp_arg(ai, 1);
+	uint32_t arg = arm_interp_arg(ai, 2);
+	if (req == 0x80045200u) { /* RNDGETENTCNT */
+		int avail = 256;
+		if (!arg || arm_interp_write(ai, arg, &avail, sizeof(avail)))
+			return io_error(ai, EFAULT);
+		return 0;
+	}
+	return io_error(ai, ENOTTY);
+}
+
 static uint32_t h_readlink(arm_interp_t *ai, void *ud) {
 	(void)ud;
 	char path[512], buf[1024];
@@ -720,10 +831,25 @@ static uint32_t h_access(arm_interp_t *ai, void *ud) {
 	return 0;
 }
 
+static uint32_t h_clock_gettime(arm_interp_t *ai, void *ud) {
+	(void)ud;
+	int arg = (int)arm_interp_arg(ai, 0);
+	clockid_t id = arg == 1 ? CLOCK_MONOTONIC : CLOCK_REALTIME;
+	struct timespec ts;
+	if (clock_gettime(id, &ts) != 0)
+		return io_error(ai, errno);
+	uint32_t dest = arm_interp_arg(ai, 1);
+	uint32_t values[2] = {(uint32_t)ts.tv_sec, (uint32_t)ts.tv_nsec};
+	return !dest || arm_interp_write(ai, dest, values, sizeof(values))
+		       ? io_error(ai, EFAULT)
+		       : 0;
+}
+
 static uint32_t h_timeofday(arm_interp_t *ai, void *ud) {
 	(void)ud;
 	struct timeval tv;
-	if (gettimeofday(&tv, NULL)) return io_error(ai, errno);
+	if (gettimeofday(&tv, NULL))
+		return io_error(ai, errno);
 	uint32_t values[2] = {tv.tv_sec, tv.tv_usec};
 	uint32_t p = arm_interp_arg(ai, 0);
 	return !p || arm_interp_write(ai, p, values, sizeof(values)) ? io_error(ai, EFAULT) : 0;
@@ -922,7 +1048,7 @@ static void register_exts(arm_interp_t *ai) {
 	arm_interp_set_ext(ai, "ceilf", h_ceilf, 0);
 	arm_interp_set_ext(ai, "floor", h_floor, 0);
 	arm_interp_set_ext(ai, "clock_getres", h_clock_getres, 0);
-	arm_interp_set_ext(ai, "clock_gettime", h_clock_getres, 0);
+	arm_interp_set_ext(ai, "clock_gettime", h_clock_gettime, 0);
 	arm_interp_set_ext(ai, "calloc", h_calloc, 0);
 	arm_interp_set_ext(ai, "free", h_free, 0);
 	arm_interp_set_ext(ai, "realloc", h_realloc, 0);
@@ -1008,6 +1134,7 @@ static void register_exts(arm_interp_t *ai) {
 	arm_interp_set_ext(ai, "chmod", h_store_path, "chmod");
 	arm_interp_set_ext(ai, "mkdir", h_store_path, "mkdir");
 	arm_interp_set_ext(ai, "fstat", h_store_fd, "fstat");
+	arm_interp_set_ext(ai, "ioctl", h_ioctl, 0);
 	arm_interp_set_ext(ai, "ftruncate", h_store_fd, "ftruncate");
 	arm_interp_set_ext(ai, "lstat", h_store_path, "lstat");
 	arm_interp_set_ext(ai, "stat", h_store_path, "stat");
@@ -1020,6 +1147,11 @@ static void register_exts(arm_interp_t *ai) {
 static void adi_ensure(void);
 
 /* the native host driver's .data probe: read a word from the interpreter. */
+int armbridge_read_mem(unsigned addr, void *out, size_t len) {
+	adi_ensure();
+	return arm_interp_read(g_ai, addr, out, len);
+}
+
 unsigned armbridge_read32(unsigned addr) {
 	adi_ensure();
 	uint32_t v = 0;
@@ -1038,6 +1170,84 @@ int armbridge_core_lookup(const char *name, uint32_t *out) {
 		return -1;
 	*out = v;
 	return 0;
+}
+
+/* The fake JavaVM the device-binding libraries' JNI_OnLoad receives. It
+ * lives in interpreter space: {functions}, with AttachCurrentThread (slot
+ * 4) and GetEnv (slot 6) filled. */
+static uint32_t fake_vm_obj(void) {
+	uint32_t funcs = arm_interp_alloc(g_ai, 8 * 4);
+	uint32_t vmobj = arm_interp_alloc(g_ai, 4);
+	uint32_t getenv_addr =
+		arm_interp_ext_station(g_ai, "jni_GetEnv");
+	uint32_t attach_addr =
+		arm_interp_ext_station(g_ai, "jni_AttachCurrentThread");
+	arm_interp_write(g_ai, funcs + 4 * 4, &attach_addr, 4);
+	arm_interp_write(g_ai, funcs + 6 * 4, &getenv_addr, 4);
+	arm_interp_write(g_ai, vmobj, &funcs, 4);
+	return vmobj;
+}
+
+/* Map one runtime-loaded Apple image from g_extra_dir. Called before the
+ * activation pass so that no constructor interrupts a guest call. */
+static int extra_map(const char *name) {
+	if (extra_lookup(name) >= 0)
+		return 0;
+	if (!g_extra_dir[0])
+		return -1;
+	uint32_t bias = 0;
+	for (unsigned i = 0; i < sizeof(g_extra_bias) / sizeof(g_extra_bias[0]);
+	     i++)
+		if (strcmp(g_extra_bias[i].name, name) == 0)
+			bias = g_extra_bias[i].bias;
+	if (!bias)
+		return -1;
+	char path[320];
+	snprintf(path, sizeof(path), "%s/%s", g_extra_dir, name);
+	FILE *f = fopen(path, "rb");
+	if (!f) {
+		fprintf(stderr, "armbridge: %s not found (%s)\n", name, path);
+		return -1;
+	}
+	if (fseek(f, 0, SEEK_END) != 0) {
+		fclose(f);
+		return -1;
+	}
+	long n = ftell(f);
+	if (n <= 0 || fseek(f, 0, SEEK_SET) != 0) {
+		fclose(f);
+		return -1;
+	}
+	unsigned char *buf = malloc((size_t)n);
+	if (!buf || fread(buf, 1, (size_t)n, f) != (size_t)n) {
+		free(buf);
+		fclose(f);
+		return -1;
+	}
+	fclose(f);
+	if (arm_interp_map_image(g_ai, buf, (size_t)n, bias)) {
+		free(buf);
+		fprintf(stderr, "armbridge: %s map failed\n", name);
+		return -1;
+	}
+	int img = arm_interp_last_image(g_ai);
+	snprintf(g_extra[g_nextra].name, sizeof(g_extra[g_nextra].name), "%s",
+		 name);
+	g_extra[g_nextra].img = img;
+	g_nextra++;
+	fprintf(stderr, "armbridge: mapped %s (%ld bytes) at %#x\n", name, n,
+		bias);
+	return 0;
+}
+
+static void extra_jni_onload(int img) {
+	uint32_t fn = arm_interp_img_lookup(g_ai, img, "JNI_OnLoad");
+	if (!fn)
+		return;
+	uint32_t vm = fake_vm_obj();
+	uint32_t args[2] = {vm, 0};
+	int rc = (int)arm_interp_call(g_ai, fn, args, 2, NULL, 0);
+	fprintf(stderr, "armbridge: extra image JNI_OnLoad -> %d\n", rc);
 }
 
 static void adi_init_once(void) {
@@ -1092,12 +1302,24 @@ static void adi_init_once(void) {
 			fprintf(stderr, "arminterp: %s map failed\n",
 				closure[ci].name);
 	}
-	/* the activation order: the core, the runtime closure, the SSC
-	 * last (its imports resolve against everything) */
+	/* the runtime-loaded FairPlay images, when a directory carries them */
+	const char *libdir = getenv("AMP_ARM_LIB_DIR");
+	if (libdir && libdir[0] && strlen(libdir) < sizeof(g_extra_dir)) {
+		snprintf(g_extra_dir, sizeof(g_extra_dir), "%s", libdir);
+		for (unsigned ei = 0;
+		     ei < sizeof(g_extra_bias) / sizeof(g_extra_bias[0]); ei++)
+			extra_map(g_extra_bias[ei].name);
+	}
+	/* the activation order: the core, the runtime closure, the extra
+	 * images, the SSC last (its imports resolve against everything) */
 	arm_interp_activate(g_ai, 0);
 	for (unsigned ci = 0; ci < sizeof(closure) / sizeof(closure[0]);
 	     ci++)
 		arm_interp_activate(g_ai, 2 + ci);
+	for (int ei = 0; ei < g_nextra; ei++) {
+		arm_interp_activate(g_ai, g_extra[ei].img);
+		extra_jni_onload(g_extra[ei].img);
+	}
 	arm_interp_activate(g_ai, 1);
 	g_inited = 1;
 }
@@ -1146,15 +1368,7 @@ int JNI_OnLoad(void *vm, void *reserved) {
 	(void)vm;
 	adi_ensure();
 	/* the fake vm: {functions}; the table slots are 4 bytes on ARM32 */
-	uint32_t funcs = arm_interp_alloc(g_ai, 8 * 4);
-	uint32_t vmobj = arm_interp_alloc(g_ai, 4);
-	uint32_t getenv_addr =
-		arm_interp_ext_station(g_ai, "jni_GetEnv");
-	uint32_t attach_addr =
-		arm_interp_ext_station(g_ai, "jni_AttachCurrentThread");
-	arm_interp_write(g_ai, funcs + 4 * 4, &attach_addr, 4);
-	arm_interp_write(g_ai, funcs + 6 * 4, &getenv_addr, 4);
-	arm_interp_write(g_ai, vmobj, &funcs, 4);
+	uint32_t vmobj = fake_vm_obj();
 	uint32_t args[4] = {vmobj, (uint32_t)(uintptr_t)reserved, 0, 0};
 	ai_lock();
 	int rc = (int)arm_interp_call(g_ai, 0x63ab0u, args, 2, NULL, 0);
@@ -1176,6 +1390,11 @@ int JNI_OnLoad(void *vm, void *reserved) {
 #define SSC_PROV_DESTROY     0x139510u
 #define SSC_DISPOSE          0x138fbcu
 #define SSC_OTP_REQUEST      0x1383f0u
+/* the FairPlay layer's device binding, from the same dynsym: the Android
+ * ID setter and the library loader the app calls before any FairPlay
+ * request (runtime.cpp's FairPlaySetAndroidID / FairPlayLoadLibraryWithPath) */
+#define SSC_FP_SET_ANDROID_ID 0x1712ccu
+#define SSC_FP_LOAD_LIBRARY  0x17a7a8u
 
 /* The string arguments ride in the interpreter's stack window (below
  * the call frames, above the guard): the obfuscated dispatch mixes the
@@ -1190,6 +1409,13 @@ static uint32_t g_str_top = SSC_STR_BASE;
 
 static uint32_t ssc_str_in(arm_interp_t *ai, const char *s) {
 	uint32_t len = (uint32_t)strlen(s) + 1;
+	if (getenv("AI_STR_HEAP")) {
+		uint32_t p = arm_interp_alloc(ai, len);
+		if (p) {
+			arm_interp_write(ai, p, s, len);
+			return p;
+		}
+	}
 	if (g_str_top + len > SSC_STR_BASE + SSC_STR_SIZE)
 		g_str_top = SSC_STR_BASE; /* wrap for the next run */
 	uint32_t p = g_str_top;
@@ -1348,6 +1574,20 @@ int ssc_otp_request(unsigned long long ctx, unsigned char **mid,
 		return -1;
 	*otp_len = values[3];
 	return 0;
+}
+
+int ssc_fairplay_set_android_id(const char *id, unsigned len) {
+	adi_ensure();
+	uint32_t p = ssc_str_in(g_ai, id ? id : "");
+	uint32_t args[4] = {p, len, 0, 0};
+	return ssc_call(SSC_FP_SET_ANDROID_ID, args, 2, NULL, 0);
+}
+
+int ssc_fairplay_load_library(const char *path) {
+	adi_ensure();
+	uint32_t p = ssc_str_in(g_ai, path ? path : "");
+	uint32_t args[4] = {p, 0, 0, 0};
+	return ssc_call(SSC_FP_LOAD_LIBRARY, args, 1, NULL, 0);
 }
 
 int ssc_provisioning_end(unsigned sess, unsigned char *in, unsigned in_len,
