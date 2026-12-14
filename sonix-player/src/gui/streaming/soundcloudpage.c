@@ -613,7 +613,8 @@ static void refresh_track_loading_ui(void) {
 		row_spinner = spinner_create(target_row, &icon_loader_small);
 		lv_obj_set_clickable(row_spinner, false);
 		if (bp_is_tempotec_v1()) {
-			lv_image_set_scale(row_spinner, 192);
+			// 26 px built-in drawn at 20 px; an icon set's art scales the same.
+			theme_icon_fit_scale(row_spinner, &icon_loader_small, 20);
 		}
 		lv_obj_set_style_image_recolor(row_spinner, theme()->accent, 0);
 		lv_obj_set_style_image_recolor_opa(row_spinner, LV_OPA_COVER, 0);
@@ -1109,7 +1110,7 @@ static lv_obj_t *make_list_entry_row(const char *title_txt, const char *sub_txt,
 									 void *user_data) {
 	bool compact = bp_is_tempotec_v1();
 	bool fn_glyphs = theme_uses_function_glyphs();
-	bool flat = compact && fn_glyphs;
+	bool flat = compact && theme_uses_compact_layout();
 
 	lv_obj_t *row = lv_btn_create(list_container);
 	lv_obj_set_width(row, lv_pct(100));
@@ -1586,7 +1587,7 @@ static void refresh_soundcloud_theme(void) {
 	refresh_cache_limit_pills();
 	bool compact = bp_is_tempotec_v1();
 	bool fn_glyphs = theme_uses_function_glyphs();
-	bool flat = compact && fn_glyphs;
+	bool flat = compact && theme_uses_compact_layout();
 
 	for (int i = 0; i < value_row_count; i++) {
 		sc_value_row_t *vr = &value_rows[i];
@@ -1752,7 +1753,7 @@ static void build_track_load_indicators(gui_config_t *cfg) {
 
 	track_load_spin = spinner_create(track_load_badge, &icon_loader_small);
 	if (cfg->screen_width < 320) {
-		lv_image_set_scale(track_load_spin, 192);
+		theme_icon_fit_scale(track_load_spin, &icon_loader_small, 20);
 	}
 	lv_obj_set_style_image_recolor(track_load_spin, theme()->accent, 0);
 	lv_obj_set_style_image_recolor_opa(track_load_spin, LV_OPA_COVER, 0);

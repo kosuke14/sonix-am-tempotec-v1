@@ -35,7 +35,7 @@ lv_obj_t *music_screen;
 
 #define TOKYO_RECENT_COUNT 2
 #define TOKYO_BROWSE_COUNT 4
-#define TOKYO_SHORTCUT_COUNT (MUSIC_TILE_COUNT + 1)
+#define TOKYO_SHORTCUT_COUNT MUSIC_TILE_COUNT
 
 typedef struct {
 	lv_obj_t *button;
@@ -93,6 +93,9 @@ static void open_years(void) { medialist_open_years(); }
 static void open_playlists(void) { playlistpage_open(); }
 static void open_most_played(void) { medialist_open_most_played(); }
 static void open_browse(void) { switch_screen(browser_screen); }
+static void open_favourites(void) {
+	medialist_open(tr("favourites"), LIBRARY_LIST_FAVOURITES, LIBRARY_FILTER_NONE, NULL);
+}
 
 static grid_entry_t entry_for_tile(music_tile_id_t id) {
 	switch (id) {
@@ -112,6 +115,8 @@ static grid_entry_t entry_for_tile(music_tile_id_t id) {
 		return (grid_entry_t){"playlists", &icon_menu_playlist, NULL, open_playlists};
 	case MUSIC_TILE_MOST_PLAYED:
 		return (grid_entry_t){"music_most_played", &icon_menu_most_played, NULL, open_most_played};
+	case MUSIC_TILE_FAVOURITES:
+		return (grid_entry_t){"favourites", &icon_star, NULL, open_favourites};
 	case MUSIC_TILE_BROWSE:
 	default:
 		return (grid_entry_t){"music_browse", &icon_menu_explorer, NULL, open_browse};
@@ -146,7 +151,7 @@ static void search_cb(lv_event_t *e) {
 
 static void favourites_cb(lv_event_t *e) {
 	(void)e;
-	medialist_open(tr("favourites"), LIBRARY_LIST_FAVOURITES, LIBRARY_FILTER_NONE, NULL);
+	open_favourites();
 }
 
 static void scan_cb(lv_event_t *e) {
@@ -217,6 +222,8 @@ static popover_item_t popover_item_for_tile(music_tile_id_t id) {
 		return (popover_item_t){"playlists", compact_playlists_action, NULL, false, false};
 	case MUSIC_TILE_MOST_PLAYED:
 		return (popover_item_t){"music_most_played", compact_most_played_action, NULL, false, false};
+	case MUSIC_TILE_FAVOURITES:
+		return (popover_item_t){"favourites", compact_favourites_action, NULL, false, false};
 	case MUSIC_TILE_BROWSE:
 	default:
 		return (popover_item_t){"music_browse", compact_browse_action, NULL, false, false};
@@ -251,10 +258,17 @@ static void compact_more_cb(lv_event_t *e) {
 	int active_n = musicsettings_main_tiles(active, MUSIC_TILE_COUNT);
 	popover_item_t items[MUSIC_TILE_COUNT + 2];
 	int n = 0;
+	bool favourites_in_active = false;
 	for (int i = 0; i < active_n && n < MUSIC_TILE_COUNT; i++) {
+		favourites_in_active |= active[i] == MUSIC_TILE_FAVOURITES;
 		items[n++] = popover_item_for_tile(active[i]);
 	}
-	items[n++] = (popover_item_t){"favourites", compact_favourites_action, NULL, false, false};
+	// Keep Favourites reachable from the overflow menu even when it is hidden
+	// from the page, but let an arranged tile keep its place rather than showing
+	// up twice.
+	if (!favourites_in_active) {
+		items[n++] = (popover_item_t){"favourites", compact_favourites_action, NULL, false, false};
+	}
 	if (!compact_search_in_corner()) {
 		items[n++] = (popover_item_t){"search", compact_search_action, NULL, false, false};
 	}
@@ -419,6 +433,8 @@ static tokyo_tile_spec_t tokyo_spec_for_tile(music_tile_id_t id) {
 	case MUSIC_TILE_MOST_PLAYED:
 		return (tokyo_tile_spec_t){"music_most_played", &icon_most_played, THEME_SEMANTIC_PURPLE, false,
 								   shortcut_most_played_cb};
+	case MUSIC_TILE_FAVOURITES:
+		return (tokyo_tile_spec_t){"favourites", &icon_star, THEME_SEMANTIC_RED, false, favourites_cb};
 	case MUSIC_TILE_BROWSE:
 	default:
 		return (tokyo_tile_spec_t){"music_browse", &icon_folder, THEME_SEMANTIC_GREEN, false, browse_music_cb};
@@ -467,8 +483,7 @@ static void add_shortcut_row(lv_obj_t *card, const char *label_key, const lv_ima
 	lv_image_set_src(chevron, &icon_chevron_right);
 	lv_obj_add_style(chevron, &theme_style_icon, 0);
 	lv_obj_set_size(chevron, 14, 14);
-	lv_image_set_scale(chevron, (uint32_t)(LV_SCALE_NONE * 14 / 36));
-	lv_image_set_inner_align(chevron, LV_IMAGE_ALIGN_CENTER);
+	theme_icon_fit_scale(chevron, &icon_chevron_right, 14);
 	lv_obj_set_style_image_opa(chevron, LV_OPA_60, 0);
 }
 
@@ -515,8 +530,6 @@ static void tokyo_music_populate(void) {
 		add_shortcut_row(tokyo_shortcut_card, spec.label, spec.icon, spec.tone, spec.wrap_shortcut, spec.callback,
 						 row_idx++);
 	}
-	add_shortcut_row(tokyo_shortcut_card, "favourites", &icon_star, THEME_SEMANTIC_RED, false, favourites_cb,
-					 row_idx++);
 	if (tokyo_music_panel) {
 		lv_obj_update_layout(tokyo_music_panel);
 	}
@@ -593,7 +606,7 @@ static void tokyo_music_build(gui_config_t *cfg) {
 		lv_image_set_src(row->icon, &icon_album);
 		lv_obj_set_size(row->icon, 25, 25);
 		lv_image_set_inner_align(row->icon, LV_IMAGE_ALIGN_CENTER);
-		lv_image_set_scale(row->icon, (uint32_t)(LV_SCALE_NONE * 25 / 32));
+		theme_icon_fit_scale(row->icon, &icon_album, 25);
 		lv_obj_add_style(row->icon, &theme_style_icon, 0);
 		lv_obj_set_style_image_recolor(row->icon, theme_semantic_color(THEME_SEMANTIC_PURPLE), 0);
 		lv_obj_set_style_image_recolor_opa(row->icon, LV_OPA_COVER, 0);
@@ -628,7 +641,7 @@ static void tokyo_music_build(gui_config_t *cfg) {
 		lv_image_set_src(row->play_icon, &icon_play);
 		lv_obj_add_style(row->play_icon, &theme_style_icon, 0);
 		lv_obj_set_size(row->play_icon, 16, 16);
-		lv_image_set_scale(row->play_icon, (uint32_t)(LV_SCALE_NONE * 16 / 40));
+		theme_icon_fit_scale(row->play_icon, &icon_play, 16);
 		lv_image_set_inner_align(row->play_icon, LV_IMAGE_ALIGN_CENTER);
 		lv_obj_set_style_image_recolor(row->play_icon, theme_semantic_color(THEME_SEMANTIC_CYAN), 0);
 		lv_obj_set_style_image_recolor_opa(row->play_icon, LV_OPA_COVER, 0);
@@ -692,7 +705,7 @@ static void tokyo_music_build(gui_config_t *cfg) {
 	lv_image_set_src(scan_icon, &icon_folder);
 	lv_obj_add_style(scan_icon, &theme_style_icon, 0);
 	lv_obj_set_size(scan_icon, 18, 18);
-	lv_image_set_scale(scan_icon, (uint32_t)(LV_SCALE_NONE * 18 / 32));
+	theme_icon_fit_scale(scan_icon, &icon_folder, 18);
 	lv_image_set_inner_align(scan_icon, LV_IMAGE_ALIGN_CENTER);
 	lv_obj_set_style_image_recolor(scan_icon, theme_semantic_color(THEME_SEMANTIC_CYAN), 0);
 	lv_obj_set_style_image_recolor_opa(scan_icon, LV_OPA_COVER, 0);
@@ -779,7 +792,7 @@ static void music_recent_refresh(void) {
 }
 
 static void music_update_visibility(void) {
-	bool tokyo_v1 = bp_is_tempotec_v1() && theme_uses_function_glyphs();
+	bool tokyo_v1 = bp_is_tempotec_v1() && theme_uses_compact_layout();
 	bool empty_library = !library_scan_running() && library_track_count() == 0;
 	if (tokyo_v1 && tokyo_music_panel) {
 		lv_obj_set_hidden(tile_grid, true);
@@ -936,6 +949,9 @@ void music_refresh_layout(void) {
 	bool playlists_first = musicsettings_playlists_first();
 	if (playlists_icon) {
 		lv_image_set_src(playlists_icon, playlists_first ? &icon_folder_corner : &icon_list_music);
+		// The two corner glyphs can arrive at different resolutions; the
+		// drawn size has to follow whichever is on screen now.
+		settingsrow_scale_corner_icon(playlists_icon, music_cfg);
 	}
 	music_refresh_theme();
 }

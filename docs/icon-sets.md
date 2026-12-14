@@ -1,8 +1,9 @@
 # Icon sets
 
 An icon set changes the artwork of the whole interface from the SD card —
-no firmware rebuild, no flashing. Four sets ship with this player, one for
-each ready-made theme palette:
+no firmware rebuild, no flashing. Five sets ship with this player: four, one
+for each ready-made theme palette, and **`simpledark`**, the glyph art of
+Joseph Malam's Sonix Visualiser fork rendered in its own gradient colours:
 
 | Set | Matches | Palette source |
 | --- | --- | --- |
@@ -10,6 +11,14 @@ each ready-made theme palette:
 | `rose-pine` | examples/themes/rose-pine.ini | [rosepinetheme.com](https://rosepinetheme.com/palette) |
 | `dracula` | examples/themes/dracula.ini | [draculatheme.com/spec](https://draculatheme.com/spec) |
 | `catppuccin-mocha` | examples/themes/catppuccin-mocha.ini | [catppuccin.com](https://catppuccin.com/palette) |
+| `simpledark` | any dark theme | [sonix-visualiser](https://github.com/josephmalam/sonix-visualiser) SimpleDark gradient stops |
+
+The `simpledark` set is built from the fork's own cherry-picked glyphs
+(Material Symbols Rounded, kept in `assets/icons/simpledark-*.svg` and
+`assets/icons/home-*.svg`): the function-matched glyphs it ships artwork for
+are rendered in that artwork's colours, the rest in the set's sampled ink
+(`#e3e8ed` on a dark field). The fork's gradient stops are what its
+`palette.ini` carries.
 
 ## Choosing one
 
@@ -36,9 +45,13 @@ USB while the player is running appears the next time you look.
 - **`<id>.png`** — one file per glyph, named after the icon's identifier in
   `src/gui/shell/icons.h` (`folder` → `folder.png`). A file the set doesn't ship
   keeps its built-in artwork, so partial sets are fine. Files are rendered at
-  four times the native size (capped at 256 px) and downscaled on load; any
+  four times the native size (capped at 256 px) and prepared on load; any
   size at or above the native size works, and RGBA with an alpha channel is
-  required — the artwork's shape comes from that alpha.
+  required — the artwork's shape comes from that alpha. Most glyphs are
+  downscaled to the built-in descriptor's size on load; the six glyphs the
+  Tokyo home grid paints as app art (`music2`, `radio_player`, `wifi_high`,
+  `files_audiobook`, `ellipsis_vertical`, `music_settings`) keep the PNG's
+  full resolution so the tiles stay crisp at every icon-scale setting.
 - **`palette.ini`** — the seven colours the function-matched glyphs wear.
   Every key is optional; a missing one falls back to the active theme's own
   colour.
@@ -82,7 +95,7 @@ python3 tools/gen_icon_sets.py            # writes examples/icon-sets/
 python3 tools/gen_icon_sets.py --check    # verifies palette and file sizes
 ```
 
-`tools/gen_icon_sets.py` holds the four palettes and the role table (which
+`tools/gen_icon_sets.py` holds the palettes and the role table (which
 icon wears green, which wears amber, ...); `tools/svg_to_lvgl.py` holds the
 list of swappable ids, so new glyphs in `assets/icons/` show up in the sets
 when it runs. Icons a set doesn't cover always fall back to the built-in

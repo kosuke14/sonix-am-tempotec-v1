@@ -271,9 +271,12 @@ bit-for-bit intact with all three effects enabled. It builds no gadget and
 opens no ALSA device.
 
 `make -C sonix-player/tests usbdac-latency` checks the saved profile is off by
-default, selects the 20 ms request when enabled, survives a simulated restart,
+default, selects the 46 ms request when enabled, survives a simulated restart,
 falls back to 80 ms when the smaller buffer is refused, and leaves the existing
-`dac_output_ms` override and its bounds intact. It also
+`dac_output_ms` override and its bounds intact. It also guards the issue #545
+floor: the low-latency buffer and the override floor must keep audio.c's four
+periods at or above the ~350-frame size the AIC is proven to run, even at
+32 kHz (the 20 ms request that stalled a real V1 fails this). It also
 checks the new DAC-page strings in all eleven language files. It does not open
 ALSA or claim a measured end-to-end latency; that still needs a physical V1.
 
@@ -550,7 +553,8 @@ and the device services are substituted. The test drives the loader by hand,
 so it decides when a decode lands, what size it is, or that it found nothing.
 
 The visualizer checks cover Neon and LED’s response to PCM, full-screen
-geometry for all three styles, iTunes’ RGB565 buffer and spark response,
+geometry for all four styles, both RGB565 buffers (iTunes at 120×160 and
+Pulse Lines at the panel’s 240×320) and iTunes’ spark response,
 swipe dismissal, saved settings, and capture/rendering shutdown when the
 screen goes dark. They also check that Pictures still takes precedence and
 that all visualizer labels fit and translate on the V1.

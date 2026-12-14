@@ -1,5 +1,23 @@
 ![Sonix Player for TempoTec Variations V1 cycling through the Tokyo Night, Amber on Black and OLED main menus](screenshots/readme-banner.gif)
 
+---
+
+<h3 align="center">
+  <a href="#install-or-restore-firmware">Installation Guide</a> · <a href="#new-in-this-fork">New in this fork</a>
+</h3>
+
+<p align="center">
+  <a href="https://github.com/mr-f0xx/sonix-player-tempotec-v1/releases/latest"><img src="https://img.shields.io/github/v/release/mr-f0xx/sonix-player-tempotec-v1?style=for-the-badge&amp;logo=github&amp;logoColor=d9e0ee&amp;label=release&amp;labelColor=302d41&amp;color=c9cbff" alt="Latest release"></a>
+  <a href="https://github.com/mr-f0xx/sonix-player-tempotec-v1/commits"><img src="https://img.shields.io/github/last-commit/mr-f0xx/sonix-player-tempotec-v1?style=for-the-badge&amp;logo=github&amp;logoColor=d9e0ee&amp;label=last%20commit&amp;labelColor=302d41&amp;color=8bd5ca" alt="Last commit"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/mr-f0xx/sonix-player-tempotec-v1?style=for-the-badge&amp;logo=github&amp;logoColor=d9e0ee&amp;label=license&amp;labelColor=302d41&amp;color=ee99a0" alt="License"></a>
+  <br>
+  <a href="https://github.com/mr-f0xx/sonix-player-tempotec-v1/stargazers"><img src="https://img.shields.io/github/stars/mr-f0xx/sonix-player-tempotec-v1?style=for-the-badge&amp;logo=github&amp;logoColor=d9e0ee&amp;label=stars&amp;labelColor=302d41&amp;color=c6a0f6" alt="GitHub stars"></a>
+  <a href="https://github.com/mr-f0xx/sonix-player-tempotec-v1/issues"><img src="https://img.shields.io/github/issues/mr-f0xx/sonix-player-tempotec-v1?style=for-the-badge&amp;logo=github&amp;logoColor=d9e0ee&amp;label=issues&amp;labelColor=302d41&amp;color=f4dbd6" alt="Open issues"></a>
+  <a href="https://mr-f0xx.github.io/sonix-player-tempotec-v1/"><img src="https://img.shields.io/badge/website-visit-91d7e3?style=for-the-badge&amp;logo=githubpages&amp;logoColor=d9e0ee&amp;labelColor=302d41" alt="Visit the Sonix V1 website"></a>
+</p>
+
+---
+
 This repository is originally a **TempoTec Variations V1** community port of the original **[Sonix Player](https://github.com/Jepl4r/sonix-player)** project by **[Jepl4r](https://github.com/Jepl4r)** (now **[Tartarus](https://github.com/Tartarus6)**) made for the Hiby R1 & the HiBy R3 Pro II, before it became much more than just a simple *port*, it's almost a brand new firmware and is basically Sonix but on *steroids*,perfectly optimized for v1's small little screen,with tons of features, you wouldn't have suspected your DAP could have!
 
 You can try Sonix in the **[Tempotec V1](https://mr-f0xx.github.io/sonix-player-tempotec-v1/emulator/)** browser emulator I made (PC & Mobile compatible)
@@ -7,7 +25,10 @@ Also created a Sonix V1's **[webpage.](https://mr-f0xx.github.io/sonix-player-te
 
 The web workbench also has a [Live USB tab](tools/v1-emulator/README.md#live-usb-connect-a-physical-v1) for editing PEQ presets, Tape Deck kits, and playlists on a physical V1 and downloading its debug log.
 
-## Previews
+<a id="previews"></a>
+<a id="themes-showcase"></a>
+
+## Themes Showcase
 
 Expand a theme to see its screenshots. Select a screenshot to view it full size.
 
@@ -199,11 +220,10 @@ Showcase of **OLED** appearance: true black backgrounds with white as the accent
 </table>
 </details>
 
-## Contents
-
+## Documentation
 - [Target device](#target-device)
 - [Features](#features)
-- [Previews](#previews)
+- [Themes Showcase](#themes-showcase)
   - [Default theme](#default-theme)
   - [Tokyo Night theme](#tokyo-night-theme)
   - [Amber on Black theme](#amber-on-black-theme)
@@ -249,6 +269,8 @@ The player UI is built with LVGL 9.6 and adapted for the V1's small display. The
 
 This fork builds on the upstream [Sonix Player](https://github.com/Jepl4r/sonix-player) for the V1. The items below are **new in this fork**; everything else is shared with upstream. The complete list is in [FEATURES.md](FEATURES.md).
 
+<a id="new-in-this-fork"></a>
+
 ### 🌟 New in this fork
 
 - 🔀 **Equal-power crossfade** - under **Settings → Music → Playback options → Fade & Crossfade**, overlap automatic track transitions by 1 to 10 seconds with an equal-power curve — resampling, mapping mono/stereo and applying per-track ReplayGain across mixed-format queues — or choose sequential **Fade out / in**. Manual skips still cut cleanly.
@@ -283,9 +305,11 @@ This fork builds on the upstream [Sonix Player](https://github.com/Jepl4r/sonix-
 - 🌊 **One-tap Tidal & Qobuz setup + streaming upgrades** - extract the official V1 stock credentials directly on the player over Wi-Fi or from the microSD card (no PC, developer keys or restart needed). Includes V1-adapted **Tidal** with offline downloads (`Music/Tidal/<artist>/<album>`), a configurable SD playback cache (512 MB, 1/2/4/8 GB or unlimited), cached lists, favourite playlists, search history, configurable home rows and bulk selection; **Qobuz** up to 24-bit/192 kHz FLAC with full JWT session persistence, plus offline track and album downloads to `Music/Qobuz Downloads`; **FLAC internet radio** with a V1-sized page and Flylo's curated chill-hop picks; and upgraded **Podcasts** (keyless Apple directory with RSS fallback for long shows, heard/unheard tracking, episode ordering and regional charts). See [Streaming: Tidal, Qobuz and credentials](#streaming-tidal-qobuz-and-credentials).
 - 🧩 **Plugins (`Settings → Plugins`)** - switch optional modules (including Tidal, Qobuz, SoundCloud, Podcasts, Radio, tools and games) on or off so unused pages are never built and RAM stays free. See [docs/ADDONS.md](docs/ADDONS.md).
 - 🎨 **V1 themes, named SD palettes & HSV accent picker** - **Tokyo Night**, **Amber on Black** and **OLED**, designed for the V1 panel, beside Dark and Light. Keep multiple `.ini` palettes in `Themes/` on the SD card — made from the [custom theme template](#custom-theme) or the ready-made **Gruvbox**, **Rosé Pine**, **Dracula** and **Catppuccin Mocha** files — and switch between them in **Settings → Appearance → Custom theme**, opt them into the compact V1 chrome with **Tokyo layout for custom themes**, or dial in any hue, saturation and brightness with the built-in **HSV accent colour picker**.
-- 🖼️ **Icon sets** - change the artwork of the whole interface from the SD card, with four sets matching those ready-made palettes (Gruvbox, Rosé Pine, Dracula, Catppuccin Mocha) in `Icons/<set>/`, picked in **Settings → Appearance → Icon set**. Nothing is baked into the firmware; see [docs/icon-sets.md](docs/icon-sets.md).
+- 🖼️ **Icon sets** - change the artwork of the whole interface from the SD card, with five sets: one for each ready-made palette (Gruvbox, Rosé Pine, Dracula, Catppuccin Mocha) and **SimpleDark**, the gradient-coloured glyph art of Joseph Malam's Sonix Visualiser fork. They live in `Icons/<set>/`, picked in **Settings → Appearance → Icon set**. Nothing is baked into the firmware; see [docs/icon-sets.md](docs/icon-sets.md).
+- 🏠 **Home heading** - optionally hide the title and tagline via **Settings → Appearance → Hide home title and tagline**. The option is off by default; themes that already omit the heading stay unchanged.
+- 🔊 **Volume button step** - choose 1%, 5% or 10% in **Settings → More**. The default is 1%; configured output limits and line-out protection still apply.
 - 🚀 **Boot screens & boot brightness** - Retrospace (the default), Space, Travelling in space, Stock, or your own **Custom bootlogo** (`Bootlogo/` on the SD card), with a separate 5%–100% **Boot brightness** control so a late-night power-on need not light the room.
-- 🖼️ **Player layouts** - **Immersive**, **Poster**, **Album Art Max**, **Vinyl** and **Sticker**, beside Standard, Waveform and Alternative. See [FEATURES.md](FEATURES.md#now-playing) for the details of each layout.
+- 🖼️ **Player layouts** - **Immersive**, **Poster**, **Album Art Max** (Idea & concept from the Reddit user u/UnluckyAirline7563 aka elysium.cad), **Vinyl** and **Sticker**, beside Standard, Waveform and Alternative. See [FEATURES.md](FEATURES.md#now-playing) for the details of each layout.
 - 🔘 **Legacy play button and corner roundness** - the original round disc behind play and pause, as an option under Settings → Music → Display options; and a slider for how round the screen corners are, from a hint of a corner (2 px) up to 20 px, for a V1 that looks boxier than its 16 px default.
 - 🔤 **Interface fonts** - choose MiSans or Neon 80s, or any `.ttf`/`.otf` in the card's `Fonts` folder. Missing glyphs fall back to MiSans, so every language stays readable.
 - 🎚️ **Two PEQ profiles** - separate bands, preamp and on/off states for two pairs of headphones, with one-tap switching from the Control Centre, a long press to open the PEQ page, numeric entry when tapping a band's frequency, gain or Q, and an **Automatic level** switch for manual vs automatic EQ/MSEB headroom.
@@ -300,7 +324,7 @@ This fork builds on the upstream [Sonix Player](https://github.com/Jepl4r/sonix-
 - 📁 **Remembered file browser** - Browse reopens the last folder and scroll position after a restart, and can replace the Music tile on the home screen under Settings → Appearance.
 - 🎆 **Screensaver visualizer** - a live spectrum in place of the album art: **Neon** (eight wide segmented bars in the theme's accent colour), **LED** (a sixteen-bar bench analyzer with glowing segments), or **iTunes** — music-reactive sharp ribbons, soft ribbons, sparks and a tunnel, adapted from [Joseph Malam's Sonix Visualiser fork](https://github.com/josephmalam/sonix-visualiser), each layer switched on or off on its own. **Full screen** hides the track info and clock for any of the three, and **Show swipe-up arrow** (**Settings → Screen**) hides the bottom chevron without changing how the screensaver is dismissed. An accent-coloured note stands in when nothing is playing in **Album** mode; the new **Visualizer + Picture** screensaver source shows the visualizer while music plays and a picture from the `Screensaver` folder when it does not.
 - 🔌 **External USB-C DACs** - a switch under Developer options keeps the USB-C port supplying power and acting as host, so dongles the default dual-role setting never brought up (a JCally, an ESR) work; the dongle's own volume control is measured so the knob stays smooth down to zero, and a silent dongle is never routed around. Plugging one in says so by name, and a DAC that accepts only one format is handled by **48 kHz compatibility**, which converts every track to 48 kHz / 16 bit before it leaves the port -- switched on by hand, or by itself the moment a card refuses the track's own format.
-- 🎛️ **Optional USB DAC low-latency mode** - switch it on from the DAC page to ask ALSA for a 20 ms buffer and Linux for real-time priority on the USB audio worker. It is off by default, and falls back to standard buffering if the smaller request is refused; lower buffering can still glitch under load.
+- 🎛️ **Optional USB DAC low-latency mode** - switch it on from the DAC page to ask ALSA for a 46 ms buffer (down from the standard 80 ms) and Linux for real-time priority on the USB audio worker. It is off by default, and falls back to standard buffering if the smaller request is refused. The buffer is kept at 46 ms rather than lower because the ~5 ms periods a 20 ms request forced stalled the output and froze the player on a real V1 (issue #545); lower buffering can still glitch under load.
 - 📶 **Bluetooth improvements** - classic BR/EDR discovery while searching, with the player discoverable, so a car head unit (like a Tesla) can pair to it; Wi-Fi/Bluetooth coexistence (AFH); the panel stays powered while a Bluetooth stream plays so waking it is silent; and the adapter is re-powered before reconnecting to the last headphones.
 - 🗣️ **Interface languages** - Ukrainian added; Japanese and Russian restored after they were dropped; a selected language that goes missing falls back to English. The player also reads Japanese MP3 tags written in Shift-JIS or EUC-JP.
 - 🖐️ **Stock gestures** - **Settings → Appearance → Stock gestures** swaps the two sheets to the edges the stock firmware uses: Cover Flow down from the top edge, control centre up from the bottom. Off by default. A separate **Swipe up to go home** switch controls the home gesture on non-scrolling screens.
@@ -344,7 +368,7 @@ Every key in `[theme]` is required. Lines starting with `;` or `#` are comments.
 
 Four ready-made palettes — **Gruvbox**, **Rosé Pine**, **Dracula** and **Catppuccin Mocha** — are in [`sonix-player/examples/themes/`](sonix-player/examples/themes/): copy any or all of them into `Themes/` keeping their `.ini` names to switch between them in **Settings → Appearance → Custom theme**, or use one as a starting point for your own colours.
 
-Each of the four also has an **icon set** in [`sonix-player/examples/icon-sets/`](sonix-player/examples/icon-sets/): copy one to `Icons/<set>` on the card and choose it under **Settings → Appearance → Icon set**, and every glyph in the interface wears that palette — same colours, same function matching, artwork instead of tint. The sets live entirely on the card; see [docs/icon-sets.md](docs/icon-sets.md).
+Each of the four also has an **icon set** in [`sonix-player/examples/icon-sets/`](sonix-player/examples/icon-sets/), plus **simpledark**, built from that fork's own cherry-picked glyphs in their gradient colours: copy one to `Icons/<set>` on the card and choose it under **Settings → Appearance → Icon set**, and every glyph in the interface wears that palette — same colours, same function matching, artwork instead of tint. The sets live entirely on the card; see [docs/icon-sets.md](docs/icon-sets.md).
 
 ## Video
 
@@ -664,7 +688,7 @@ Notes and limits: an **Apple Music subscription** is required for full tracks (t
 - `docs/collecting-logs.md` — which logs to send with a bug report, and how to take them.
 - `docs/sd-card-health.md` — read-only microSD read-speed and failing-block diagnostic: how to run it, what the verdict means, and its limits.
 - `docs/custom-themes.md` — the custom SD-card theme palette (`Themes/custom.ini`), its keys, the ready-made Gruvbox / Rosé Pine / Dracula / Catppuccin Mocha palettes, and how edits are applied.
-- `docs/icon-sets.md` — the SD-card icon sets (`Icons/<set>/`): the four ready-made sets, the settings row that picks one, the `palette.ini` roles, and how to build your own.
+- `docs/icon-sets.md` — the SD-card icon sets (`Icons/<set>/`): the ready-made sets (four palette matches and SimpleDark), the settings row that picks one, the `palette.ini` roles, and how to build your own.
 - `docs/qobuz-stock-firmware.md` — how stock Qobuz and Tidal authentication and local credential extraction work.
 - `docs/ADDONS.md` — optional modules (`Settings → Plugins`) and fresh-install defaults.
 - `docs/jellyfin.md` — Jellyfin setup, Quick Connect, token-only auth, Direct Play/transcoding, playback reporting and SD cache.

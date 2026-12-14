@@ -21,6 +21,8 @@
 #include "src/gui/nowplaying/player.h"
 #include "src/system/streaming/podcast.h"
 #include "src/gui/settings/appearance.h"
+#include "src/gui/settings/volumesteprow.h"
+#include "src/system/device/volumestep.h"
 #include "src/gui/settings/bootpicpage.h"
 #include "src/gui/settings/glassbgpage.h"
 #include "src/gui/shell/glassbg.h"
@@ -31,7 +33,9 @@
 #include "src/gui/shell/corners.h"
 #include "src/gui/shell/glassicons.h"
 #include "src/gui/shell/gridpage.h"
+#include "src/gui/shell/iconset.h"
 #include "src/gui/shell/icons.h"
+#include "lvgl/src/core/lv_obj_draw_private.h"
 #include "src/gui/shell/main_menu.h"
 #include "src/gui/shell/main_menu_icons.h"
 #include "src/gui/shell/morepage.h"
@@ -341,11 +345,11 @@ bool musicsettings_playlists_first(void) { return false; }
 
 // The page's own arrangement, as the real one now reads it: "Most played" is
 // no longer among them (issue #494 -- it is Music > Stats' Top tracks card),
-// and the test below is about the tiles that are still there.
+// and Favourites is now part of the same orderable list.
 static music_tile_id_t test_active_tiles[MUSIC_TILE_COUNT] = {
 	MUSIC_TILE_ALL_TRACKS, MUSIC_TILE_ALBUMS, MUSIC_TILE_ARTISTS,
 	MUSIC_TILE_ALBUM_ARTISTS, MUSIC_TILE_GENRES, MUSIC_TILE_YEARS,
-	MUSIC_TILE_PLAYLISTS, MUSIC_TILE_BROWSE,
+	MUSIC_TILE_PLAYLISTS, MUSIC_TILE_BROWSE, MUSIC_TILE_FAVOURITES,
 };
 static int test_active_tile_count = MUSIC_TILE_COUNT - 1;
 
@@ -366,6 +370,73 @@ static lv_obj_t *child_of_type(lv_obj_t *obj, const lv_obj_class_t *type) {
 	}
 	assert(!"missing child");
 	return NULL;
+}
+
+static bool test_icon_glyphs(void) { return true; }
+
+static bool test_icon_palette(theme_semantic_t role, lv_color_t *out) {
+	if (role != THEME_SEMANTIC_MUTED) return false;
+	*out = lv_color_make(9, 8, 7);
+	return true;
+}
+
+static void check_custom_home_settings(lv_obj_t *grid) {
+	char root[] = "/tmp/sonix-home-theme-XXXXXX";
+	assert(mkdtemp(root));
+	char dir[256], path[512];
+	snprintf(dir, sizeof(dir), "%s/Themes", root);
+	snprintf(path, sizeof(path), "%s/custom.ini", dir);
+	assert(mkdir(dir, 0700) == 0);
+	FILE *f = fopen(path, "w");
+	assert(f);
+	fputs("[theme]\nscreen_bg = #010203\nsurface = #101112\nsurface_pressed = #202122\n"
+		"panel = #303132\ncover_bg = #404142\ntext_primary = #f0f1f2\n"
+		"text_secondary = #a0a1a2\naccent = #123456\n", f);
+	assert(fclose(f) == 0);
+	theme_set_card_root(root);
+	theme_set_custom_tokyo_layout(true);
+	theme_set_kind(THEME_KIND_CUSTOM);
+	assert(theme_uses_function_glyphs());
+	theme_set_original_layout(true);
+	assert(theme_uses_function_glyphs());
+	assert(!theme_uses_compact_layout());
+	assert(theme_custom_tokyo_layout());
+	theme_set_original_layout(false);
+	assert(theme_uses_function_glyphs());
+	assert(!lv_obj_is_hidden(lv_obj_get_child(main_menu_screen, 1)));
+	main_menu_set_hide_heading(true);
+	assert(lv_obj_is_hidden(lv_obj_get_child(main_menu_screen, 1)));
+	assert(lv_obj_is_hidden(lv_obj_get_child(main_menu_screen, 2)));
+	main_menu_set_hide_heading(false);
+	assert(!lv_obj_is_hidden(lv_obj_get_child(main_menu_screen, 1)));
+	for (int icons_only = 0; icons_only <= 1; icons_only++) {
+		main_menu_set_icons_only(icons_only);
+		lv_obj_t *icon = child_of_type(lv_obj_get_child(grid, 5), &lv_image_class);
+		lv_color_t color = lv_obj_get_style_image_recolor(icon, 0);
+		assert(color.red == 0x12 && color.green == 0x34 && color.blue == 0x56);
+		assert(lv_obj_get_style_image_recolor_opa(icon, 0) == LV_OPA_COVER);
+	}
+	theme_set_custom_accent(lv_color_make(0x65, 0x43, 0x21));
+	lv_obj_t *icon = child_of_type(lv_obj_get_child(grid, 5), &lv_image_class);
+	lv_color_t color = lv_obj_get_style_image_recolor(icon, 0);
+	assert(color.red == 0x65 && color.green == 0x43 && color.blue == 0x21);
+	// An icon set's explicit palette retains precedence over the theme.
+	theme_set_icon_sources(NULL, test_icon_palette);
+	theme_repaint();
+	color = lv_obj_get_style_image_recolor(icon, 0);
+	assert(color.red == 9 && color.green == 8 && color.blue == 7);
+	theme_set_icon_sources(NULL, NULL);
+	theme_set_accent(0);
+	theme_set_kind(THEME_KIND_TOKYO_NIGHT);
+	color = lv_obj_get_style_image_recolor(icon, 0);
+	assert(color.red == theme()->text_secondary.red && color.green == theme()->text_secondary.green &&
+		color.blue == theme()->text_secondary.blue);
+	theme_set_kind(THEME_KIND_DARK);
+	theme_set_custom_tokyo_layout(false);
+	theme_set_card_root(NULL);
+	assert(unlink(path) == 0);
+	assert(rmdir(dir) == 0);
+	assert(rmdir(root) == 0);
 }
 
 static lv_obj_t *find_label(lv_obj_t *obj, const char *text) {
@@ -487,46 +558,60 @@ static void check_glass_badge(lv_obj_t *icon, int tile, int size) {
 }
 
 static void check_native_icon(lv_obj_t *icon, int tile, int size) {
-	if (theme_is_liquid_glass()) {
+	// A missing exact size resolves to the nearest larger bucket, which LVGL
+	// downscales; the widget never sees an upscaled source.
+	const lv_image_dsc_t *expected = main_menu_icon_native(tile, theme_uses_function_glyphs(), size);
+	assert(expected);
+	if (theme_is_liquid_glass() && theme_uses_function_glyphs()) {
 		check_glass_badge(icon, tile, size);
 		return;
 	}
 	const lv_image_dsc_t *source = lv_image_get_src(icon);
-	assert(source == main_menu_icon_native(tile, theme_uses_function_glyphs(), size));
-	assert(source && source->header.w == size && source->header.h == size);
-	assert(lv_image_get_scale_x(icon) == LV_SCALE_NONE);
-	assert(lv_image_get_scale_y(icon) == LV_SCALE_NONE);
+	assert(source == expected);
+	int max_side = source->header.w > source->header.h ? (int)source->header.w : (int)source->header.h;
+	assert(max_side >= size); // never upscaled
+	int32_t want_scale = max_side == size ? LV_SCALE_NONE
+		: (int32_t)((int64_t)LV_SCALE_NONE * size / max_side);
+	assert(lv_image_get_scale_x(icon) == want_scale);
+	assert(lv_image_get_scale_y(icon) == want_scale);
 	assert(lv_image_get_rotation(icon) == 0);
 	bool mask = source->header.cf == LV_COLOR_FORMAT_A8;
 	assert(mask == theme_uses_function_glyphs());
+	bool native_size = max_side == size;
+	// Snapshot pads a scaled image by LVGL's sampling border on every side;
+	// the widget box stays exactly `size`.
+	int ext = lv_obj_get_ext_draw_size(icon);
 	lv_color_t tint = lv_obj_get_style_image_recolor(icon, 0);
 	lv_draw_buf_t *rgba = lv_snapshot_take(icon, LV_COLOR_FORMAT_ARGB8888);
 	lv_draw_buf_t *rgb565 = lv_snapshot_take(icon, LV_COLOR_FORMAT_RGB565);
 	assert(rgba && rgb565);
-	assert(rgba->header.w == size && rgba->header.h == size);
-	assert(rgb565->header.w == size && rgb565->header.h == size);
+	assert(rgba->header.w == size + 2 * ext && rgba->header.h == size + 2 * ext);
+	assert(rgb565->header.w == size + 2 * ext && rgb565->header.h == size + 2 * ext);
 	int opaque_pixels = 0;
 	for (int y = 0; y < size; y++) {
-		const uint8_t *src = source->data + y * source->header.stride;
-		const uint8_t *out = rgba->data + y * rgba->header.stride;
-		const uint8_t *panel = rgb565->data + y * rgb565->header.stride;
+		const uint8_t *src = native_size ? source->data + (size_t)y * source->header.stride : NULL;
+		const uint8_t *out = rgba->data + (size_t)(y + ext) * rgba->header.stride + (size_t)ext * 4;
+		const uint8_t *panel = rgb565->data + (size_t)(y + ext) * rgb565->header.stride + (size_t)ext * 2;
 		for (int x = 0; x < size; x++) {
-			int alpha = mask ? src[x] : src[x * 4 + 3];
-			/* LVGL treats near-transparent/opaque values as 0/255. Any
-			 * interpolation, half-pixel shift or lost A8 mask fails this. */
-			assert(abs(out[x * 4 + 3] - alpha) <= 3);
-			if (alpha != 255) {
-				continue;
+			if (native_size) {
+				int alpha = mask ? src[x] : src[x * 4 + 3];
+				/* LVGL treats near-transparent/opaque values as 0/255. Any
+				 * interpolation, half-pixel shift or lost A8 mask fails this. */
+				assert(abs(out[x * 4 + 3] - alpha) <= 3);
+				if (alpha == 255) {
+					uint8_t r = mask ? tint.red : src[x * 4 + 2];
+					uint8_t g = mask ? tint.green : src[x * 4 + 1];
+					uint8_t b = mask ? tint.blue : src[x * 4];
+					assert(out[x * 4] == b && out[x * 4 + 1] == g && out[x * 4 + 2] == r);
+					uint16_t actual;
+					memcpy(&actual, panel + x * 2, sizeof(actual));
+					uint16_t expected565 = (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+					assert(actual == expected565);
+				}
 			}
-			opaque_pixels++;
-			uint8_t r = mask ? tint.red : src[x * 4 + 2];
-			uint8_t g = mask ? tint.green : src[x * 4 + 1];
-			uint8_t b = mask ? tint.blue : src[x * 4];
-			assert(out[x * 4] == b && out[x * 4 + 1] == g && out[x * 4 + 2] == r);
-			uint16_t actual;
-			memcpy(&actual, panel + x * 2, sizeof(actual));
-			uint16_t expected = (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
-			assert(actual == expected);
+			if (out[x * 4 + 3] == 255) {
+				opaque_pixels++;
+			}
 		}
 	}
 	assert(opaque_pixels > 0);
@@ -535,20 +620,20 @@ static void check_native_icon(lv_obj_t *icon, int tile, int size) {
 }
 
 static void check_native_assets(void) {
+	// Every valid request resolves to exact-size art when a bucket exists,
+	// otherwise to the nearest larger one -- never an upscale.
 	for (int tile = 0; tile < 6; tile++) {
 		for (int size = 1; size <= 173; size++) {
 			const lv_image_dsc_t *glyph = main_menu_icon_native(tile, true, size);
 			const lv_image_dsc_t *color = main_menu_icon_native(tile, false, size);
-			assert((glyph != NULL) == (size <= 47 || size == 138 || size == 173));
-			assert((color != NULL) == (size == 74 || size == 173));
+			int want_glyph = size <= 47 ? size : size <= 138 ? 138 : 173;
+			int want_color = size <= 74 ? 74 : 173;
+			assert(glyph != NULL && glyph->header.w == want_glyph && glyph->header.h == want_glyph);
+			assert(color != NULL && color->header.w == want_color && color->header.h == want_color);
 			const lv_image_dsc_t *sources[] = {glyph, color};
 			for (size_t i = 0; i < 2; i++) {
 				const lv_image_dsc_t *src = sources[i];
-				if (!src) {
-					continue;
-				}
 				assert(src->header.magic == LV_IMAGE_HEADER_MAGIC);
-				assert(src->header.w == size && src->header.h == size);
 				assert(src->header.cf == (i == 0 ? LV_COLOR_FORMAT_A8 : LV_COLOR_FORMAT_ARGB8888));
 				assert(src->header.stride % 4 == 0);
 				assert(src->data_size == src->header.stride * src->header.h);
@@ -559,7 +644,10 @@ static void check_native_assets(void) {
 	assert(!main_menu_icon_native(6, false, 74));
 	assert(!main_menu_icon_native(0, true, -1));
 	assert(!main_menu_icon_native(0, true, 0));
-	assert(!main_menu_icon_native(0, false, 174));
+	// Past the largest art the lookup serves the largest bucket (a negligible
+	// upscale), never the tiny toolbar glyphs.
+	assert(main_menu_icon_native(0, false, 174) != NULL);
+	assert(main_menu_icon_native(0, true, 174) != NULL);
 }
 
 static void check_grid(lv_obj_t *grid, bool icons_only) {
@@ -579,7 +667,7 @@ static void check_grid(lv_obj_t *grid, bool icons_only) {
 					visible_halos++;
 				}
 			}
-			bool glow_expected = !icons_only && bp_is_tempotec_v1() && theme_uses_function_glyphs() &&
+			bool glow_expected = !icons_only && bp_is_tempotec_v1() && theme_uses_compact_layout() &&
 								 !theme_is_liquid_glass() && (i % 2 == 0);
 			assert(visible_halos == (glow_expected ? 1 : 0));
 		}
@@ -588,12 +676,12 @@ static void check_grid(lv_obj_t *grid, bool icons_only) {
 		}
 		lv_obj_t *icon = child_of_type(tile, &lv_image_class);
 		int long_side = LV_MAX(lv_obj_get_width(icon), lv_obj_get_height(icon));
-		int default_size = theme_uses_function_glyphs() ? bp_pick(22, 46) : bp_pick(46, 128);
+		int default_size = theme_uses_compact_layout() ? bp_pick(22, 46) : bp_pick(46, 128);
 		assert(long_side > default_size);
 		/* Preserve OLED's earlier reduction, then shrink every theme's
 		 * current icon-only size by 5%, rounded to the nearest pixel. */
 		int available = LV_MAX(1, LV_MIN(lv_obj_get_width(tile), lv_obj_get_height(tile)) - bp_pick(12, 24));
-		int previous_size = theme_is_oled() ? LV_MAX(1, available * 80 / 100) : available;
+		int previous_size = theme_is_oled() && theme_uses_compact_layout() ? LV_MAX(1, available * 80 / 100) : available;
 		int expected_size = LV_MAX(1, (previous_size * 95 + 50) / 100);
 		assert(long_side == expected_size);
 		check_native_icon(icon, (int)i, expected_size);
@@ -680,7 +768,10 @@ int main(int argc, char **argv) {
 	char config[256];
 	snprintf(config, sizeof(config), "%s/device_config.ini", dir);
 	config_init(config);
+	volumestep_init();
+	assert(volumestep_get() == 1);
 	assert(!main_menu_icons_only()); // no key: preserve the existing menu
+	assert(!main_menu_hide_heading());
 	if (saved_icons_only) {
 		config_set_bool("ui", "main_menu_icons_only", true);
 		assert(config_save());
@@ -706,12 +797,30 @@ int main(int argc, char **argv) {
 	browser_screen = lv_obj_create(NULL);
 	morepage_screen = lv_obj_create(NULL);
 	settings_screen = lv_obj_create(NULL);
+	volumesteprow_build(settings_screen);
+	lv_obj_t *step_label = find_label(settings_screen, tr("settings_volume_button_step"));
+	assert(step_label);
+	lv_obj_t *step_row = lv_obj_get_sibling(step_label, 1);
+	assert(step_row && lv_obj_get_child_count(step_row) == 3);
+	for (int i = 0; i < 3; i++) {
+		int steps[] = {1, 5, 10};
+		lv_obj_send_event(lv_obj_get_child(step_row, i), LV_EVENT_CLICKED, NULL);
+		assert(volumestep_get() == steps[i]);
+		assert(volumestep_delta(true) == steps[i] && volumestep_delta(false) == -steps[i]);
+		assert(config_get_int("other", "volume_button_step", 0) == steps[i]);
+	}
+	assert(config_init(config));
+	volumestep_init();
+	assert(volumestep_get() == 10);
+	lv_obj_send_event(lv_obj_get_child(step_row, 0), LV_EVENT_CLICKED, NULL);
 	player_screen = lv_obj_create(NULL);
 	main_menu_screen = lv_obj_create(NULL);
 	main_menu_init(&cfg);
 	lv_screen_load(main_menu_screen);
 	lv_obj_t *grid = lv_obj_get_child(main_menu_screen, 0);
 	check_grid(grid, saved_icons_only);
+	check_custom_home_settings(grid);
+	main_menu_set_icons_only(saved_icons_only);
 
 	/* The compact home footer (Tokyo Night / Amber / OLED only): the placeholder
 	 * line must be centred on the glyph beside it, and a playing track must keep
@@ -976,12 +1085,14 @@ int main(int argc, char **argv) {
 	lv_obj_t *music_tile_grid = lv_obj_get_child(music_screen, 0);
 	assert(lv_obj_get_child_count(music_tile_grid) == (uint32_t)test_active_tile_count);
 	assert(find_label(music_tile_grid, tr("music_years")));
+	assert(find_label(music_tile_grid, tr("favourites")));
 	/* "Most played" is not a tile any more: what it showed is Music > Stats'
 	   Top tracks card (issue #494), and the page has one tile the fewer. */
 	assert(!find_label(music_tile_grid, tr("music_most_played")));
 	if (bp_is_tempotec_v1()) {
 		lv_obj_t *tokyo_panel = lv_obj_get_child(music_screen, lv_obj_get_child_count(music_screen) - 1);
 		assert(find_label(tokyo_panel, tr("music_years")));
+		assert(find_label(tokyo_panel, tr("favourites")));
 		assert(!find_label(tokyo_panel, tr("music_most_played")));
 	}
 
@@ -1018,6 +1129,179 @@ int main(int argc, char **argv) {
 	gridpage_set_tile_label_hidden(NULL, 0, true);
 	gridpage_set_tile_label_hidden(section_grid, -1, true);
 	gridpage_set_tile_label_hidden(section_grid, 99, true);
+
+	/* The global original-layout switch reflows the home and section grids
+	 * immediately for every built-in palette, without changing that palette. */
+	lv_obj_t *original_label = find_label(appearance_screen, tr("appearance_original_layout"));
+	assert(original_label);
+	lv_obj_t *original_toggle = child_of_type(lv_obj_get_parent(original_label), &lv_switch_class);
+	assert(!theme_original_layout());
+	set_icons_only(false);
+	theme_set_kind(THEME_KIND_DARK);
+	lv_obj_update_layout(main_menu_screen);
+	lv_obj_update_layout(streaming_screen);
+	tile_metrics_t classic_home = tile_metrics(lv_obj_get_child(grid, 0));
+	tile_metrics_t classic_section = tile_metrics(lv_obj_get_child(section_grid, 2));
+	lv_obj_set_state(original_toggle, LV_STATE_CHECKED, true);
+	lv_obj_send_event(original_toggle, LV_EVENT_VALUE_CHANGED, NULL);
+	assert(theme_original_layout() && config_get_bool("ui", "original_layout", false));
+	assert(config_init(config));
+	assert(theme_original_layout());
+	theme_set_icon_sources(test_icon_glyphs, NULL);
+	assert(theme_uses_function_glyphs());
+	assert(!theme_uses_compact_layout());
+	theme_set_icon_sources(NULL, NULL);
+	for (int kind = THEME_KIND_DARK; kind < THEME_KIND_CUSTOM; kind++) {
+		theme_set_kind((theme_kind_t)kind);
+		assert(theme_get_kind() == (theme_kind_t)kind);
+		assert(!theme_uses_compact_layout());
+		assert(theme_uses_function_glyphs() == (kind >= THEME_KIND_TOKYO_NIGHT));
+		assert(lv_obj_is_hidden(lv_obj_get_child(main_menu_screen, 1)));
+		assert(lv_obj_is_hidden(lv_obj_get_child(main_menu_screen, 3)));
+		lv_obj_update_layout(main_menu_screen);
+		lv_obj_update_layout(streaming_screen);
+		tile_metrics_t home = tile_metrics(lv_obj_get_child(grid, 0));
+		tile_metrics_t section = tile_metrics(lv_obj_get_child(section_grid, 2));
+		assert(home.tile_w == classic_home.tile_w && home.tile_h == classic_home.tile_h);
+		assert(home.icon_w == classic_home.icon_w && home.icon_h == classic_home.icon_h);
+		assert(section.tile_w == classic_section.tile_w && section.tile_h == classic_section.tile_h);
+		assert(section.icon_w == classic_section.icon_w && section.icon_h == classic_section.icon_h);
+		if (kind == THEME_KIND_TOKYO_NIGHT || kind == THEME_KIND_AMBER_ON_BLACK || kind == THEME_KIND_OLED) {
+			assert(home.source == &icon_music2);
+			assert(section.source == &icon_year);
+		} else if (kind == THEME_KIND_LIQUID_GLASS) {
+			assert(home.source == glass_icon_badge(&icon_music2, 46, theme_semantic_color(THEME_SEMANTIC_CYAN)));
+		} else {
+			assert(home.source == classic_home.source && section.source == classic_section.source);
+		}
+		set_icons_only(true);
+		check_grid(grid, true);
+		set_icons_only(false);
+	}
+	// A real SD set must retain its own descriptor and colours in the classic
+	// layout, including icons-only and Liquid Glass's otherwise baked badges.
+	char iconroot[] = "/tmp/sonix-home-icons-XXXXXX";
+	assert(mkdtemp(iconroot));
+	char icons_dir[256], set_path[512];
+	snprintf(icons_dir, sizeof(icons_dir), "%s/Icons", iconroot);
+	snprintf(set_path, sizeof(set_path), "%s/gruvbox", icons_dir);
+	assert(mkdir(icons_dir, 0700) == 0);
+	char *example = realpath("../examples/icon-sets/gruvbox", NULL);
+	assert(example && symlink(example, set_path) == 0);
+	free(example);
+	iconset_set_card_root(iconroot);
+	iconset_init();
+	const void *built_in_music = icon_music2.data;
+	assert(iconset_select("gruvbox"));
+	assert(icon_music2.data != built_in_music && theme_icon_has_art(&icon_music2));
+	for (int kind = THEME_KIND_DARK; kind < THEME_KIND_CUSTOM; kind++) {
+		theme_set_kind((theme_kind_t)kind);
+		assert(theme_uses_function_glyphs() && !theme_uses_compact_layout());
+		lv_obj_t *section_icon = child_of_type(lv_obj_get_child(section_grid, 2), &lv_image_class);
+		assert(theme_icon_has_art(&icon_year));
+		assert(lv_image_get_src(section_icon) == &icon_year);
+		assert(lv_obj_get_style_image_recolor_opa(section_icon, 0) == LV_OPA_TRANSP);
+		for (int only = 0; only <= 1; only++) {
+			set_icons_only(only);
+			lv_obj_t *icon = child_of_type(lv_obj_get_child(grid, 0), &lv_image_class);
+			assert(lv_image_get_src(icon) == &icon_music2);
+			assert(lv_obj_get_style_image_recolor_opa(icon, 0) == LV_OPA_TRANSP);
+		}
+	}
+	set_icons_only(false);
+	lv_obj_set_state(original_toggle, LV_STATE_CHECKED, false);
+	lv_obj_send_event(original_toggle, LV_EVENT_VALUE_CHANGED, NULL);
+	assert(theme_uses_compact_layout());
+	assert(lv_image_get_src(child_of_type(lv_obj_get_child(grid, 0), &lv_image_class)) == &icon_music2);
+	lv_obj_set_state(original_toggle, LV_STATE_CHECKED, true);
+	lv_obj_send_event(original_toggle, LV_EVENT_VALUE_CHANGED, NULL);
+	assert(!theme_uses_compact_layout());
+	assert(iconset_select(""));
+	theme_set_icon_sources(NULL, NULL);
+	theme_set_icon_art_source(NULL);
+	iconset_set_card_root(NULL);
+	assert(unlink(set_path) == 0 && rmdir(icons_dir) == 0 && rmdir(iconroot) == 0);
+	lv_obj_set_state(original_toggle, LV_STATE_CHECKED, false);
+	lv_obj_send_event(original_toggle, LV_EVENT_VALUE_CHANGED, NULL);
+	assert(!theme_original_layout() && !config_get_bool("ui", "original_layout", true));
+	assert(theme_uses_function_glyphs()); // Liquid Glass's own layout returns.
+
+	// The fork's SimpleDark art is what the home actually ships: full-colour
+	// tiles at PNG resolution. Dump the icons-only Tokyo Night home with it
+	// loaded so the tiles can be eyeballed (only with SONIX_MENU_SNAPSHOTS).
+	theme_kind_t before_sd = theme_get_kind();
+	char sdroot[] = "/tmp/sonix-home-sd-XXXXXX";
+	assert(mkdtemp(sdroot));
+	char sd_icons_dir[256], sd_set_path[512];
+	snprintf(sd_icons_dir, sizeof(sd_icons_dir), "%s/Icons", sdroot);
+	snprintf(sd_set_path, sizeof(sd_set_path), "%s/simpledark", sd_icons_dir);
+	assert(mkdir(sd_icons_dir, 0700) == 0);
+	char *sd_example = realpath("../examples/icon-sets/simpledark", NULL);
+	assert(sd_example && symlink(sd_example, sd_set_path) == 0);
+	free(sd_example);
+	iconset_set_card_root(sdroot);
+	iconset_init();
+	assert(iconset_select("simpledark"));
+	theme_set_kind(THEME_KIND_TOKYO_NIGHT);
+	set_icons_only(true);
+	lv_obj_update_layout(main_menu_screen);
+	dump_menu_snapshot(5000);
+	set_icons_only(false);
+	assert(iconset_select(""));
+	theme_set_icon_sources(NULL, NULL);
+	theme_set_icon_art_source(NULL);
+	iconset_set_card_root(NULL);
+	theme_set_kind(before_sd);
+	assert(unlink(sd_set_path) == 0 && rmdir(sd_icons_dir) == 0 && rmdir(sdroot) == 0);
+
+	/* Hide the home heading through the real Appearance toggle. The setting
+	 * persists across reloads and themes; OLED and classic layouts already
+	 * have no heading, while compact layouts give its space to the grid. */
+	lv_obj_t *heading_label = find_label(appearance_screen, tr("appearance_hide_home_heading"));
+	assert(heading_label);
+	lv_obj_t *heading_toggle = child_of_type(lv_obj_get_parent(heading_label), &lv_switch_class);
+	assert(!lv_obj_has_state(heading_toggle, LV_STATE_CHECKED));
+	theme_set_kind(THEME_KIND_TOKYO_NIGHT);
+	lv_obj_update_layout(main_menu_screen);
+	int with_heading_y = lv_obj_get_y(grid);
+	int with_heading_height = lv_obj_get_height(grid);
+	assert(!lv_obj_is_hidden(lv_obj_get_child(main_menu_screen, 1)));
+	assert(!lv_obj_is_hidden(lv_obj_get_child(main_menu_screen, 2)));
+	lv_obj_set_state(heading_toggle, LV_STATE_CHECKED, true);
+	lv_obj_send_event(heading_toggle, LV_EVENT_VALUE_CHANGED, NULL);
+	assert(main_menu_hide_heading());
+	assert(config_init(config) && main_menu_hide_heading());
+	lv_obj_update_layout(main_menu_screen);
+	assert(lv_obj_is_hidden(lv_obj_get_child(main_menu_screen, 1)));
+	assert(lv_obj_is_hidden(lv_obj_get_child(main_menu_screen, 2)));
+	assert(lv_obj_get_y(grid) < with_heading_y);
+	assert(lv_obj_get_height(grid) > with_heading_height);
+	assert(!lv_obj_is_hidden(lv_obj_get_child(main_menu_screen, 3))); // footer remains
+	set_icons_only(true);
+	check_grid(grid, true);
+	set_icons_only(false);
+	for (int kind = THEME_KIND_DARK; kind < THEME_KIND_CUSTOM; kind++) {
+		theme_set_kind((theme_kind_t)kind);
+		assert(main_menu_hide_heading());
+		assert(lv_obj_is_hidden(lv_obj_get_child(main_menu_screen, 1)));
+		assert(lv_obj_is_hidden(lv_obj_get_child(main_menu_screen, 2)));
+	}
+	theme_set_kind(THEME_KIND_TOKYO_NIGHT);
+	lv_obj_set_state(heading_toggle, LV_STATE_CHECKED, false);
+	lv_obj_send_event(heading_toggle, LV_EVENT_VALUE_CHANGED, NULL);
+	lv_obj_update_layout(main_menu_screen);
+	assert(!main_menu_hide_heading());
+	assert(!lv_obj_is_hidden(lv_obj_get_child(main_menu_screen, 1)));
+	assert(!lv_obj_is_hidden(lv_obj_get_child(main_menu_screen, 2)));
+	assert(lv_obj_get_y(grid) == with_heading_y);
+	assert(lv_obj_get_height(grid) == with_heading_height);
+	theme_set_kind(THEME_KIND_OLED);
+	assert(lv_obj_is_hidden(lv_obj_get_child(main_menu_screen, 1)));
+	theme_set_original_layout(true);
+	theme_repaint();
+	assert(lv_obj_is_hidden(lv_obj_get_child(main_menu_screen, 1)));
+	theme_set_original_layout(false);
+	theme_repaint();
 
 	/* The Icon set row follows Custom theme; the preview cards still lead
 	   directly to Accent colour, then the tint card. */

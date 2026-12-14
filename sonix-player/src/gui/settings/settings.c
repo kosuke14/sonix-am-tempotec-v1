@@ -19,6 +19,7 @@
 #include "src/gui/settings/powersettings.h"
 #include "src/gui/shell/quickpanel.h"
 #include "src/gui/settings/remap.h"
+#include "src/gui/settings/volumesteprow.h"
 #include "src/gui/settings/screensaver.h"
 #include "src/gui/shell/icons.h"
 #include "src/gui/shell/settingsrow.h"
@@ -93,6 +94,7 @@ static const char *const viz_styles[] = {
 	[SCREENSAVER_VIZ_STYLE_NEON] = "screensaver_viz_neon",
 	[SCREENSAVER_VIZ_STYLE_LED] = "screensaver_viz_led",
 	[SCREENSAVER_VIZ_STYLE_FILAMENTS] = "screensaver_viz_filaments",
+	[SCREENSAVER_VIZ_STYLE_PULSE_LINES] = "screensaver_viz_pulse_lines",
 };
 static lv_obj_t *screensaver_viz_style_pills[sizeof(viz_styles) / sizeof(viz_styles[0])];
 static const struct {
@@ -701,6 +703,7 @@ static void build_other_page(gui_config_t *cfg) {
 	}
 
 	settingsrow_add(container, "remap_buttons", NULL, switch_screen_cb, remap_screen);
+	volumesteprow_build(container);
 	settingsrow_add(container, "control_centre", NULL, switch_screen_cb, ccsettings_screen);
 
 	// Which alphabets the keyboard can be laid out in, above the shape of the
