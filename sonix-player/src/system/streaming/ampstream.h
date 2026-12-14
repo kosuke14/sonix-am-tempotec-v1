@@ -46,6 +46,8 @@ void ampstream_release(streambridge_t *bridge);
 // records; the decoder asks here which one to build.
 typedef struct {
 	bool alac;
+	bool ec3;
+	int eac3;
 	int channels;
 	int sample_rate;
 	int frame_samples;

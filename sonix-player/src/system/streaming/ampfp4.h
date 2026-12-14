@@ -25,6 +25,11 @@ typedef struct {
 	// 24-byte ALACSpecificConfig out of the sample entry's `alac` box.
 	int is_alac;
 	int bit_depth;
+	// AC-3 / E-AC-3 inside fMP4: the sample entry names the profile, the
+	// syncframes carry everything the decoder needs. `eac3` picks E-AC-3
+	// (entry `ec-3`) over AC-3 (`ac-3`).
+	int is_ec3;
+	int eac3;
 	int alac_cookie_len;
 	unsigned char alac_cookie[24];
 	// Encryption descriptions, in stsd order. Index 0 is the "prefetch"

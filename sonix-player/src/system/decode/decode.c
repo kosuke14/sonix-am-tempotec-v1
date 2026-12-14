@@ -137,6 +137,21 @@ typedef struct {
 	int eac3;
 } mp4ec3_state_t;
 
+// The streaming EC-3 source: the producer writes one marker+length record per
+// access unit, so the decoder reads frames rather than walking sync words.
+typedef struct {
+	streambridge_t *src;
+	ec3dec_t *dec;
+	unsigned char *au;
+	uint32_t au_cap;
+	double duration;
+	short *pcm;
+	int pcm_cap;
+	int pcm_frames;
+	int pcm_read;
+	int eac3;
+} ec3stream_state_t;
+
 typedef struct {
 	FILE *f;
 	ec3dec_t *dec;
@@ -563,6 +578,7 @@ struct decoder {
 #ifndef SONIX_NO_EC3
 		ec3_state_t *ec3;
 		mp4ec3_state_t *ec3m;
+		ec3stream_state_t *ec3s;
 #endif
 	} impl;
 
@@ -890,6 +906,86 @@ static void mp4ec3_state_free(mp4ec3_state_t *s) {
 	free(s->au);
 	free(s->pcm);
 	free(s);
+}
+
+static void ec3stream_state_free(ec3stream_state_t *s) {
+	if (!s)
+		return;
+	if (s->dec)
+		ec3dec_close(s->dec);
+	free(s->au);
+	free(s->pcm);
+	free(s);
+}
+
+static bool ec3stream_fill(decoder_t *dec) {
+	ec3stream_state_t *s = dec->impl.ec3s;
+	for (;;) {
+		unsigned char lb[4];
+		size_t got = 0;
+		while (got < 4) {
+			size_t n = streambridge_read(s->src, lb + got, 4 - got);
+			if (!n)
+				return false;
+			got += n;
+		}
+		uint32_t len = ((uint32_t)lb[0] << 24) | ((uint32_t)lb[1] << 16) |
+			       ((uint32_t)lb[2] << 8) | (uint32_t)lb[3];
+		if (!(len & 0x80000000u))
+			return false; // not a marker record: the framing is lost
+		len &= 0x7fffffffu;
+		if (len == 0 || len > 1024u * 1024u)
+			return false;
+		if (len > s->au_cap) {
+			unsigned char *grown = realloc(s->au, len);
+			if (!grown)
+				return false;
+			s->au = grown;
+			s->au_cap = len;
+		}
+		got = 0;
+		while (got < len) {
+			size_t n = streambridge_read(s->src, s->au + got, len - got);
+			if (!n)
+				return false;
+			got += n;
+		}
+		const float *pcm = NULL;
+		int ch = 0, rate = 0, frames = 0;
+		if (ec3dec_decode(s->dec, s->au, (int)len, &pcm, &ch, &rate, &frames) < 0 ||
+		    !pcm || frames <= 0)
+			continue;
+		if (dec->channels <= 0) {
+			dec->channels = ch;
+			dec->sample_rate = rate;
+			if (!dec->total_pcm_frames && s->duration > 0 && rate > 0)
+				dec->total_pcm_frames = (uint64_t)(s->duration * rate);
+		}
+		int need = ch * frames;
+		if (need > s->pcm_cap) {
+			short *p = realloc(s->pcm, (size_t)need * sizeof(short));
+			if (!p)
+				return false;
+			s->pcm = p;
+			s->pcm_cap = need;
+		}
+		for (int i = 0; i < need; i++) {
+			float v = pcm[i];
+			if (v > 1.0f)
+				v = 1.0f;
+			else if (v < -1.0f)
+				v = -1.0f;
+			int sample = (int)(v * 32768.0f + (v >= 0 ? 0.5f : -0.5f));
+			if (sample > 32767)
+				sample = 32767;
+			else if (sample < -32768)
+				sample = -32768;
+			s->pcm[i] = (short)sample;
+		}
+		s->pcm_frames = frames;
+		s->pcm_read = 0;
+		return true;
+	}
 }
 
 // One MP4 sample is one syncframe. The container's sample table is the index,
@@ -2247,6 +2343,10 @@ static decoder_t *decoder_open_buffered(const char *path, decode_format_t format
 	if (have_amp_info && amp_info.alac) {
 		format = DECODE_FORMAT_ALAC_MP4;
 	}
+	// EC-3 has no ADTS header to sniff either: the producer says what it is.
+	if (have_amp_info && amp_info.ec3) {
+		format = DECODE_FORMAT_EC3_STREAM;
+	}
 	// Fail fast if a server ignored the requested codec, returned an API error
 	// under an unhelpful MIME type, or raw names a different original format.
 	// In particular, never scan megabytes of FLAC looking for an MP3 sync word.
@@ -2273,6 +2373,10 @@ static decoder_t *decoder_open_buffered(const char *path, decode_format_t format
 		// The producer's own records: a four-byte length then the access unit,
 		// with the cookie already in hand. Nothing to sniff.
 		signature = have_amp_info;
+	} else if (format == DECODE_FORMAT_EC3_STREAM) {
+		// Marker+length records in the ring; the producer parsed the init
+		// segment (the entry is usually `enca` with frma `ec-3`).
+		signature = have_amp_info && amp_info.ec3;
 	}
 	if (!signature) {
 		streambridge_fail(source, "subsonic_codec_mismatch");
@@ -2401,6 +2505,38 @@ static decoder_t *decoder_open_buffered(const char *path, decode_format_t format
 		}
 		dec->impl.adtsb->duration = duration;
 		break;
+	case DECODE_FORMAT_EC3_STREAM: {
+		// Apple Music's E-AC-3: one marker+length record per access unit.
+		// The syncframe carries everything, so the decoder opens on the
+		// profile the init segment named.
+		ec3stream_state_t *s = calloc(1, sizeof(*s));
+		if (!s) {
+			free(dec);
+			streambridge_fail(source, "subsonic_out_of_memory");
+			release_buffered(source, path);
+			return NULL;
+		}
+		s->src = source;
+		s->duration = duration;
+		s->eac3 = amp_info.eac3 ? 1 : 0;
+		s->dec = ec3dec_open(s->eac3);
+		if (!s->dec) {
+			ec3stream_state_free(s);
+			free(dec);
+			streambridge_fail(source, "subsonic_codec_mismatch");
+			release_buffered(source, path);
+			return NULL;
+		}
+		dec->impl.ec3s = s;
+		// The init segment's entry is a hint; the first syncframe settles
+		// the real rate and channel count.
+		dec->channels = amp_info.channels > 0 ? amp_info.channels : 2;
+		dec->sample_rate = amp_info.sample_rate;
+		if (duration > 0 && dec->sample_rate > 0) {
+			dec->total_pcm_frames = (uint64_t)duration * (uint64_t)dec->sample_rate;
+		}
+		break;
+	}
 	default:
 		free(dec);
 		release_buffered(source, path);
@@ -2899,6 +3035,7 @@ bool decoder_is_lossy(const decoder_t *dec) {
 #ifndef SONIX_NO_EC3
 	case DECODE_FORMAT_EC3:
 	case DECODE_FORMAT_EC3_MP4:
+	case DECODE_FORMAT_EC3_STREAM:
 #endif
 		return true;
 	default:
@@ -2927,6 +3064,8 @@ const char *decoder_codec_name(const decoder_t *dec) {
 		return dec->impl.ec3 && dec->impl.ec3->eac3 ? "E-AC-3" : "AC-3";
 	case DECODE_FORMAT_EC3_MP4:
 		return dec->impl.ec3m && dec->impl.ec3m->eac3 ? "E-AC-3" : "AC-3";
+	case DECODE_FORMAT_EC3_STREAM:
+		return dec->impl.ec3s && dec->impl.ec3s->eac3 ? "E-AC-3" : "AC-3";
 #endif
 	case DECODE_FORMAT_ALAC_MP4:
 		return "ALAC";
@@ -3064,6 +3203,25 @@ static uint64_t decoder_read_s16_inner(decoder_t *dec, uint64_t frame_count, sho
 		uint64_t written = 0;
 		while (written < frame_count) {
 			if (s->pcm_read >= s->pcm_frames && !mp4ec3_fill(dec))
+				break;
+			uint64_t available = (uint64_t)(s->pcm_frames - s->pcm_read);
+			uint64_t take = frame_count - written;
+			if (take > available)
+				take = available;
+			memcpy(pBuffer + written * (uint64_t)dec->channels,
+				   s->pcm + (size_t)s->pcm_read * dec->channels,
+				   (size_t)take * dec->channels * sizeof(short));
+			s->pcm_read += (int)take;
+			written += take;
+		}
+		return written;
+	}
+
+	case DECODE_FORMAT_EC3_STREAM: {
+		ec3stream_state_t *s = dec->impl.ec3s;
+		uint64_t written = 0;
+		while (written < frame_count) {
+			if (s->pcm_read >= s->pcm_frames && !ec3stream_fill(dec))
 				break;
 			uint64_t available = (uint64_t)(s->pcm_frames - s->pcm_read);
 			uint64_t take = frame_count - written;
@@ -3570,6 +3728,9 @@ void decoder_close(decoder_t *dec) {
 		break;
 	case DECODE_FORMAT_EC3_MP4:
 		mp4ec3_state_free(dec->impl.ec3m);
+		break;
+	case DECODE_FORMAT_EC3_STREAM:
+		ec3stream_state_free(dec->impl.ec3s);
 		break;
 #endif
 	case DECODE_FORMAT_DSD:

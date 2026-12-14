@@ -227,6 +227,25 @@ bool ampfp4_parse_init(const uint8_t *data, size_t len, ampfp4_init_t *out, char
 		const uint8_t *entry = sd + at;
 		uint32_t etype = be32(entry + 4);
 		size_t hs = sample_entry_header_size(etype);
+		// The original codec of an encrypted entry lives in sinf/frma.
+		// Apple guards EC-3 tracks behind an `enca` entry like the rest.
+		uint32_t real = etype;
+		{
+			size_t sinfh = 0, sinfh_len = 0;
+			if (find_box(entry, esize, hs, 0x73696e66u, &sinfh,
+				     &sinfh_len)) {
+				size_t fr = 0, fr_len = 0;
+				if (find_box(entry + sinfh, sinfh_len, 0,
+					     0x66726d61u, &fr, &fr_len) && fr_len >= 4)
+					real = be32(entry + sinfh + fr);
+			}
+		}
+		if (real == 0x65632d33u || real == 0x61632d33u) {
+			out->is_ec3 = 1;
+			out->eac3 = real == 0x65632d33u;
+			out->audio_object_type = 0;
+			out->base_rate = 0;
+		}
 		// AudioSampleEntry: six reserved bytes and the data reference index,
 		// then more reserved, then channelcount (2), samplesize (2) and the
 		// sample rate as a 16.16 at the end of the fixed 36 bytes.

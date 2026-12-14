@@ -134,12 +134,27 @@ static void adts_header(unsigned char *h, int frame_len, const ampfp4_init_t *in
 // Writes the framing in front of one access unit and returns its size: the
 // seven-byte ADTS header for AAC, or a four-byte big-endian length for ALAC,
 // which has no self-describing header of its own.
+static size_t frame_header_size(const ampfp4_init_t *init) {
+	return (init->is_alac || init->is_ec3) ? 4 : 7;
+}
+
 static size_t write_frame_header(unsigned char *h, const ampfp4_init_t *init, size_t payload_len) {
 	if (init->is_alac) {
 		h[0] = (unsigned char)(payload_len >> 24);
 		h[1] = (unsigned char)(payload_len >> 16);
 		h[2] = (unsigned char)(payload_len >> 8);
 		h[3] = (unsigned char)payload_len;
+		return 4;
+	}
+	if (init->is_ec3) {
+		// EC-3 has no ADTS; a length record carries it, and the top bit
+		// keeps the record distinct from ALAC's plain length. One record
+		// is one access unit (one syncframe for Apple's streams).
+		uint32_t v = 0x80000000u | (uint32_t)payload_len;
+		h[0] = (unsigned char)(v >> 24);
+		h[1] = (unsigned char)(v >> 16);
+		h[2] = (unsigned char)(v >> 8);
+		h[3] = (unsigned char)v;
 		return 4;
 	}
 	adts_header(h, (int)(7 + payload_len), init);
@@ -306,7 +321,7 @@ static int flush_batch(amp_source_t *st, char *error, size_t error_size) {
 	}
 	for (int i = 0; i < st->batch.count; i++) {
 		const ampfp4_sample_t *s = &st->frag.samples[st->batch.items[i].sample_index];
-		size_t hs = st->init.is_alac ? 4 : 7;
+		size_t hs = frame_header_size(&st->init);
 		if (st->emit_len + hs + s->size > AMP_EMIT_SIZE) { // unreachable under the batch bound
 			free(plains[i]);
 			snprintf(error, error_size, "amp_emit_overflow");
@@ -329,11 +344,13 @@ static int flush_batch(amp_source_t *st, char *error, size_t error_size) {
 // the clean end of the stream, -1 on failure with the message filled.
 static int process_sample(amp_source_t *st, char *error, size_t error_size) {
 	ampfp4_sample_t *s = &st->frag.samples[st->frag_index];
-	size_t hs = st->init.is_alac ? 4 : 7;
-	// AAC must fit ADTS's 13-bit length; ALAC has no such field, so its bound
-	// is the emit buffer itself. Either way an oversized unit stops the stream
-	// instead of overflowing a copy.
-	size_t frame_limit = st->init.is_alac ? AMP_EMIT_SIZE - hs : AMP_FRAME_MAX - 7;
+	size_t hs = frame_header_size(&st->init);
+	// AAC must fit ADTS's 13-bit length; ALAC and EC-3 have no such field,
+	// so their bound is the emit buffer itself. Either way an oversized
+	// unit stops the stream instead of overflowing a copy.
+	size_t frame_limit = (st->init.is_alac || st->init.is_ec3)
+				     ? AMP_EMIT_SIZE - hs
+				     : AMP_FRAME_MAX - 7;
 	if (s->size > frame_limit) {
 		snprintf(error, error_size, "amp_frame_too_large");
 		return -1;
@@ -675,7 +692,7 @@ static bool amp_source_open(streambridge_source_t *src, char *error, size_t erro
 		!ampfp4_parse_init(st->text, len, &st->init, error, error_size)) {
 		return false;
 	}
-	if (!st->init.is_alac &&
+	if (!st->init.is_alac && !st->init.is_ec3 &&
 		(st->init.asc_len < 2 || (((st->init.asc[0] & 0x07) << 1) | (st->init.asc[1] >> 7)) >= 13)) {
 		snprintf(error, error_size, "amp_bad_asc");
 		return false;
@@ -683,10 +700,13 @@ static bool amp_source_open(streambridge_source_t *src, char *error, size_t erro
 	// What actually settled, for the card log: a lossless pick that landed on
 	// AAC, or a 24-bit ALAC that reports itself as one, is visible here.
 	fprintf(stderr, "ampstream: %s %d Hz, %d ch, %d bit, %d segments, adam %s\n",
-			st->init.is_alac ? "ALAC" : "AAC", st->init.is_alac ? st->init.sample_rate
-																 : st->init.base_rate,
-			st->init.channels, st->init.is_alac ? st->init.bit_depth : 16, st->list.count,
-			st->adam_id);
+			st->init.is_ec3 ? (st->init.eac3 ? "E-AC-3" : "AC-3")
+					: st->init.is_alac ? "ALAC" : "AAC",
+			st->init.is_alac || st->init.is_ec3 ? st->init.sample_rate
+							    : st->init.base_rate,
+			st->init.channels, st->init.is_alac ? st->init.bit_depth
+							    : st->init.is_ec3 ? 0 : 16,
+			st->list.count, st->adam_id);
 	// Publish the codec before any sample is emitted: the decoder asks for it
 	// once the ring has primed.
 	if (st->slot_index >= 0 && st->slot_index < 2) {
@@ -694,6 +714,8 @@ static bool amp_source_open(streambridge_source_t *src, char *error, size_t erro
 		ampstream_info_t *info = &slot_info[st->slot_index];
 		memset(info, 0, sizeof(*info));
 		info->alac = st->init.is_alac != 0;
+		info->ec3 = st->init.is_ec3 != 0;
+		info->eac3 = st->init.eac3;
 		info->channels = st->init.channels;
 		info->sample_rate = st->init.sample_rate;
 		info->bit_depth = st->init.bit_depth;
