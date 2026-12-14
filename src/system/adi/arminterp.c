@@ -3026,6 +3026,34 @@ uint32_t arm_interp_call(arm_interp_t *ai, uint32_t func,
 					ai->r[14], ai->cpsr);
 			}
 		}
+		{
+			static uint32_t dump_pc;
+			static int dump_reg = -1;
+			static int dump_done;
+			static int dump_init;
+			if (!dump_init) {
+				dump_init = 1;
+				const char *dp = getenv("AI_DUMP_PC");
+				dump_pc = dp ? (uint32_t)strtoul(dp, NULL, 0) : 0;
+				const char *dr = getenv("AI_DUMP_REG");
+				dump_reg = dr ? (int)strtol(dr, NULL, 0) : 2;
+			}
+			if (dump_pc && !dump_done && prev_pc == dump_pc) {
+				dump_done = 1;
+				unsigned char buf[0x400];
+				uint32_t addr = ai->r[dump_reg & 15];
+				const char *df = getenv("AI_DUMP_FILE");
+				if (df && arm_interp_read(ai, addr, buf, sizeof(buf)) == 0) {
+					FILE *f = fopen(df, "wb");
+					if (f) {
+						fwrite(buf, 1, sizeof(buf), f);
+						fclose(f);
+					}
+				}
+				fprintf(stderr, "dump pc=%08x reg%d=%08x -> %s\n",
+					prev_pc, dump_reg, addr, df ? df : "-");
+			}
+		}
 		if (!watch_state)
 			arm_interp_read(ai, prev_pc & ~1u, &prev_w, 4);
 		ai_step(ai);
