@@ -1906,6 +1906,24 @@ static void ai_step(arm_interp_t *ai) {
 			ai->r[15] = next;
 			return;
 		}
+		/* MRS / MSR: the flattened code reads and writes the
+		 * flags, and so does the differential test harness. */
+		if ((w & 0x0FBF0FFF) == 0x010F0000) { /* MRS */
+			uint32_t R = (w >> 22) & 1;
+			ai->r[rd] = R ? 0 : ai->cpsr;
+			ai->r[15] = next;
+			return;
+		}
+		if ((w & 0x0FB0FFF0) == 0x0120F000) { /* MSR (register) */
+			uint32_t mask = 0;
+			if (w & 0x00080000) mask |= 0xFF000000u;
+			if (w & 0x00040000) mask |= 0x00FF0000u;
+			if (w & 0x00020000) mask |= 0x0000FF00u;
+			if (w & 0x00010000) mask |= 0x000000FFu;
+			ai->cpsr = (ai->cpsr & ~mask) | (ai->r[rm] & mask);
+			ai->r[15] = next;
+			return;
+		}
 		/* BX/BLX (register): the target's bit 0 carries the
 		 * Thumb state -- keep it */
 		if ((w & 0x0FFFFFF0) == 0x012FFF10 ||
