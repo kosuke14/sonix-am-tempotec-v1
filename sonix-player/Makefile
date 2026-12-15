@@ -232,13 +232,13 @@ EC3_DIR = src/system/decode/ec3
 EC3_SRCS := $(EC3_DIR)/ec3dec.c $(addprefix $(EC3_DIR)/ffmpeg/,\
 	ac3.c ac3_parser.c ac3dec.c ac3dec_data.c ac3dsp.c ac3tab.c \
 	bswapdsp.c compat_impl.c crc.c eac3_data.c fixed_dsp.c float_dsp.c \
-	fmtconvert.c kbdwin.c lfg.c md5.c parser_stub.c reverse.c tx.c \
-	tx_float.c tx_stub.c vlc.c)
+	fmtconvert.c kbdwin.c lfg.c mathtables.c md5.c parser_stub.c reverse.c tx.c \
+	tx_float.c tx_int32.c tx_stub.c vlc.c)
 EC3_HOST_OBJS = $(EC3_SRCS:src/%.c=build_host/%.o)
 EC3_WEB_OBJS = $(EC3_SRCS:src/%.c=build_web/%.o)
 EC3_TARGET_OBJS = $(EC3_SRCS:src/%.c=build_target/%.o)
 EC3_WASM_OBJS = $(EC3_SRCS:src/%.c=build_wasm/%.o)
-EC3_CFLAGS = -DHAVE_AV_CONFIG_H -I$(EC3_DIR)/ffmpeg -I$(EC3_DIR)/ffmpeg/libavutil
+EC3_CFLAGS = -DHAVE_AV_CONFIG_H -DUSE_FIXED=1 -I$(EC3_DIR)/ffmpeg -I$(EC3_DIR)/ffmpeg/libavutil
 # The generic %.o rules match with a longer stem and so win; put the extra
 # flags on the EC3 objects themselves instead of on a competing pattern rule.
 $(EC3_HOST_OBJS): HOST_CFLAGS += $(EC3_CFLAGS)

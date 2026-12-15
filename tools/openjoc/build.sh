@@ -4,13 +4,18 @@
 #
 #   sonix-player/openjoc/libopenjoc_capi.a
 #
-# The crate is built from the pinned upstream tag below, with two changes:
+# The crate is built from the pinned upstream tag below, with three changes:
 #   1. openjoc-sofa's unconditional hdf5-pure dependency uses AtomicU64, which
 #      32-bit MIPS does not have. The stub crate here replaces it; the player
 #      never passes SOFA data (speaker 5.1.4 rendering only).
 #   2. The embedded SADIE II HRTF assets (2 x 18 MB) are omitted with
 #      --no-default-features. The speaker renderer needs no HRTF; jocdec.c
 #      folds the 5.1.4 field to the device's stereo pair.
+#   3. patches/openjoc-fast-dsp.patch adds an OPENJOC_FAST_DSP path that uses
+#      the existing single-precision E-AC-3 TDAC and radix-4 QMF for ordinary
+#      JOC streams (not just the legacy Flat7 carrier), plus single-precision
+#      matrix interpolation. On the 1 GHz MIPS32r2 X1600 this is about 4x
+#      faster than the f64 reference paths. jocdec.c enables it.
 #
 # Requirements (already present in the local release workspace): nightly Rust
 # with the rust-src component, and the rockbox mipsel toolchain under
@@ -31,6 +36,17 @@ fi
 git -C "$SRC" fetch --tags --depth 1 origin "$VERSION" 2>/dev/null || true
 git -C "$SRC" checkout -q "$COMMIT"
 
+# Reset the files touched by the fast-DSP patch so re-running this script is
+# idempotent, then apply it.
+git -C "$SRC" checkout -q -- \
+	crates/openjoc-eac3/src/audio_block.rs \
+	crates/openjoc-eac3/src/lib.rs \
+	crates/openjoc-eac3/src/single_precision_transform.rs \
+	crates/openjoc-joc/src/decoder.rs \
+	crates/openjoc-joc/src/lib.rs \
+	crates/openjoc-scene/src/payload_decoder.rs
+git -C "$SRC" apply "$HERE/patches/openjoc-fast-dsp.patch"
+
 # The HDF5 stub crate replaces hdf5-pure through Cargo's [patch.crates-io].
 cp -R "$HERE/hdf5-pure-stub" "$SRC/hdf5-pure-stub"
 if ! grep -q '^\[patch.crates-io\]' "$SRC/Cargo.toml"; then
@@ -46,10 +62,13 @@ mkdir -p "$OUT"
 cp "$SRC/crates/openjoc-capi/include/openjoc.h" "$ROOT/sonix-player/src/system/decode/openjoc.h"
 
 TARGET_SPEC="$HERE/mipsel-sonix.json"
-CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/.openjoc-build}" \
-CARGO_TARGET_MIPSEL_SONIX_LINKER="$CC" \
-	cargo +nightly build -p openjoc-capi --release --no-default-features \
-	-Z build-std=std,panic_abort -Zjson-target-spec --target "$TARGET_SPEC"
+(
+	cd "$SRC"
+	CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/.openjoc-build}" \
+	CARGO_TARGET_MIPSEL_SONIX_LINKER="$CC" \
+		cargo +nightly build -p openjoc-capi --release --no-default-features \
+		-Z build-std=std,panic_abort -Zjson-target-spec --target "$TARGET_SPEC"
+)
 
 cp "${CARGO_TARGET_DIR:-$ROOT/.openjoc-build}/mipsel-sonix/release/libopenjoc_capi.a" \
 	"$OUT/libopenjoc_capi.a"

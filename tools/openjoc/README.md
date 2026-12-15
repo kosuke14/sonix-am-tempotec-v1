@@ -28,6 +28,10 @@ keeps the FFmpeg front end.
   SADIE II data is not needed for speaker rendering, and the device has only
   two speakers. `sofa`/HDF5 parsing is stubbed out because `hdf5-pure` needs
   64-bit atomics the MIPS32r2 toolchain does not provide.
+- `patches/openjoc-fast-dsp.patch` adds an `OPENJOC_FAST_DSP` path (enabled by
+  `jocdec.c`) that uses OpenJOC's existing single-precision E-AC-3 TDAC and
+  radix-4 QMF for ordinary JOC streams, and single-precision matrix
+  interpolation. The f64 reference paths are ~4x slower on the X1600.
 
 ## Device notes
 

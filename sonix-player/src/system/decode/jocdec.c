@@ -101,6 +101,12 @@ static void joc_channel_weights(const char *label, float *wl, float *wr) {
 }
 
 jocdec_t *jocdec_open(void) {
+	// The X1600 is a single-core 1 GHz MIPS32r2. OpenJOC's f64 reference
+	// transforms are too slow for realtime JOC playback there; its existing
+	// single-precision TDAC/QMF paths are about 4x faster and match the
+	// reference to f32 precision. Enable them before the first session is
+	// created (each crate caches the setting in a OnceLock).
+	setenv("OPENJOC_FAST_DSP", "1", 1);
 	openjoc_decoder_config cfg;
 	if (openjoc_decoder_config_init_v1_7(&cfg) != OPENJOC_STATUS_OK) {
 		return NULL;

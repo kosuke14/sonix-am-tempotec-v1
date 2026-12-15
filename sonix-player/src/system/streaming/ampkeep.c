@@ -985,8 +985,7 @@ static void *keep_worker(void *arg) {
 	// the _m.mp4 -- their boundaries do not respect box edges -- so each
 	// slice appends to a carry buffer and complete moof+mdat pairs are
 	// decrypted and written out as soon as they form.
-	const char *key_uri = amphls_key_for(&list, 0);
-	if (ok && !key_uri[0]) {
+	if (ok && !amphls_key_for(&list, 0)[0]) {
 		snprintf(error, sizeof(error), "amp_segment_unkeyed");
 		ok = false;
 	}
@@ -1006,6 +1005,12 @@ static void *keep_worker(void *arg) {
 		ok = false;
 	}
 	for (int i = 0; ok && i < list.count; i++) {
+		const char *key_uri = amphls_key_for(&list, i);
+		if (!key_uri[0]) {
+			snprintf(error, sizeof(error), "amp_segment_unkeyed");
+			ok = false;
+			break;
+		}
 		char range_hdr[96] = {0};
 		const char *extra = NULL;
 		if (list.segments[i].has_range && list.segments[i].range_length > 0) {
@@ -1233,10 +1238,10 @@ static void *keep_worker(void *arg) {
 							while (i + n < count_samples && durs[i + n] == durs[i]) {
 								n++;
 							}
-							be = durs[i];
+							be = n;
 							tables[r] = (uint8_t)(be >> 24); tables[r + 1] = (uint8_t)(be >> 16);
 							tables[r + 2] = (uint8_t)(be >> 8); tables[r + 3] = (uint8_t)be;
-							be = n;
+							be = durs[i];
 							tables[r + 4] = (uint8_t)(be >> 24); tables[r + 5] = (uint8_t)(be >> 16);
 							tables[r + 6] = (uint8_t)(be >> 8); tables[r + 7] = (uint8_t)be;
 							r += 8;

@@ -20,7 +20,7 @@ void ec3_frame_unref(AVFrame *frame);
 struct ec3dec {
 	AVCodecContext avctx;
 	AVFrame frame;
-	float *pcm;
+	int16_t *pcm;
 	int pcm_frames;
 	int channels;
 };
@@ -67,6 +67,8 @@ ec3dec_t *ec3dec_open(int want_eac3)
 	/* The decoder may keep its input channels or downmix to stereo; a
 	 * native caller starts with the stereo default. */
 	av_channel_layout_from_mask(&d->avctx.ch_layout, 3);
+	AC3DecodeContext *s = d->avctx.priv_data;
+	av_channel_layout_from_mask(&s->downmix_layout, 3);
 	if (ec3_ac3_init(&d->avctx) < 0) {
 		free(d->avctx.priv_data);
 		free(d);
@@ -78,7 +80,7 @@ ec3dec_t *ec3dec_open(int want_eac3)
 }
 
 int ec3dec_decode(ec3dec_t *d, const uint8_t *data, int len,
-		  const float **out, int *channels, int *sample_rate,
+		  const int16_t **out, int *channels, int *sample_rate,
 		  int *samples)
 {
 	if (!d || !data || len <= 0)
@@ -96,14 +98,14 @@ int ec3dec_decode(ec3dec_t *d, const uint8_t *data, int len,
 		drop_frame(d);
 		return -1;
 	}
-	float *pcm = malloc((size_t)ch * n * sizeof(float));
+	int16_t *pcm = malloc((size_t)ch * n * sizeof(int16_t));
 	if (!pcm) {
 		drop_frame(d);
 		return -1;
 	}
 	for (int i = 0; i < n; i++)
 		for (int c = 0; c < ch; c++)
-			pcm[i * ch + c] = ((const float *)d->frame.data[c])[i];
+			pcm[i * ch + c] = ((const int16_t *)d->frame.data[c])[i];
 	free(d->pcm);
 	d->pcm = pcm;
 	d->pcm_frames = n;

@@ -899,7 +899,7 @@ static bool joc_pull_pcm(jocdec_t *joc, short **pcm, int *pcm_cap, int *pcm_fram
 // coefficients -- centre and surrounds at -3 dB, LFE left out -- instead of
 // being handed to ALSA as six channels it cannot route. Mono stays mono and
 // stereo is copied, so the caller's channel count is the return value.
-static int ec3_mix_to_s16(const float *pcm, int channels, int frames, const int plan[9], short *out) {
+static int ec3_mix_to_s16(const int16_t *pcm, int channels, int frames, const int plan[9], short *out) {
 	if (!pcm || !out || channels <= 0 || frames <= 0) {
 		return 0;
 	}
@@ -908,63 +908,52 @@ static int ec3_mix_to_s16(const float *pcm, int channels, int frames, const int 
 	if (channels <= 2 || fl < 0 || fr < 0) {
 		int total = channels * frames;
 		for (int i = 0; i < total; i++) {
-			float v = pcm[i];
-			if (v > 1.0f) {
-				v = 1.0f;
-			} else if (v < -1.0f) {
-				v = -1.0f;
-			}
-			int sample = (int)(v * 32768.0f + (v >= 0 ? 0.5f : -0.5f));
-			if (sample > 32767) {
-				sample = 32767;
-			} else if (sample < -32768) {
-				sample = -32768;
-			}
-			out[i] = (short)sample;
+			out[i] = pcm[i];
 		}
 		return channels;
 	}
-	const float k = 0.70710678f; // -3 dB
+	const int k = 181; // 0.70703125 * 256, -3 dB
 	for (int i = 0; i < frames; i++) {
-		const float *f = pcm + (size_t)i * channels;
-		float l = f[fl];
-		float r = f[fr];
+		const int16_t *f = pcm + (size_t)i * channels;
+		int32_t l = f[fl];
+		int32_t r = f[fr];
 		if (fc >= 0) {
-			float c = f[fc] * k;
+			int32_t c = (f[fc] * k) >> 8;
 			l += c;
 			r += c;
 		}
 		if (bl >= 0) {
-			l += f[bl] * k;
+			l += (f[bl] * k) >> 8;
 		}
 		if (br >= 0) {
-			r += f[br] * k;
+			r += (f[br] * k) >> 8;
 		}
 		if (sl >= 0) {
-			l += f[sl] * k;
+			l += (f[sl] * k) >> 8;
 		}
 		if (sr >= 0) {
-			r += f[sr] * k;
+			r += (f[sr] * k) >> 8;
 		}
 		if (bc >= 0) {
-			l += f[bc] * k;
-			r += f[bc] * k;
+			int32_t c = (f[bc] * k) >> 8;
+			l += c;
+			r += c;
 		}
 		// Half gain leaves headroom for the sum; the clamp catches the rest.
-		l *= 0.5f;
-		r *= 0.5f;
-		if (l > 1.0f) {
-			l = 1.0f;
-		} else if (l < -1.0f) {
-			l = -1.0f;
+		l >>= 1;
+		r >>= 1;
+		if (l > 32767) {
+			l = 32767;
+		} else if (l < -32768) {
+			l = -32768;
 		}
-		if (r > 1.0f) {
-			r = 1.0f;
-		} else if (r < -1.0f) {
-			r = -1.0f;
+		if (r > 32767) {
+			r = 32767;
+		} else if (r < -32768) {
+			r = -32768;
 		}
-		out[i * 2] = (short)(int)(l * 32768.0f + (l >= 0 ? 0.5f : -0.5f));
-		out[i * 2 + 1] = (short)(int)(r * 32768.0f + (r >= 0 ? 0.5f : -0.5f));
+		out[i * 2] = (short)l;
+		out[i * 2 + 1] = (short)r;
 	}
 	return 2;
 }
@@ -1018,7 +1007,7 @@ static bool ec3_fill(decoder_t *dec) {
 			continue;
 		}
 
-		const float *pcm = NULL;
+		const int16_t *pcm = NULL;
 		int ch = 0, rate = 0, frames = 0;
 		if (ec3dec_decode(s->dec, s->frame, len, &pcm, &ch, &rate, &frames) < 0 || !pcm || ch <= 0 ||
 			frames <= 0)
@@ -1145,7 +1134,7 @@ static bool ec3stream_fill(decoder_t *dec) {
 			goto next_loop;
 		}
 
-		const float *pcm = NULL;
+		const int16_t *pcm = NULL;
 		int ch = 0, rate = 0, frames = 0;
 		if (ec3dec_decode(s->dec, s->au, (int)len, &pcm, &ch, &rate, &frames) < 0 ||
 		    !pcm || frames <= 0)
@@ -1233,7 +1222,7 @@ static bool mp4ec3_fill(decoder_t *dec) {
 			continue;
 		}
 
-		const float *pcm = NULL;
+		const int16_t *pcm = NULL;
 		int ch = 0, rate = 0, frames = 0;
 		if (ec3dec_decode(s->dec, s->au, n, &pcm, &ch, &rate, &frames) < 0 || !pcm ||
 			frames <= 0)

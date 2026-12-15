@@ -36,7 +36,11 @@
 #include "libavutil/downmix_info.h"
 #include "libavutil/internal.h"
 #include "libavutil/mathematics.h"
+#if USE_FIXED
+#define IMDCT_TYPE AV_TX_INT32_MDCT
+#else
 #define IMDCT_TYPE AV_TX_FLOAT_MDCT
+#endif
 #define avpriv_request_sample(avctx, ...) ((void)(avctx))
 #include "libavutil/intmath.h"
 #include "libavutil/mem.h"
@@ -51,6 +55,94 @@
 #include "kbdwin.h"
 /* The E-AC-3 helpers are static by design: upstream includes them here. */
 #include "eac3dec.c"
+
+#if USE_FIXED
+static const int end_freq_inv_tab[8] = {
+    50529027, 44278013, 39403370, 32292987, 27356480, 23729101, 20951060, 18755316
+};
+
+static void scale_coefs(int32_t *dst, const int32_t *src, int dynrng, int len)
+{
+    int i, shift;
+    unsigned mul, round;
+    int temp, temp1, temp2, temp3, temp4, temp5, temp6, temp7;
+
+    mul = (dynrng & 0x1f) + 0x20;
+    shift = 4 - (sign_extend(dynrng, 9) >> 5);
+    if (shift > 0) {
+        round = 1 << (shift - 1);
+        for (i = 0; i < len; i += 8) {
+            temp = src[i] * mul;
+            temp1 = src[i + 1] * mul;
+            temp = temp + round;
+            temp2 = src[i + 2] * mul;
+
+            temp1 = temp1 + round;
+            dst[i] = temp >> shift;
+            temp3 = src[i + 3] * mul;
+            temp2 = temp2 + round;
+
+            dst[i + 1] = temp1 >> shift;
+            temp4 = src[i + 4] * mul;
+            temp3 = temp3 + round;
+            dst[i + 2] = temp2 >> shift;
+
+            temp5 = src[i + 5] * mul;
+            temp4 = temp4 + round;
+            dst[i + 3] = temp3 >> shift;
+            temp6 = src[i + 6] * mul;
+
+            dst[i + 4] = temp4 >> shift;
+            temp5 = temp5 + round;
+            temp7 = src[i + 7] * mul;
+            temp6 = temp6 + round;
+
+            dst[i + 5] = temp5 >> shift;
+            temp7 = temp7 + round;
+            dst[i + 6] = temp6 >> shift;
+            dst[i + 7] = temp7 >> shift;
+        }
+    } else {
+        shift = -shift;
+        mul <<= shift;
+        for (i = 0; i < len; i += 8) {
+            dst[i] = src[i] * mul;
+            dst[i + 1] = src[i + 1] * mul;
+            dst[i + 2] = src[i + 2] * mul;
+            dst[i + 3] = src[i + 3] * mul;
+            dst[i + 4] = src[i + 4] * mul;
+            dst[i + 5] = src[i + 5] * mul;
+            dst[i + 6] = src[i + 6] * mul;
+            dst[i + 7] = src[i + 7] * mul;
+        }
+    }
+}
+
+static void ac3_downmix_c_fixed16(int16_t **samples, int16_t **matrix,
+                                  int out_ch, int in_ch, int len)
+{
+    int i, j;
+    int v0, v1;
+    if (out_ch == 2) {
+        for (i = 0; i < len; i++) {
+            v0 = v1 = 0;
+            for (j = 0; j < in_ch; j++) {
+                v0 += samples[j][i] * matrix[0][j];
+                v1 += samples[j][i] * matrix[1][j];
+            }
+            samples[0][i] = (v0 + 2048) >> 12;
+            samples[1][i] = (v1 + 2048) >> 12;
+        }
+    } else if (out_ch == 1) {
+        for (i = 0; i < len; i++) {
+            v0 = 0;
+            for (j = 0; j < in_ch; j++)
+                v0 += samples[j][i] * matrix[0][j];
+            samples[0][i] = (v0 + 2048) >> 12;
+        }
+    }
+}
+#endif
 
 #if (!USE_FIXED)
 /** dynamic range table. converts codes to scale factors. */

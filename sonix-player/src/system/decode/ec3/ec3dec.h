@@ -1,7 +1,7 @@
 /* The port's AC-3/E-AC-3 decoder: a small front end over the vendored
  * FFmpeg decoder. It accepts whole syncframes, decodes one at a time and
- * hands back interleaved float PCM, which decode.c converts to its own
- * output format. */
+ * hands back interleaved signed 16-bit PCM, which decode.c folds to its
+ * own output format. */
 #ifndef EC3DEC_H
 #define EC3DEC_H
 
@@ -34,10 +34,10 @@ void ec3dec_plan(const ec3dec_t *d, int idx[9]);
 
 /* Decode one syncframe. On a decoded frame, *out receives a pointer owned by
  * the decoder (valid until the next call or close): *channels interleaved
- * float samples, *samples frames. Returns the number of input bytes consumed
+ * int16 samples, *samples frames. Returns the number of input bytes consumed
  * (>0), 0 when more data is needed, or -1 on a hard error. */
 int ec3dec_decode(ec3dec_t *d, const uint8_t *data, int len,
-		  const float **out, int *channels, int *sample_rate,
+		  const int16_t **out, int *channels, int *sample_rate,
 		  int *samples);
 
 /* Sample rate/channel count the decoder reports before the first frame. */
