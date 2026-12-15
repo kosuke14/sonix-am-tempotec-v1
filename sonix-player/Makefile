@@ -149,8 +149,20 @@ TARGET_CXXFLAGS = $(TARGET_CFLAGS) $(GB_CFLAGS)
 GB_LDFLAGS = -static-libstdc++ -static-libgcc
 HOST_LDFLAGS = $(shell sdl2-config --libs) -lpthread -lm -ldl -lasound $(shell pkg-config --libs freetype2) \
 			   $(shell pkg-config --libs opusfile wavpack)
-TARGET_LDFLAGS = $(FREETYPE_PREFIX)/lib/libfreetype.a $(AUDIO_LIBS) -lpthread -lm -ldl -lasound \
-				 $(GB_LDFLAGS)
+# OpenJOC (E-AC-3 JOC / Dolby Atmos) is a prebuilt mipsel static library, like
+# the toolchain and the audio libraries. Its C ABI is called only by jocdec.c,
+# and --gc-sections keeps the unused parts of its archive out of the image.
+# Without the archive the same source builds with the stub and ordinary E-AC-3
+# keeps the FFmpeg front end.
+OPENJOC_LIB = $(CURDIR)/openjoc/libopenjoc_capi.a
+OPENJOC_LDFLAGS =
+ifneq ($(wildcard $(OPENJOC_LIB)),)
+TARGET_CFLAGS += -DSONIX_HAVE_OPENJOC=1
+OPENJOC_LDFLAGS = $(OPENJOC_LIB) -Wl,--gc-sections
+endif
+
+TARGET_LDFLAGS = $(OPENJOC_LDFLAGS) $(FREETYPE_PREFIX)/lib/libfreetype.a $(AUDIO_LIBS) \
+				 -lpthread -lm -ldl -lasound $(GB_LDFLAGS)
 
 # FreeType for the target, built static: the rootfs has no libfreetype.so. The
 # host uses the system one. The device's fonts are plain OTF/TTF, so zlib,

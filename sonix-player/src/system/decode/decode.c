@@ -18,6 +18,7 @@
 #include "apedec.h"
 #ifndef SONIX_NO_EC3
 #include "ec3/ec3dec.h"
+#include "jocdec.h"
 #endif
 
 #include <fcntl.h>
@@ -135,6 +136,9 @@ typedef struct {
 	int frame_samples;
 	uint32_t skip;
 	int eac3;
+	jocdec_t *joc;
+	bool joc_checked;
+	bool joc_drained;
 } mp4ec3_state_t;
 
 // The streaming EC-3 source: the producer writes one marker+length record per
@@ -150,6 +154,9 @@ typedef struct {
 	int pcm_frames;
 	int pcm_read;
 	int eac3;
+	jocdec_t *joc;
+	bool joc_checked;
+	bool joc_drained;
 } ec3stream_state_t;
 
 typedef struct {
@@ -175,6 +182,9 @@ typedef struct {
 	int sample_rate;
 	int channels;
 	int eac3;
+	jocdec_t *joc;
+	bool joc_checked;
+	bool joc_drained;
 } ec3_state_t;
 #endif /* SONIX_NO_EC3 */
 
@@ -711,6 +721,8 @@ static decode_format_t sniff_format(const char *filepath) {
 static void ec3_state_free(ec3_state_t *s) {
 	if (!s)
 		return;
+	if (s->joc)
+		jocdec_close(s->joc);
 	if (s->dec)
 		ec3dec_close(s->dec);
 	if (s->f)
@@ -837,6 +849,51 @@ static bool ec3_open_state(decoder_t *dec, const char *filepath) {
 
 // Decodes until PCM is available or the stream ends. Frames that fail (a
 // damaged syncframe) are stepped over, as the decoder itself would.
+// Tries OpenJOC on the first access unit of an EC-3 stream and feeds that
+// unit when it decodes. A build without OpenJOC, an ordinary AC-3/E-AC-3
+// carrier, or a JOC profile OpenJOC refuses all return NULL, leaving the
+// FFmpeg front end to take the same AU and the rest of the stream.
+static jocdec_t *ec3_joc_open_for(decoder_t *dec, const unsigned char *au, int len) {
+	if (!jocdec_available() || !au || len <= 0) {
+		return NULL;
+	}
+	if (!joc_probe_au(au, (size_t)len)) {
+		return NULL;
+	}
+	jocdec_t *joc = jocdec_open();
+	if (!joc) {
+		return NULL;
+	}
+	if (!jocdec_send(joc, au, (size_t)len)) {
+		jocdec_close(joc);
+		return NULL;
+	}
+	dec->channels = 2;
+	int sr = jocdec_sample_rate(joc);
+	if (dec->sample_rate <= 0 && sr > 0) {
+		dec->sample_rate = sr;
+	}
+	return joc;
+}
+
+// Pulls one block of stereo PCM from the JOC queue into the state's shared
+// short buffer. The buffer holds 2 channels; pcm_cap counts samples.
+static bool joc_pull_pcm(jocdec_t *joc, short **pcm, int *pcm_cap, int *pcm_frames) {
+	const int want = 2048;
+	if (*pcm_cap < want * 2) {
+		short *grown = realloc(*pcm, (size_t)want * 2 * sizeof(short));
+		if (!grown)
+			return false;
+		*pcm = grown;
+		*pcm_cap = want * 2;
+	}
+	int got = jocdec_read(joc, *pcm, want);
+	if (got <= 0)
+		return false;
+	*pcm_frames = got;
+	return true;
+}
+
 // The stereo fold-down of one decoded E-AC-3 frame. The device's output is
 // two channels, so a 5.1/7.1 frame is mixed here with the standard Dolby
 // coefficients -- centre and surrounds at -3 dB, LFE left out -- instead of
@@ -915,8 +972,29 @@ static int ec3_mix_to_s16(const float *pcm, int channels, int frames, const int 
 static bool ec3_fill(decoder_t *dec) {
 	ec3_state_t *s = dec->impl.ec3;
 	for (;;) {
-		if (s->index >= s->frame_count)
+		if (s->joc) {
+			if (joc_pull_pcm(s->joc, &s->pcm, &s->pcm_cap, &s->pcm_frames)) {
+				s->pcm_read = 0;
+				if (s->skip) {
+					uint32_t drop = s->skip < (uint32_t)s->pcm_frames ? s->skip : (uint32_t)s->pcm_frames;
+					s->pcm_read = (int)drop;
+					s->skip -= drop;
+				}
+				if (s->pcm_read < s->pcm_frames)
+					return true;
+				continue;
+			}
+			if (s->joc_drained)
+				return false;
+		}
+		if (s->index >= s->frame_count) {
+			if (s->joc && !s->joc_drained) {
+				s->joc_drained = true;
+				jocdec_drain(s->joc);
+				continue;
+			}
 			return false;
+		}
 		uint32_t at = s->frame_off[s->index];
 		uint32_t next = s->index + 1 < s->frame_count ? s->frame_off[s->index + 1] : s->end_offset;
 		s->index++;
@@ -926,6 +1004,19 @@ static bool ec3_fill(decoder_t *dec) {
 		if (fseeko(s->f, (off_t)s->first_offset + at, SEEK_SET) != 0 ||
 			fread(s->frame, 1, (size_t)len, s->f) != (size_t)len)
 			continue;
+
+		if (!s->joc_checked) {
+			s->joc_checked = true;
+			s->joc = ec3_joc_open_for(dec, s->frame, len);
+			if (s->joc) {
+				continue; // first AU already queued inside OpenJOC
+			}
+		}
+		if (s->joc) {
+			if (!jocdec_send(s->joc, s->frame, len))
+				return false;
+			continue;
+		}
 
 		const float *pcm = NULL;
 		int ch = 0, rate = 0, frames = 0;
@@ -965,6 +1056,8 @@ static bool ec3_fill(decoder_t *dec) {
 static void mp4ec3_state_free(mp4ec3_state_t *s) {
 	if (!s)
 		return;
+	if (s->joc)
+		jocdec_close(s->joc);
 	if (s->dec)
 		ec3dec_close(s->dec);
 	if (s->mp4)
@@ -977,6 +1070,8 @@ static void mp4ec3_state_free(mp4ec3_state_t *s) {
 static void ec3stream_state_free(ec3stream_state_t *s) {
 	if (!s)
 		return;
+	if (s->joc)
+		jocdec_close(s->joc);
 	if (s->dec)
 		ec3dec_close(s->dec);
 	free(s->au);
@@ -987,12 +1082,26 @@ static void ec3stream_state_free(ec3stream_state_t *s) {
 static bool ec3stream_fill(decoder_t *dec) {
 	ec3stream_state_t *s = dec->impl.ec3s;
 	for (;;) {
+		if (s->joc) {
+			if (joc_pull_pcm(s->joc, &s->pcm, &s->pcm_cap, &s->pcm_frames)) {
+				s->pcm_read = 0;
+				return true;
+			}
+			if (s->joc_drained)
+				return false;
+		}
 		unsigned char lb[4];
 		size_t got = 0;
 		while (got < 4) {
 			size_t n = streambridge_read(s->src, lb + got, 4 - got);
-			if (!n)
+			if (!n) {
+				if (s->joc && !s->joc_drained) {
+					s->joc_drained = true;
+					jocdec_drain(s->joc);
+					goto next_loop;
+				}
 				return false;
+			}
 			got += n;
 		}
 		uint32_t len = ((uint32_t)lb[0] << 24) | ((uint32_t)lb[1] << 16) |
@@ -1012,10 +1121,30 @@ static bool ec3stream_fill(decoder_t *dec) {
 		got = 0;
 		while (got < len) {
 			size_t n = streambridge_read(s->src, s->au + got, len - got);
-			if (!n)
+			if (!n) {
+				if (s->joc && !s->joc_drained) {
+					s->joc_drained = true;
+					jocdec_drain(s->joc);
+					goto next_loop;
+				}
 				return false;
+			}
 			got += n;
 		}
+
+		if (!s->joc_checked) {
+			s->joc_checked = true;
+			s->joc = ec3_joc_open_for(dec, s->au, (int)len);
+			if (s->joc) {
+				goto next_loop; // first AU already queued inside OpenJOC
+			}
+		}
+		if (s->joc) {
+			if (!jocdec_send(s->joc, s->au, len))
+				return false;
+			goto next_loop;
+		}
+
 		const float *pcm = NULL;
 		int ch = 0, rate = 0, frames = 0;
 		if (ec3dec_decode(s->dec, s->au, (int)len, &pcm, &ch, &rate, &frames) < 0 ||
@@ -1044,6 +1173,8 @@ static bool ec3stream_fill(decoder_t *dec) {
 		s->pcm_frames = frames;
 		s->pcm_read = 0;
 		return true;
+	next_loop:
+		;
 	}
 }
 
@@ -1052,8 +1183,29 @@ static bool ec3stream_fill(decoder_t *dec) {
 static bool mp4ec3_fill(decoder_t *dec) {
 	mp4ec3_state_t *s = dec->impl.ec3m;
 	for (;;) {
-		if (s->frame_index >= s->frame_total)
+		if (s->joc) {
+			if (joc_pull_pcm(s->joc, &s->pcm, &s->pcm_cap, &s->pcm_frames)) {
+				s->pcm_read = 0;
+				if (s->skip) {
+					uint32_t drop = s->skip < (uint32_t)s->pcm_frames ? s->skip : (uint32_t)s->pcm_frames;
+					s->pcm_read = (int)drop;
+					s->skip -= drop;
+				}
+				if (s->pcm_read < s->pcm_frames)
+					return true;
+				continue;
+			}
+			if (s->joc_drained)
+				return false;
+		}
+		if (s->frame_index >= s->frame_total) {
+			if (s->joc && !s->joc_drained) {
+				s->joc_drained = true;
+				jocdec_drain(s->joc);
+				continue;
+			}
 			return false;
+		}
 		int n = mp4_read_audio_frame(s->mp4, s->frame_index, s->au, s->au_cap);
 		if (n < 0) {
 			uint32_t need = (uint32_t)(-n) + 64;
@@ -1067,6 +1219,19 @@ static bool mp4ec3_fill(decoder_t *dec) {
 		s->frame_index++;
 		if (n <= 0)
 			continue;
+
+		if (!s->joc_checked) {
+			s->joc_checked = true;
+			s->joc = ec3_joc_open_for(dec, s->au, n);
+			if (s->joc) {
+				continue; // first AU already queued inside OpenJOC
+			}
+		}
+		if (s->joc) {
+			if (!jocdec_send(s->joc, s->au, (size_t)n))
+				return false;
+			continue;
+		}
 
 		const float *pcm = NULL;
 		int ch = 0, rate = 0, frames = 0;
@@ -3580,7 +3745,7 @@ int decoder_seek_to_frame(decoder_t *dec, uint64_t frame_index) {
 #ifndef SONIX_NO_EC3
 	case DECODE_FORMAT_EC3: {
 		ec3_state_t *s = dec->impl.ec3;
-		if (!s || s->frame_count == 0)
+		if (!s || s->frame_count == 0 || s->joc)
 			return 0;
 		uint64_t target = frame_index;
 		if (target >= dec->total_pcm_frames)
@@ -3610,7 +3775,7 @@ int decoder_seek_to_frame(decoder_t *dec, uint64_t frame_index) {
 
 	case DECODE_FORMAT_EC3_MP4: {
 		mp4ec3_state_t *s = dec->impl.ec3m;
-		if (!s || s->frame_total == 0 || dec->sample_rate <= 0)
+		if (!s || s->frame_total == 0 || dec->sample_rate <= 0 || s->joc)
 			return 0;
 		uint64_t target = frame_index;
 		if (target >= dec->total_pcm_frames)
