@@ -1,6 +1,7 @@
 #include "amplocal.h"
 
 #include "ampguest.h"
+#include "fairplay_native.h"
 #include "src/system/core/config.h"
 #include "src/system/core/lang.h"
 #include "src/system/net/http.h"
@@ -876,13 +877,14 @@ __attribute__((weak)) bool amplocal_playback(const char *adam_id, char **body, s
 // the Apple FPS key exchange (the one thing the guest cannot do alone)
 // ---------------------------------------------------------------------------
 
-// Asks the daemon's 3.6.0 FootHill runtime for the track's persistent key
-// and decrypt context. The daemon runs the whole SPC/CKC exchange against
-// Apple's FPS endpoint itself, then caches the context by adam/uri, so this
-// is a no-op round trip once the track is warm.
+// Asks the daemon's 3.6.0 FootHill runtime for the track's persistent key.
+// The daemon runs the whole SPC/CKC exchange against Apple's FPS endpoint
+// itself, then caches the context by adam/uri, so this is a no-op round trip
+// once the track is warm. The returned base64 contentKey is unwrapped and the
+// samples are decrypted natively on the player (fairplay_native.c).
 // daemon payload: adam_len u16 + uri_len u16 + labels.
-static bool fairplay_prepare(const char *adam_id, const char *key_uri, char *error,
-							 size_t error_size) {
+static bool fairplay_prepare(const char *adam_id, const char *key_uri, char *key_out,
+							 size_t key_out_size, char *error, size_t error_size) {
 	size_t adam_len = strlen(adam_id), uri_len = strlen(key_uri);
 	size_t len = 4 + adam_len + uri_len;
 	uint8_t *payload = malloc(len);
@@ -909,10 +911,48 @@ static bool fairplay_prepare(const char *adam_id, const char *key_uri, char *err
 	if (!ok) {
 		snprintf(error, error_size, "%.*s", (int)(resp_len > 1 ? resp_len - 1 : 0),
 				 resp ? (const char *)resp + 1 : "");
+		free(resp);
+		return false;
 	}
+	size_t n = resp_len > 1 ? resp_len - 1 : 0;
+	if (n >= key_out_size) {
+		n = key_out_size - 1;
+	}
+	memcpy(key_out, resp + 1, n);
+	key_out[n] = '\0';
 	free(resp);
-	return ok;
+	return true;
 }
+
+// The device_infos[8] string the daemon's Apple client presents. The wrapper
+// honours AMP_DEVICE_INFO (slash-separated, AndroidID last); the stock value
+// matches AMP_FP_DEVICE_ID.
+static const char *fp_device_id(size_t *out_len) {
+	const char *info = getenv("AMP_DEVICE_INFO");
+	const char *id = AMP_FP_DEVICE_ID;
+	if (info && info[0]) {
+		const char *slash = strrchr(info, '/');
+		if (slash && slash[1]) {
+			id = slash + 1;
+		}
+	}
+	size_t n = strlen(id);
+	if (n < 8 || n > 80) {
+		id = AMP_FP_DEVICE_ID;
+		n = strlen(id);
+	}
+	*out_len = n;
+	return id;
+}
+
+typedef struct {
+	bool valid;
+	char adam[40];
+	char uri[600];
+	amp_fp_key_t key;
+} fp_key_cache_t;
+
+static fp_key_cache_t s_fp_cache;
 
 // ---------------------------------------------------------------------------
 // the WV2D listener: batches in, plaintexts out
@@ -944,32 +984,79 @@ static bool relay_batch_locked(const uint8_t *payload, size_t len, uint8_t **res
 	memcpy(key_uri, payload + 4 + adam_len, uri_len);
 	key_uri[uri_len] = '\0';
 
+	// Parse the batch: count u32 + per-sample u32 lengths + concatenated
+	// ciphertext, after the labels.
+	size_t at = 4 + adam_len + uri_len;
+	if (at + 4 > len) {
+		snprintf(error, error_size, "amp_invalid_batch");
+		return false;
+	}
+	uint32_t count = be32_get(payload + at);
+	at += 4;
+	if (count == 0 || count > 1024 || at + (size_t)count * 4 > len) {
+		snprintf(error, error_size, "amp_invalid_batch");
+		return false;
+	}
+	const uint8_t *table = payload + at;
+	at += (size_t)count * 4;
+	size_t total = 0;
+	for (uint32_t i = 0; i < count; i++) {
+		size_t n = be32_get(table + (size_t)i * 4);
+		if (n > len - at - total) {
+			snprintf(error, error_size, "amp_invalid_batch");
+			return false;
+		}
+		total += n;
+	}
+	if (at + total != len) {
+		snprintf(error, error_size, "amp_invalid_batch");
+		return false;
+	}
+
 	// Key first, then the batch. The first fragment's samples carry the
 	// public prefetch description; the daemon fetches that key like any
-	// other, so every fragment rides this path.
-	fprintf(stderr, "door: fairplay %s %.60s\n", adam_id, key_uri);
-	if (!fairplay_prepare(adam_id, key_uri, error, error_size)) {
+	// other, so every fragment rides this path. Once unwrapped, the key is
+	// cached by (adam, uri) and later batches skip the daemon round trip.
+	if (!s_fp_cache.valid || strcmp(s_fp_cache.adam, adam_id) != 0 ||
+		strcmp(s_fp_cache.uri, key_uri) != 0) {
+		fprintf(stderr, "door: fairplay %s %.60s\n", adam_id, key_uri);
+		char key_text[1024];
+		if (!fairplay_prepare(adam_id, key_uri, key_text, sizeof(key_text), error, error_size)) {
+			return false;
+		}
+		size_t dev_len = 0;
+		const char *dev = fp_device_id(&dev_len);
+		if (!amp_fp_derive_key_text(key_text, strlen(key_text), (const uint8_t *)dev, dev_len,
+									NULL, &s_fp_cache.key)) {
+			snprintf(error, error_size, "amp_fairplay_unwrap_failed");
+			return false;
+		}
+		snprintf(s_fp_cache.adam, sizeof(s_fp_cache.adam), "%s", adam_id);
+		snprintf(s_fp_cache.uri, sizeof(s_fp_cache.uri), "%s", key_uri);
+		s_fp_cache.valid = true;
+		fprintf(stderr, "door: fairplay native key sel=%d verified=%d uri=%.60s\n",
+				s_fp_cache.key.sel, s_fp_cache.key.verified, s_fp_cache.key.uri);
+	}
+
+	size_t out_len = 4 + (size_t)count * 4 + total;
+	uint8_t *out = malloc(out_len);
+	if (!out) {
+		snprintf(error, error_size, "amp_out_of_memory");
 		return false;
 	}
-	uint8_t *out = NULL;
-	size_t out_len = 0;
-	bool ok = false;
-	if (!daemon_round_trip(&s_local.auth, 7 /* OpDecryptBatch */, payload, len, &out, &out_len,
-						   &ok, 60000, error, error_size)) {
-		return false;
+	be32_put(out, count);
+	const uint8_t *src = payload + at;
+	uint8_t *dst = out + 4 + (size_t)count * 4;
+	for (uint32_t i = 0; i < count; i++) {
+		size_t n = be32_get(table + (size_t)i * 4);
+		be32_put(out + 4 + (size_t)i * 4, (uint32_t)n);
+		memcpy(dst, src, n);
+		amp_fp_decrypt_sample(&s_fp_cache.key, dst, n);
+		src += n;
+		dst += n;
 	}
-	if (!ok) {
-		snprintf(error, error_size, "%.*s", (int)(out_len > 1 ? out_len - 1 : 0),
-				 out ? (const char *)out + 1 : "amp_decrypt_failed");
-		free(out);
-		return false;
-	}
-	// The daemon's body leads with its own status byte; the WV2D reply
-	// speaks only the batch payload. Shift it away in place -- the caller
-	// frees the same pointer it is handed.
-	memmove(out, out + 1, out_len - 1);
 	*resp = out;
-	*resp_len = out_len - 1;
+	*resp_len = out_len;
 	return true;
 }
 

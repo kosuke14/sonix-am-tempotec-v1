@@ -14,6 +14,10 @@ CFLAGS += -std=gnu11 -Wall -Wextra -Werror -D_FILE_OFFSET_BITS=64 -ffunction-sec
 # the same flag so the page they lay out is the page the firmware builds.
 CFLAGS += -DGB_CORE=1
 LDLIBS += -lpthread -ldl -lm
+FAIRPLAY_SRC = $(ROOT)/src/system/streaming/fairplay_native.c \
+               $(ROOT)/src/system/streaming/fp_rinha.c \
+               $(ROOT)/src/system/streaming/fp_rinha_tables.c \
+               $(ROOT)/src/system/core/base64.c $(ROOT)/src/system/core/sha1.c
 LDFLAGS += -Wl,--gc-sections
 
 CORE = $(ROOT)/src/system/streaming/subsonic.c \
@@ -573,10 +577,20 @@ AMPL_SRC = test_amplocal.c $(ROOT)/src/system/streaming/ampguest.c \
            $(ROOT)/src/system/image/tinfl.c \
            $(ROOT)/src/system/net/http.c $(ROOT)/src/system/net/tls.c \
            $(ROOT)/src/system/core/json.c $(ROOT)/src/system/core/config.c \
-           $(ROOT)/src/system/core/sha256.c
+           $(ROOT)/src/system/core/sha256.c $(FAIRPLAY_SRC)
 .PHONY: amplocal
 amplocal: $(BUILD)/test_amplocal
 	$(BUILD)/test_amplocal
+
+.PHONY: fairplay
+fairplay: $(BUILD)/test_fairplay
+	$(BUILD)/test_fairplay
+
+$(BUILD)/test_fairplay: test_fairplay.c $(FAIRPLAY_SRC) \
+						$(ROOT)/src/system/streaming/fairplay_native.h \
+						$(ROOT)/src/system/streaming/fp_rinha.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ test_fairplay.c $(FAIRPLAY_SRC) $(LDFLAGS) $(LDLIBS)
 
 $(BUILD)/test_amplocal: $(AMPL_SRC) $(ROOT)/src/system/streaming/amplocal.c \
 						$(ROOT)/src/system/streaming/amplocal.h
@@ -596,7 +610,7 @@ AMPS_SRC = test_ampstream.c support.c $(ROOT)/src/system/streaming/ampstream.c \
            $(ROOT)/src/system/image/tinfl.c \
            $(ROOT)/src/system/net/http.c $(ROOT)/src/system/net/tls.c \
            $(ROOT)/src/system/core/json.c $(ROOT)/src/system/core/config.c \
-           $(ROOT)/src/system/core/sha256.c
+           $(ROOT)/src/system/core/sha256.c $(FAIRPLAY_SRC)
 .PHONY: ampstream
 ampstream: $(BUILD)/test_ampstream
 	$(BUILD)/test_ampstream
@@ -867,7 +881,7 @@ TAGS_DECODE_SRC = $(ROOT)/src/system/decode/decode.c \
                   $(ROOT)/src/system/streaming/amphls.c \
                   $(ROOT)/src/system/streaming/ampfp4.c \
                   $(ROOT)/src/system/net/http.c $(ROOT)/src/system/net/tls.c \
-                  $(ROOT)/src/system/core/json.c
+                  $(ROOT)/src/system/core/json.c $(FAIRPLAY_SRC)
 TAGS_SRC = test_tags.c \
            $(ROOT)/src/system/tagmanager/tagwrite.c \
            $(ROOT)/src/system/library/metadata.c \
@@ -1165,7 +1179,7 @@ AMPDECODE_SRC = $(ROOT)/src/system/streaming/ampstream.c \
                 $(ROOT)/src/system/streaming/amphls.c \
                 $(ROOT)/src/system/streaming/ampwrapper.c \
                 $(ROOT)/src/system/streaming/ampapi.c \
-                $(ROOT)/src/system/core/sha256.c
+                $(ROOT)/src/system/core/sha256.c $(FAIRPLAY_SRC)
 .PHONY: codecs sanitize-codecs
 codecs: $(BUILD)/test_codecs
 	python3 run_subsonic_tests.py $(BUILD)/test_codecs
