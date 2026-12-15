@@ -63,6 +63,13 @@ struct ai_extra {
 static struct ai_extra g_extra[AI_EXTRA_MAX];
 static int g_nextra;
 static char g_extra_dir[256];
+static uint32_t g_ssc_base = AI_SSC_BASE;
+
+static uint32_t env_u32(const char *name, uint32_t def) {
+	const char *v = getenv(name);
+	if (!v || !v[0]) return def;
+	return (uint32_t)strtoul(v, NULL, 0);
+}
 
 static const struct {
 	const char *name;
@@ -203,6 +210,35 @@ static uint32_t h_trace_call(arm_interp_t *ai, void *ud) {
 	uint32_t rc = arm_interp_call_nested(ai, t->addr, args, 4);
 	fprintf(stderr, "trace %s(%08x, %08x, %08x, %08x) = %08x\n", t->name,
 		args[0], args[1], args[2], args[3], rc);
+	if (getenv("AI_DUMP_WIN9") && strcmp(t->name, "WIn9UJ86JKdV4dM") == 0) {
+		uint8_t buf[64];
+		for (int k = 0; k < 3; k++) {
+			uint32_t a = args[k == 0 ? 2 : (k == 1 ? 1 : 3)];
+			if (!arm_interp_read(ai, a, buf, sizeof(buf))) {
+				fprintf(stderr, "  WIn9 arg%d=%08x:", k == 0 ? 2 : (k == 1 ? 1 : 3), a);
+				for (int i = 0; i < 64; i++) fprintf(stderr, "%s%02x", (i % 4) ? "" : " ", buf[i]);
+				fprintf(stderr, "\n");
+			}
+		}
+		uint32_t w3 = 0;
+		if (!arm_interp_read(ai, args[2] + 12, &w3, 4) && w3) {
+			if (!arm_interp_read(ai, w3, buf, sizeof(buf))) {
+				fprintf(stderr, "  WIn9 w3=%08x:", w3);
+				for (int i = 0; i < 64; i++) fprintf(stderr, "%s%02x", (i % 4) ? "" : " ", buf[i]);
+				fprintf(stderr, "\n");
+			}
+		}
+		const char *dump = getenv("AI_DUMP_COREFP");
+		if (dump && dump[0]) {
+			uint32_t base = env_u32("AMP_ARM_BASE_COREFP", 0x30000000u);
+			uint8_t *d = malloc(0x11000);
+			if (d && !arm_interp_read(ai, base + 0x7de000u, d, 0x11000)) {
+				FILE *f = fopen(dump, "wb");
+				if (f) { fwrite(d, 1, 0x11000, f); fclose(f); }
+			}
+			free(d);
+		}
+	}
 	return rc;
 }
 
@@ -1202,6 +1238,12 @@ static int extra_map(const char *name) {
 			bias = g_extra_bias[i].bias;
 	if (!bias)
 		return -1;
+	if (strcmp(name, "libCoreFP.so") == 0)
+		bias = env_u32("AMP_ARM_BASE_COREFP", bias);
+	else if (strcmp(name, "libCoreLSKD.so") == 0)
+		bias = env_u32("AMP_ARM_BASE_CORELSKD", bias);
+	else if (strcmp(name, "libFPDIFor3P.so") == 0)
+		bias = env_u32("AMP_ARM_BASE_FPDI", bias);
 	char path[320];
 	snprintf(path, sizeof(path), "%s/%s", g_extra_dir, name);
 	FILE *f = fopen(path, "rb");
@@ -1274,10 +1316,11 @@ static void adi_init_once(void) {
 	 * dependency order -- the cross-image symbol resolution only
 	 * sees the images mapped before the relocation pass, and the
 	 * stations freeze there */
+	g_ssc_base = env_u32("AMP_ARM_BASE_SSC", AI_SSC_BASE);
 	size_t slen = (size_t)(adi_ssc_elf_end - adi_ssc_elf_data);
 	if (slen) {
 		if (arm_interp_map_image(g_ai, adi_ssc_elf_data, slen,
-					 AI_SSC_BASE))
+					 g_ssc_base))
 			fprintf(stderr,
 				"arminterp: ssc image map failed\n");
 	}
@@ -1292,13 +1335,18 @@ static void adi_init_once(void) {
 		{adi_log_data, adi_log_end, 0x23000000, "log"},
 		{adi_z_data, adi_z_end, 0x24000000, "z"},
 	};
+	static const char *const closure_env[] = {
+		"AMP_ARM_BASE_CXX", "AMP_ARM_BASE_MP", "AMP_ARM_BASE_CF",
+		"AMP_ARM_BASE_LOG", "AMP_ARM_BASE_Z",
+	};
 	for (unsigned ci = 0; ci < sizeof(closure) / sizeof(closure[0]);
 	     ci++) {
 		size_t clen = (size_t)(closure[ci].end - closure[ci].data);
 		if (!clen)
 			continue;
+		uint32_t cbias = env_u32(closure_env[ci], closure[ci].bias);
 		if (arm_interp_map_image(g_ai, closure[ci].data, clen,
-					 closure[ci].bias))
+					 cbias))
 			fprintf(stderr, "arminterp: %s map failed\n",
 				closure[ci].name);
 	}
@@ -1371,7 +1419,13 @@ int JNI_OnLoad(void *vm, void *reserved) {
 	uint32_t vmobj = fake_vm_obj();
 	uint32_t args[4] = {vmobj, (uint32_t)(uintptr_t)reserved, 0, 0};
 	ai_lock();
-	int rc = (int)arm_interp_call(g_ai, 0x63ab0u, args, 2, NULL, 0);
+	uint32_t fn = arm_interp_img_lookup(g_ai, 0, "JNI_OnLoad");
+	if (!fn) {
+		const char *b = getenv("AMP_ARM_BASE_COREADI");
+		uint32_t bias = (b && b[0]) ? (uint32_t)strtoul(b, NULL, 0) : 0;
+		fn = bias + 0x63ab0u;
+	}
+	int rc = (int)arm_interp_call(g_ai, fn, args, 2, NULL, 0);
 	ai_unlock();
 	return rc;
 }
@@ -1428,11 +1482,12 @@ static int ssc_call(uint32_t entry, const uint32_t *args, int nargs,
 		    const uint32_t *stk, int nstk) {
 	adi_ensure();
 	ai_lock();
-	int rc = (int)arm_interp_call(g_ai, AI_SSC_BASE + entry, args, nargs,
+	int rc = (int)arm_interp_call(g_ai, g_ssc_base + entry, args, nargs,
 				      stk, nstk);
 	ai_unlock();
 	return rc;
 }
+
 
 int ssc_load_library(const char *path) {
 	adi_ensure();

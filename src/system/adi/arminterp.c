@@ -83,7 +83,17 @@ static uint8_t *ai_stack_ptr(arm_interp_t *ai, uint32_t addr, uint32_t len) {
 	return NULL;
 }
 
+static uint32_t g_watch_addr;
+static int g_watch_addr_init;
+
 static uint8_t *ai_mem(arm_interp_t *ai, uint32_t addr, uint32_t len) {
+	if (!g_watch_addr_init) {
+		g_watch_addr_init = 1;
+		const char *e = getenv("AI_WATCH_ADDR");
+		if (e) g_watch_addr = (uint32_t)strtoul(e, NULL, 16);
+	}
+	if (g_watch_addr && addr >= g_watch_addr && addr < g_watch_addr + 64)
+		fprintf(stderr, "MEM %08x len=%u pc=%08x lr=%08x\n", addr, len, ai->r[15], ai->r[14]);
 	uint8_t *p = ai_ptr(ai, addr, len);
 	if (p)
 		return p;
@@ -104,6 +114,8 @@ static uint32_t ai_ld(arm_interp_t *ai, uint32_t addr) {
 }
 
 static void ai_st(arm_interp_t *ai, uint32_t addr, uint32_t v) {
+	if (g_watch_addr && addr >= g_watch_addr && addr < g_watch_addr + 64)
+		fprintf(stderr, "ST %08x = %08x pc=%08x\n", addr, v, ai->r[15]);
 	uint8_t *p = ai_mem(ai, addr, 4);
 	if (!p) {
 		fprintf(stderr, "arminterp: store fault at %#x (pc=%#x)\n",
@@ -1391,6 +1403,39 @@ static int g_pctrace = -1;
 
 static void ai_step(arm_interp_t *ai) {
 	uint32_t pc = ai->r[15];
+	{
+		static FILE *rsf;
+		static int rsf_init;
+		static int rsf_on;
+		static uint32_t rsf_start, rsf_stop;
+		if (!rsf_init) {
+			rsf_init = 1;
+			const char *e = getenv("AI_REGSTREAM");
+			if (e && e[0]) {
+				rsf = fopen(e, "w");
+				const char *st = getenv("AI_REGSTREAM_START");
+				if (st) rsf_start = (uint32_t)strtoul(st, NULL, 16);
+				const char *sp = getenv("AI_REGSTREAM_STOP");
+				if (sp) rsf_stop = (uint32_t)strtoul(sp, NULL, 16);
+				if (!rsf_start) rsf_on = 1;
+			}
+		}
+		if (rsf) {
+			if (!rsf_on && pc == rsf_start) rsf_on = 1;
+			if (rsf_on) {
+				fprintf(rsf, "%08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x %08x\n",
+					pc, ai->r[0], ai->r[1], ai->r[2], ai->r[3],
+					ai->r[4], ai->r[5], ai->r[6], ai->r[7],
+					ai->r[8], ai->r[9], ai->r[10], ai->r[11],
+					ai->r[12], ai->r[13], ai->r[14], ai->cpsr);
+				if (rsf_stop && pc == rsf_stop) {
+					fflush(rsf);
+					fclose(rsf);
+					rsf = NULL;
+				}
+			}
+		}
+	}
 	if ((pc & ~1u) < 0x1000 && getenv("AI_LOWPC_LOG")) {
 		fprintf(stderr, "arminterp: low pc=%#x lr=%#x sp=%#x\n",
 			pc, ai->r[14], ai->r[13]);
@@ -1414,6 +1459,29 @@ static void ai_step(arm_interp_t *ai) {
 	uint32_t w = ai_ld(ai, pc);
 	if (!ai->running)
 		return;
+	{
+		static FILE *wf;
+		static int wf_init;
+		static uint32_t seen[1 << 16];
+		static uint32_t wlo, whi;
+		if (!wf_init) {
+			wf_init = 1;
+			const char *e = getenv("AI_WORDLOG");
+			if (e && e[0]) wf = fopen(e, "w");
+			const char *l = getenv("AI_WORDLOG_LO");
+			const char *h = getenv("AI_WORDLOG_HI");
+			if (l) wlo = (uint32_t)strtoul(l, NULL, 16);
+			if (h) whi = (uint32_t)strtoul(h, NULL, 16);
+		}
+		if (wf && (!wlo || (pc >= wlo && pc < whi))) {
+			uint32_t h = (w * 2654435761u) & 0xffffu;
+			while (seen[h] && seen[h] != w) h = (h + 1) & 0xffffu;
+			if (!seen[h]) {
+				seen[h] = w;
+				fprintf(wf, "%08x\n", w);
+			}
+		}
+	}
 	if (!g_watch_init) {
 		g_watch_init = 1;
 		const char *e = getenv("AI_WATCH_PC");
@@ -1431,6 +1499,11 @@ static void ai_step(arm_interp_t *ai) {
 			uint32_t v = 0;
 			arm_interp_read(ai, ai->r[4] + (uint32_t)k * 4, &v, 4);
 			fprintf(stderr, "  [r4+%02x] = %08x\n", k * 4, v);
+		}
+		for (int k = 0; k < 8; k++) {
+			uint32_t v = 0;
+			arm_interp_read(ai, ai->r[13] + (uint32_t)k * 4, &v, 4);
+			fprintf(stderr, "  [sp+%02x] = %08x\n", k * 4, v);
 		}
 		if (g_watch_hits == 1 && getenv("AI_WATCH_RING"))
 			ai_ring_dump(ai);
@@ -1535,6 +1608,28 @@ static void ai_step(arm_interp_t *ai) {
 		if (w & 0x20)
 			prod += 0x80000000LL;
 		ai->r[dst] = (uint32_t)((uint64_t)prod >> 32);
+		ai->r[15] = next;
+		return;
+	}
+	/* REV / REV16 / REVSH / RBIT (ARMv6+ byte/halfword/bit reversal). */
+	if ((w & 0x0FFF0FF0) == 0x06BF0F30 || (w & 0x0FFF0FF0) == 0x06BF0FB0 ||
+	    (w & 0x0FFF0FF0) == 0x06FF0FB0 || (w & 0x0FFF0FF0) == 0x06FF0F30) {
+		uint32_t v = ai->r[rm];
+		if ((w & 0x0FFF0FF0) == 0x06BF0F30) { /* REV */
+			ai->r[rd] = ((v & 0xffu) << 24) | ((v & 0xff00u) << 8) |
+				    ((v >> 8) & 0xff00u) | ((v >> 24) & 0xffu);
+		} else if ((w & 0x0FFF0FF0) == 0x06BF0FB0) { /* REV16 */
+			ai->r[rd] = ((v & 0x00ff00ffu) << 8) |
+				    ((v >> 8) & 0x00ff00ffu);
+		} else if ((w & 0x0FFF0FF0) == 0x06FF0FB0) { /* REVSH */
+			uint32_t r = ((v & 0xffu) << 8) | ((v >> 8) & 0xffu);
+			ai->r[rd] = (uint32_t)(int32_t)(int16_t)r;
+		} else { /* RBIT */
+			uint32_t r = 0;
+			for (int i = 0; i < 32; i++)
+				r = (r << 1) | ((v >> i) & 1u);
+			ai->r[rd] = r;
+		}
 		ai->r[15] = next;
 		return;
 	}
@@ -3031,14 +3126,19 @@ uint32_t arm_interp_call(arm_interp_t *ai, uint32_t func,
 			static int dump_reg = -1;
 			static int dump_done;
 			static int dump_init;
+			static int dump_hit, dump_target = 1;
 			if (!dump_init) {
 				dump_init = 1;
 				const char *dp = getenv("AI_DUMP_PC");
 				dump_pc = dp ? (uint32_t)strtoul(dp, NULL, 0) : 0;
 				const char *dr = getenv("AI_DUMP_REG");
 				dump_reg = dr ? (int)strtol(dr, NULL, 0) : 2;
+				const char *dh = getenv("AI_DUMP_HIT");
+				if (dh) dump_target = (int)strtol(dh, NULL, 0);
+				if (dump_target < 1) dump_target = 1;
 			}
-			if (dump_pc && !dump_done && prev_pc == dump_pc) {
+			if (dump_pc && !dump_done && prev_pc == dump_pc &&
+			    ++dump_hit == dump_target) {
 				dump_done = 1;
 				unsigned char buf[0x400];
 				uint32_t addr = ai->r[dump_reg & 15];
@@ -3586,7 +3686,10 @@ arm_interp_t *arm_interp_create(const void *elf, size_t len) {
 	 * heap arena */
 	ai->img_len = mlen;
 	ai->imgs[0].base = m;
-	ai->imgs[0].bias = 0;
+	{
+		const char *b = getenv("AMP_ARM_BASE_COREADI");
+		ai->imgs[0].bias = (b && b[0]) ? (uint32_t)strtoul(b, NULL, 0) : 0;
+	}
 	ai->imgs[0].len = mlen;
 	ai->imgs[0].elf = elf;
 	ai->imgs[0].elf_len = len;
