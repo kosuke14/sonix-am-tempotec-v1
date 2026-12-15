@@ -1,5 +1,5 @@
 // Generated from Rinha's rinha/prf.py. Do not edit by hand.
-#pragma GCC optimize ("O0")
+#pragma GCC optimize ("O1")
 #include "fp_rinha.h"
 #include <stdint.h>
 #include <string.h>
