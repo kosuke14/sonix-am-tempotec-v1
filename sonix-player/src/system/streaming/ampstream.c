@@ -21,8 +21,8 @@
 // guest daemon), the HLS walk (amphls.c), the fMP4 slicing (ampfp4.c) and
 // the decryption, in batches through the local listener's TCP door
 // (ampwrapper.c). What lands
-// in the ring is plain ADTS AAC, or ALAC as [u32 length][access unit]
-// records when the quality setting picked the lossless rendition.
+// in the ring is plain ADTS AAC or ALAC/EC-3 as framed access units when the
+// quality setting or the Atmos toggle picked that rendition.
 
 // Playlists and the init segment are text: a master is a few kilobytes, a
 // variant's one line per fifteen-second fragment.

@@ -339,6 +339,32 @@ static lv_obj_t *find_button_with_text(lv_obj_t *root, const char *text) {
 	return NULL;
 }
 
+static lv_obj_t *find_label_with_text(lv_obj_t *root, const char *text) {
+	if (lv_obj_check_type(root, &lv_label_class) &&
+		strcmp(lv_label_get_text(root), text) == 0) {
+		return root;
+	}
+	uint32_t n = lv_obj_get_child_count(root);
+	for (uint32_t i = 0; i < n; i++) {
+		lv_obj_t *hit = find_label_with_text(lv_obj_get_child(root, i), text);
+		if (hit) {
+			return hit;
+		}
+	}
+	return NULL;
+}
+
+static lv_obj_t *child_of_type(lv_obj_t *obj, const lv_obj_class_t *type) {
+	uint32_t n = lv_obj_get_child_count(obj);
+	for (uint32_t i = 0; i < n; i++) {
+		lv_obj_t *child = lv_obj_get_child(obj, i);
+		if (lv_obj_check_type(child, type)) {
+			return child;
+		}
+	}
+	return NULL;
+}
+
 static void collect_labels(lv_obj_t *root, char out[][128], int max, int *count) {
 	uint32_t n = lv_obj_get_child_count(root);
 	for (uint32_t i = 0; i < n && *count < max; i++) {
@@ -444,12 +470,25 @@ static void test_settings_signed_out(void) {
 	assert(!has_text(labels, count, tr("amp_sign_in")));
 	assert(has_text(labels, count, tr("amp_guest")));
 	assert(has_text(labels, count, tr("amp_quality")));
+	assert(has_text(labels, count, tr("amp_atmos")));
+	// Dolby Atmos has its own toggle card, separate from the quality pills.
+	lv_obj_t *atmos_label = find_label_with_text(lv_screen_active(), tr("amp_atmos"));
+	assert(atmos_label);
+	lv_obj_t *atmos_switch = child_of_type(lv_obj_get_parent(atmos_label), &lv_switch_class);
+	assert(atmos_switch);
+	assert(!lv_obj_has_state(atmos_switch, LV_STATE_CHECKED));
+	lv_obj_add_state(atmos_switch, LV_STATE_CHECKED);
+	lv_obj_send_event(atmos_switch, LV_EVENT_VALUE_CHANGED, NULL);
+	assert(config_get_int("applemusic", "atmos", 0) == 1);
+	lv_obj_remove_state(atmos_switch, LV_STATE_CHECKED);
+	lv_obj_send_event(atmos_switch, LV_EVENT_VALUE_CHANGED, NULL);
+	assert(config_get_int("applemusic", "atmos", 0) == 0);
 	// The guest row, captured before the draw dots its label text.
 	settings_guest_row = find_button_with_text(lv_screen_active(), tr("amp_guest"));
 	assert(settings_guest_row);
 	lv_timer_handler();
 	assert_inside_panel(lv_screen_active());
-	printf("PASS settings (signed out, no tree): setup + quality rows, no sign-in yet\n");
+	printf("PASS settings (signed out, no tree): setup + quality rows, Atmos toggle, no sign-in yet\n");
 }
 
 static void test_guest_prompt(void) {

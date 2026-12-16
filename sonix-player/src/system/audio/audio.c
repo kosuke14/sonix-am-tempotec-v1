@@ -1027,9 +1027,14 @@ bool audio_get_gapless(void) { return gapless_enabled; }
 // frames; more than a period is queued and waited on, which is the same waiting
 // done in one piece.
 #define CHUNK_TARGET_MS 90
+// JOC/EC-3 decoding does far more work per second than the other decoders.
+// Smaller turns keep a single E-AC-3 access unit (32 ms) from turning into a
+// long SCHED_RR burst that starves the interface on the one core, and the
+// pacing credit below hands the spare CPU back between turns.
+#define EC3_TURN_MS 24
 
-static snd_pcm_uframes_t chunk_for(snd_pcm_uframes_t period, int sample_rate) {
-	snd_pcm_uframes_t want = (snd_pcm_uframes_t)(((long)sample_rate * CHUNK_TARGET_MS) / 1000);
+static snd_pcm_uframes_t chunk_for_ms(snd_pcm_uframes_t period, int sample_rate, int target_ms) {
+	snd_pcm_uframes_t want = (snd_pcm_uframes_t)(((long)sample_rate * target_ms) / 1000);
 	snd_pcm_uframes_t chunk = period;
 	while (chunk < want && chunk + period > chunk) {
 		chunk += period;
@@ -3992,8 +3997,8 @@ static void play_wav_file(const char *filepath) {
 // only mean more of them.
 #define DECIMATED_TURN_MS 24
 
-static snd_pcm_uframes_t decimated_chunk(snd_pcm_uframes_t period, int out_rate, int decim) {
-	snd_pcm_uframes_t chunk = chunk_for(period, out_rate);
+static snd_pcm_uframes_t decimated_chunk(snd_pcm_uframes_t period, int out_rate, int decim, int target_ms) {
+	snd_pcm_uframes_t chunk = chunk_for_ms(period, out_rate, target_ms);
 	if (decim > 1) {
 		snd_pcm_uframes_t cap = (snd_pcm_uframes_t)((long)out_rate * DECIMATED_TURN_MS / 1000);
 		if (cap > 0 && chunk > cap) {
@@ -4001,6 +4006,19 @@ static snd_pcm_uframes_t decimated_chunk(snd_pcm_uframes_t period, int out_rate,
 		}
 	}
 	return chunk * (snd_pcm_uframes_t)decim;
+}
+
+// E-AC-3 (and its JOC/Atmos object renderer) is the one decoded family whose
+// per-turn CPU cost is large enough to be felt on the interface thread. The
+// caller gives it shorter turns and returns some spare budget as a nap.
+static bool decoded_format_is_ec3(decode_format_t format) {
+#ifndef SONIX_NO_EC3
+	return format == DECODE_FORMAT_EC3 || format == DECODE_FORMAT_EC3_MP4 ||
+		   format == DECODE_FORMAT_EC3_STREAM;
+#else
+	(void)format;
+	return false;
+#endif
 }
 
 static int bluetooth_decimation(int sample_rate, int channels, int out_bits, bool passthrough) {
@@ -4235,7 +4253,10 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 	int frame_bytes = channels * (out_bits / 8);
 	long paused_at_ms = 0; // when the current pause began (device power-down clock)
 	// In the track's frames: one chunk decimated is one chunk at the device.
-	snd_pcm_uframes_t chunk_frames = decimated_chunk(period_size, out_rate, decim_factor);
+	bool ec3_turn = decoded_format_is_ec3(format);
+	snd_pcm_uframes_t chunk_frames =
+		decimated_chunk(period_size, out_rate, decim_factor, ec3_turn ? EC3_TURN_MS : CHUNK_TARGET_MS);
+	int64_t ec3_credit_us = 0; // spare decode budget already handed to the interface
 	void *buffer = malloc(chunk_frames * frame_bytes);
 	if (!buffer) {
 		fprintf(stderr, "Audio: Out of memory for period buffer\n");
@@ -4499,7 +4520,9 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 						pthread_mutex_unlock(&audio_mutex);
 						break;
 					}
-					snd_pcm_uframes_t new_chunk = decimated_chunk(new_period, out_rate, decim_factor);
+					snd_pcm_uframes_t new_chunk = decimated_chunk(
+						new_period, out_rate, decim_factor,
+						ec3_turn ? EC3_TURN_MS : CHUNK_TARGET_MS);
 					if (new_chunk > chunk_frames) {
 						void *bigger = realloc(buffer, new_chunk * frame_bytes);
 						if (!bigger) {
@@ -4648,14 +4671,42 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 		// the interface on this single core. Give a tenth of that work back
 		// as a sleep: the UI keeps running even if the kernel's RT throttle
 		// is unavailable or the decode is only just missing realtime.
+		//
+		// E-AC-3/JOC takes the other side of that: it can meet realtime but
+		// spend almost the whole core doing it, or finish a whole turn in one
+		// burst. Keep a small credit of produced-audio time minus work time
+		// and hand half of it back as a short sleep between turns, so the
+		// interface gets scheduled while the audio queue still holds enough
+		// cushion. A slow turn never sleeps on credit; it keeps the original
+		// tenth-back rule and never spends time it has not earned.
 		int64_t work_us = mono_us() - work_start_us;
 		int64_t chunk_us = sample_rate > 0 ? (int64_t)chunk_frames * 1000000LL / sample_rate : 0;
-		if (chunk_us > 0 && work_us > chunk_us) {
+		int64_t produced_us =
+			(ec3_turn && sample_rate > 0) ? (int64_t)frames_read * 1000000LL / sample_rate : 0;
+		if (ec3_turn && produced_us > 0) {
+			ec3_credit_us += produced_us - work_us;
+			if (ec3_credit_us > 50000) {
+				ec3_credit_us = 50000;
+			} else if (ec3_credit_us < -100000) {
+				ec3_credit_us = -100000;
+			}
+		}
+		int64_t slow_budget_us = ec3_turn ? produced_us : chunk_us;
+		if (slow_budget_us > 0 && work_us > slow_budget_us) {
 			int64_t nap_us = work_us / 10;
 			if (nap_us > 10000) {
 				nap_us = 10000;
 			}
 			if (nap_us > 0) {
+				usleep((useconds_t)nap_us);
+			}
+		} else if (ec3_turn && ec3_credit_us >= 1000) {
+			int64_t nap_us = ec3_credit_us / 2;
+			if (nap_us > 8000) {
+				nap_us = 8000;
+			}
+			if (nap_us > 0) {
+				ec3_credit_us -= nap_us;
 				usleep((useconds_t)nap_us);
 			}
 		}

@@ -47,7 +47,8 @@ static lv_obj_t *guest_row, *guest_value, *note_guest;
 static lv_obj_t *report_card, *report_switch;
 static lv_obj_t *singlestep_card, *singlestep_switch;
 static lv_obj_t *quality_card, *note_quality, *note_2fa, *note_settings;
-static lv_obj_t *quality_pill[5], *quality_pills_parent;
+static lv_obj_t *quality_pill[4], *quality_pills_parent;
+static lv_obj_t *atmos_card, *atmos_switch, *note_atmos;
 static lv_obj_t *login_user_field, *login_pass_field, *login_eye_icon, *remember_switch;
 static lv_obj_t *edit_field, *edit_title;
 static keyboard_t *keyboard, *login_keyboard;
@@ -613,7 +614,7 @@ static void settings_refresh(void) {
 	lv_obj_t *const login_only[] = {login_row, note_2fa};
 	lv_obj_t *const always[] = {quality_card,
 								test_row, note_settings,
-								note_quality, guest_row, note_guest,
+								note_quality, atmos_card, note_atmos, guest_row, note_guest,
 								report_card, singlestep_card};
 	lv_obj_t *const signed_rows[] = {account_row, signout_row};
 	for (size_t i = 0; i < sizeof(login_only) / sizeof(*login_only); i++) {
@@ -640,10 +641,21 @@ static void settings_refresh(void) {
 		lv_label_set_text(account_value, tr(session_signed_in ? "amp_signed_in"
 															  : "amp_not_signed_in"));
 	}
-	// The quality pills: the current setting is the lit one.
-	int quality = config_get_int("applemusic", "quality", 0);
-	for (int i = 0; i < 5; i++) {
+	// The quality pills: the current setting is the lit one. The old
+	// quality=4 Atmos value migrates into the separate toggle above.
+	int quality = (int)config_get_int("applemusic", "quality", 0);
+	if (quality < 0 || quality > 3) {
+		quality = 0;
+	}
+	for (int i = 0; i < 4; i++) {
 		settingsrow_pill_active(quality_pill[i], i == quality);
+	}
+	if (atmos_switch) {
+		if (config_get_int("applemusic", "atmos", 0) != 0) {
+			lv_obj_add_state(atmos_switch, LV_STATE_CHECKED);
+		} else {
+			lv_obj_remove_state(atmos_switch, LV_STATE_CHECKED);
+		}
 	}
 	if (report_switch) {
 		if (config_get_int("applemusic", "report_playback", 1) != 0) {
@@ -750,14 +762,24 @@ static lv_obj_t *login_field(lv_obj_t *parent, gui_config_t *cfg, const char *pl
 	return field;
 }
 
-// The three renditions the player can take: AAC-LC, HE-AAC and ALAC. The
-// lossless pick needs a signed-in account, and a stream that cannot be
-// decrypted falls back to AAC inside the producer.
+// The sound quality choices: AAC-LC, HE-AAC, Lossless and Hi-Res ALAC.
+// Dolby Atmos has its own switch below; the lossless pick needs a signed-in
+// account, and a stream that cannot be decrypted falls back inside the
+// producer.
 static void quality_pill_cb(lv_event_t *e) {
 	int value = (int)(intptr_t)lv_event_get_user_data(e);
 	config_set_int("applemusic", "quality", value);
 	config_save();
 	settings_refresh();
+}
+
+// When on, a track with an Atmos rendition streams (or downloads) that
+// rendition even when another sound quality is selected; tracks without one
+// keep the selected quality.
+static void atmos_cb(lv_event_t *e) {
+	bool on = lv_obj_has_state(lv_event_get_target_obj(e), LV_STATE_CHECKED);
+	config_set_int("applemusic", "atmos", on ? 1 : 0);
+	config_save();
 }
 
 static void report_playback_cb(lv_event_t *e) {
@@ -1580,6 +1602,14 @@ static void open_settings_cb(lv_event_t *e) {
 
 void amppage_init(gui_config_t *cfg) {
 	config = cfg;
+	// The old quality list carried Dolby Atmos as a fifth pill (quality=4).
+	// Move that saved choice onto the separate toggle and let Lossless be
+	// its fallback when a track has no Atmos rendition.
+	if (config_get_int("applemusic", "quality", 0) == 4) {
+		config_set_int("applemusic", "quality", 2);
+		config_set_int("applemusic", "atmos", 1);
+		config_save();
+	}
 	creds_path_init(); // the remembered credentials have a place to live now
 	device_state_add_prepare_cb(ampstream_prepare);
 	streamturn_register_abandon(ampstream_cancel);
@@ -1695,8 +1725,8 @@ void amppage_init(gui_config_t *cfg) {
 	settingsrow_add_icon(guest_row, &icon_download, THEME_SEMANTIC_CYAN);
 	note_guest = add_note(container, "amp_guest_note");
 
-	// Sound quality: AAC 256, the data-saver HE-AAC, the lossless ALAC
-	// renditions, or Dolby Atmos (the E-AC-3 bed).
+	// Sound quality: AAC 256, the data-saver HE-AAC, or the lossless ALAC
+	// renditions. Dolby Atmos is a separate switch below, not a quality tier.
 	quality_card = settingsrow_pills(container, "amp_quality", &quality_pills_parent);
 	quality_pill[0] = settingsrow_pill_text(quality_pills_parent, tr("amp_quality_aac"), 0,
 		quality_pill_cb);
@@ -1706,9 +1736,12 @@ void amppage_init(gui_config_t *cfg) {
 		quality_pill_cb);
 	quality_pill[3] = settingsrow_pill_text(quality_pills_parent, tr("amp_quality_hires"), 3,
 		quality_pill_cb);
-	quality_pill[4] = settingsrow_pill_text(quality_pills_parent, tr("amp_quality_atmos"), 4,
-		quality_pill_cb);
 	note_quality = add_note(container, "amp_quality_note");
+
+	// Dolby Atmos: when on and the track has an Atmos rendition, prefer it;
+	// otherwise play the selected sound quality.
+	atmos_card = settingsrow_toggle(container, "amp_atmos", &atmos_switch, atmos_cb);
+	note_atmos = add_note(container, "amp_atmos_note");
 
 	// Listening history: whether a finished play is reported to Apple's
 	// play-activity feed, the way the official clients do. On by default.

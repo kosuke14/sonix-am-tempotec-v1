@@ -445,28 +445,47 @@ const char *amphls_key_for(const amphls_playlist_t *list, int index) {
 // ---------------------------------------------------------------------------
 
 // [applemusic] quality: 0 = AAC 256 (the master's default pick), 1 = the
-// data-saver HE-AAC 64, 2/3 = the lossless ALAC variants, 4 = the Dolby
-// Atmos / E-AC-3 rendition. The pick only names the rendition; whether the
-// stream opens is the producer's business, which falls back down the ladder
-// when a rendition is not in the master or cannot be decrypted. Atmos plays
-// its 5.1/7.1 bed: the JOC objects are not decoded by the bundled E-AC-3
-// front end, and the Spatial Audio filter virtualises the bed.
+// data-saver HE-AAC 64, 2/3 = the lossless ALAC variants. Dolby Atmos is its
+// own switch ([applemusic] atmos): when it is on and a track has the E-AC-3 /
+// JOC rendition, that rendition is preferred; otherwise the selected quality
+// plays. quality=4 was the old Atmos pill, so it still behaves as Atmos on
+// with Lossless as its fallback until the UI migrates the saved value.
+bool amphls_atmos_enabled(void) {
+	const char *toggle = config_get("applemusic", "atmos", NULL);
+	if (toggle && toggle[0]) {
+		return toggle[0] == '1' || toggle[0] == 't' || toggle[0] == 'T' ||
+			   toggle[0] == 'y' || toggle[0] == 'Y';
+	}
+	return config_get_int("applemusic", "quality", 0) == 4;
+}
+
+static int selected_quality(void) {
+	int q = (int)config_get_int("applemusic", "quality", 0);
+	if (q == 4) {
+		return 2; // legacy Atmos pill: Fall back to Lossless, not Atmos again
+	}
+	if (q < 0 || q > 3) {
+		return 0;
+	}
+	return q;
+}
+
 amphls_codec_t amphls_preferred_codec(void) {
-	int q = config_get_int("applemusic", "quality", 0);
+	if (amphls_atmos_enabled()) {
+		return AMPHLS_CODEC_EC3;
+	}
+	int q = selected_quality();
 	if (q == 1) {
 		return AMPHLS_CODEC_HE_AAC;
 	}
 	if (q == 2 || q == 3) {
 		return AMPHLS_CODEC_ALAC; // the tier (rate window) rides amphls_alac_tier()
 	}
-	if (q == 4) {
-		return AMPHLS_CODEC_EC3;
-	}
 	return AMPHLS_CODEC_AAC;
 }
 
 void amphls_alac_tier(int *cap, int *floor) {
-	int q = config_get_int("applemusic", "quality", 0);
+	int q = selected_quality();
 	if (q == 3) {
 		*floor = 48001; // Hi-Res: more than 48 kHz
 		*cap = 0;
@@ -479,32 +498,54 @@ void amphls_alac_tier(int *cap, int *floor) {
 bool amphls_pick_preferred(const char *master_text, const char *master_url, char *variant_url,
 		size_t variant_size, size_t max_fragment_bytes,
 		int alac_rate_cap, int alac_rate_floor) {
-	// The tier ladder: Hi-Res steps down to Lossless before it steps down to
-	// AAC, Lossless steps to AAC, and Atmos steps to the stereo lossless
-	// rendition first. The ALAC rate window rides each rung so the tiers stay
-	// honest as the pick descends.
-	amphls_codec_t ladder[4];
-	int caps[4];
-	int floors[4];
+	// The tier ladder: when Atmos is on it is tried first, then the selected
+	// sound quality, then the lower rungs. Hi-Res steps down to Lossless
+	// before AAC; Lossless steps to AAC; Atmos falls back to whatever quality
+	// the user selected when the track has no Atmos rendition.
+	amphls_codec_t ladder[6];
+	int caps[6];
+	int floors[6];
 	int n = 0;
-	amphls_codec_t pref = amphls_preferred_codec();
-	ladder[n] = pref;
-	caps[n] = alac_rate_cap;
-	floors[n] = alac_rate_floor;
-	n++;
-	if (pref == AMPHLS_CODEC_EC3) {
-		ladder[n] = AMPHLS_CODEC_ALAC;
-		caps[n] = 48000;
+	int q = selected_quality();
+	if (amphls_atmos_enabled()) {
+		ladder[n] = AMPHLS_CODEC_EC3;
+		caps[n] = 0;
 		floors[n] = 0;
 		n++;
 	}
-	if (pref != AMPHLS_CODEC_AAC) {
+	if (q == 2 || q == 3) {
+		ladder[n] = AMPHLS_CODEC_ALAC;
+		caps[n] = alac_rate_cap;
+		floors[n] = alac_rate_floor;
+		n++;
+		if (q == 3 && alac_rate_floor > 0) {
+			ladder[n] = AMPHLS_CODEC_ALAC;
+			caps[n] = 48000;
+			floors[n] = 0;
+			n++;
+		}
 		ladder[n] = AMPHLS_CODEC_AAC;
 		caps[n] = 48000;
 		floors[n] = 0;
 		n++;
-	}
-	if (pref != AMPHLS_CODEC_HE_AAC) {
+		ladder[n] = AMPHLS_CODEC_HE_AAC;
+		caps[n] = 0;
+		floors[n] = 0;
+		n++;
+	} else if (q == 1) {
+		ladder[n] = AMPHLS_CODEC_HE_AAC;
+		caps[n] = 0;
+		floors[n] = 0;
+		n++;
+		ladder[n] = AMPHLS_CODEC_AAC;
+		caps[n] = 0;
+		floors[n] = 0;
+		n++;
+	} else {
+		ladder[n] = AMPHLS_CODEC_AAC;
+		caps[n] = 0;
+		floors[n] = 0;
+		n++;
 		ladder[n] = AMPHLS_CODEC_HE_AAC;
 		caps[n] = 0;
 		floors[n] = 0;

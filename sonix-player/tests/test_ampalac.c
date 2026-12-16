@@ -563,9 +563,9 @@ static void pick_filter_checks(void) {
 }
 
 // Dolby Atmos is the E-AC-3 rendition in the master, named by an
-// `audio-atmos` group or an ec-3 CODECS attribute. It is quality 4; when a
-// track has no Atmos variant the ladder steps to the stereo lossless tier,
-// then to AAC.
+// `audio-atmos` group or an ec-3 CODECS attribute. Its separate toggle is
+// preferred when on; when a track has no Atmos variant the ladder falls back
+// to the selected sound quality (ALAC Lossless here), then to AAC.
 static void pick_atmos_checks(void) {
 	const char *master =
 		"#EXTM3U\n"
@@ -585,20 +585,67 @@ static void pick_atmos_checks(void) {
 		"#EXTM3U\n"
 		"#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=258769,BANDWIDTH=270006,CODECS=\"mp4a.40.2\"\n"
 		"aac256.m3u8\n"
+		"#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=2843645,BANDWIDTH=3097138,CODECS=\"alac\","
+		"AUDIO=\"audio-alac-stereo-96000-24\"\n"
+		"alac96.m3u8\n"
 		"#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=1710975,BANDWIDTH=1868094,CODECS=\"alac\","
 		"AUDIO=\"audio-alac-stereo-48000-24\"\n"
 		"alac48.m3u8\n";
 	char url[640];
+	int cap = 0, floor = 0;
 	assert(amphls_pick_variant(master, "http://x/P_default.m3u8", AMPHLS_CODEC_EC3, url,
 							   sizeof(url), 0, 0, 0) &&
 		   strstr(url, "atmos.m3u8"));
-	config_set_int("applemusic", "quality", 4);
-	assert(amphls_preferred_codec() == AMPHLS_CODEC_EC3);
-	assert(amphls_pick_preferred(master, "http://x/P_default.m3u8", url, sizeof(url), 0, 0, 0) &&
-		   strstr(url, "atmos.m3u8"));
-	// No Atmos in this master: the lossless 48 kHz rendition is the next rung.
-	assert(amphls_pick_preferred(no_atmos, "http://x/P_default.m3u8", url, sizeof(url), 0, 0, 0) &&
+
+	// Atmos off + Lossless: even the Atmos master plays ALAC, not E-AC-3.
+	config_set_int("applemusic", "atmos", 0);
+	config_set_int("applemusic", "quality", 2);
+	amphls_alac_tier(&cap, &floor);
+	assert(amphls_preferred_codec() == AMPHLS_CODEC_ALAC);
+	assert(amphls_pick_preferred(master, "http://x/P_default.m3u8", url, sizeof(url), 0,
+								 cap, floor) &&
 		   strstr(url, "alac48.m3u8"));
+
+	// Atmos on + Lossless: the Atmos rendition wins; without Atmos the
+	// selected Lossless rendition plays.
+	config_set_int("applemusic", "atmos", 1);
+	assert(amphls_atmos_enabled());
+	assert(amphls_preferred_codec() == AMPHLS_CODEC_EC3);
+	assert(amphls_pick_preferred(master, "http://x/P_default.m3u8", url, sizeof(url), 0,
+								 cap, floor) &&
+		   strstr(url, "atmos.m3u8"));
+	assert(amphls_pick_preferred(no_atmos, "http://x/P_default.m3u8", url, sizeof(url), 0,
+								 cap, floor) &&
+		   strstr(url, "alac48.m3u8"));
+
+	// Atmos on + Hi-Res: preferred Atmos, else the selected Hi-Res tier.
+	config_set_int("applemusic", "quality", 3);
+	amphls_alac_tier(&cap, &floor);
+	assert(cap == 0 && floor == 48001);
+	assert(amphls_pick_preferred(master, "http://x/P_default.m3u8", url, sizeof(url), 0,
+								 cap, floor) &&
+		   strstr(url, "atmos.m3u8"));
+	assert(amphls_pick_preferred(no_atmos, "http://x/P_default.m3u8", url, sizeof(url), 0,
+								 cap, floor) &&
+		   strstr(url, "alac96.m3u8"));
+
+	// Atmos off + Hi-Res: never the Atmos variant, even when the track has it.
+	config_set_int("applemusic", "atmos", 0);
+	assert(amphls_pick_preferred(master, "http://x/P_default.m3u8", url, sizeof(url), 0,
+								 cap, floor) &&
+		   strstr(url, "alac96.m3u8"));
+
+	// The old quality=4 pill is read as Atmos on with Lossless as fallback.
+	config_set("applemusic", "atmos", "");
+	config_set_int("applemusic", "quality", 4);
+	amphls_alac_tier(&cap, &floor);
+	assert(amphls_atmos_enabled());
+	assert(amphls_preferred_codec() == AMPHLS_CODEC_EC3);
+	assert(cap == 48000 && floor == 0);
+	assert(amphls_pick_preferred(no_atmos, "http://x/P_default.m3u8", url, sizeof(url), 0,
+								 cap, floor) &&
+		   strstr(url, "alac48.m3u8"));
+
 	// A plain ec-3 variant with no AUDIO group is still E-AC-3.
 	const char *plain =
 		"#EXTM3U\n"
@@ -607,8 +654,9 @@ static void pick_atmos_checks(void) {
 	assert(amphls_pick_variant(plain, "http://x/P_default.m3u8", AMPHLS_CODEC_EC3, url,
 							   sizeof(url), 0, 0, 0) &&
 		   strstr(url, "plain-atmos.m3u8"));
+	config_set_int("applemusic", "atmos", 0);
 	config_set_int("applemusic", "quality", 0);
-	puts("PASS Atmos/E-AC-3 classification, quality 4 and the lossless fallback");
+	puts("PASS Atmos/E-AC-3 classification, separate toggle priority and quality fallback");
 }
 
 int main(void) {

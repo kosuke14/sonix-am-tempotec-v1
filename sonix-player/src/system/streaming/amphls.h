@@ -68,11 +68,15 @@ bool amphls_pick_variant(const char *master_text, const char *master_url, amphls
 						 char *variant_url, size_t variant_size, size_t max_fragment_bytes,
 						 int alac_rate_cap, int alac_rate_floor);
 
-// The codec the [applemusic] quality setting asks for (AAC 256, HE-AAC 64,
-// the lossless ALAC rendition, or the Dolby Atmos/AC-3 E-AC-3 rendition), and
-// a pick that tries it first and falls back to the playable codecs below it. The same fragment-size cap as
-// amphls_pick_variant() applies to every choice.
+// The codec the [applemusic] settings ask for. Sound quality picks AAC 256,
+// HE-AAC 64 or the lossless ALAC rendition; the separate Dolby Atmos toggle
+// prefers the E-AC-3 Atmos rendition when it is on, falling back to the
+// selected sound quality when a track has no Atmos variant.
 amphls_codec_t amphls_preferred_codec(void);
+
+// True when the separate [applemusic] atmos toggle is on (with the legacy
+// quality=4 value accepted before that toggle existed).
+bool amphls_atmos_enabled(void);
 
 // The ALAC rate window the quality setting asks for: Lossless (quality 2)
 // keeps the rate at or under 48 kHz, Hi-Res Lossless (quality 3) asks for

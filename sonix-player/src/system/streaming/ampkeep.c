@@ -141,6 +141,21 @@ static bool playback_url(const char *json_text, char *url, size_t size, char *er
 	return ok;
 }
 
+// The dispatch points at P<adam>_lossy.m3u8, whose variant list has no ALAC
+// or Atmos rendition; the same directory's P<adam>_default.m3u8 carries them.
+// Rewrites only the basename, leaving scheme, host and directory untouched.
+static bool default_master_url(const char *master, char *out, size_t size) {
+	const char *slash = strrchr(master, '/');
+	const char *base = slash ? slash + 1 : master;
+	const char *under = strchr(base, '_');
+	if (!under || base[0] != 'P') {
+		return false;
+	}
+	size_t stem = (size_t)(under - master); // everything before the underscore
+	int n = snprintf(out, size, "%.*s_default.m3u8", (int)stem, master);
+	return n > 0 && (size_t)n < size;
+}
+
 // One bounded HTTP fetch into a malloc'd buffer.
 static bool fetch_url_range(const char *url, const char *content_type, const char *extra_headers,
 							size_t cap, uint8_t **out, size_t *out_len, char *error,
@@ -726,6 +741,36 @@ static void *keep_worker(void *arg) {
 	if (ok) {
 		int tier_cap = 0, tier_floor = 0;
 		amphls_alac_tier(&tier_cap, &tier_floor);
+		amphls_codec_t preferred = amphls_preferred_codec();
+		// Lossless and Dolby Atmos live in the sibling _default master.
+		// Probe it when the dispatch master does not carry the preferred
+		// rendition, then pick again from the full master (falling back to
+		// the selected quality if the preferred one is still absent).
+		if (preferred == AMPHLS_CODEC_ALAC || preferred == AMPHLS_CODEC_EC3) {
+			char probe[640];
+			int probe_cap = preferred == AMPHLS_CODEC_ALAC ? tier_cap : 0;
+			int probe_floor = preferred == AMPHLS_CODEC_ALAC ? tier_floor : 0;
+			if (!amphls_pick_variant((const char *)body, master_url, preferred, probe,
+									 sizeof(probe), fragment_cap, probe_cap,
+									 probe_floor)) {
+				char alt[640];
+				if (default_master_url(master_url, alt, sizeof(alt))) {
+					uint8_t *alt_body = NULL;
+					size_t alt_len = 0;
+					char alt_err[192] = "";
+					if (fetch_url(alt, NULL, AMPKEEP_SEG_MAX, &alt_body, &alt_len, alt_err,
+								  sizeof(alt_err)) &&
+						alt_body) {
+						free(body);
+						body = alt_body;
+						body_len = alt_len;
+						snprintf(master_url, sizeof(master_url), "%s", alt);
+					} else {
+						free(alt_body);
+					}
+				}
+			}
+		}
 		if (!amphls_pick_preferred((const char *)body, master_url, variant_url,
 								   sizeof(variant_url), fragment_cap, tier_cap,
 								   tier_floor)) {
