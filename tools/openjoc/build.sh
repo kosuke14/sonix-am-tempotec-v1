@@ -14,8 +14,9 @@
 #   3. patches/openjoc-fast-dsp.patch adds an OPENJOC_FAST_DSP path that uses
 #      the existing single-precision E-AC-3 TDAC and radix-4 QMF for ordinary
 #      JOC streams (not just the legacy Flat7 carrier), plus single-precision
-#      matrix interpolation. On the 1 GHz MIPS32r2 X1600 this is about 4x
-#      faster than the f64 reference paths. jocdec.c enables it.
+#      matrix interpolation, a QMF-domain stereo fold, and sparse matrix
+#      interpolation. jocdec.c enables it. The target spec also passes
+#      +nomadd4 so LLVM never emits the XBurst FPU's buggy fused madd forms.
 #
 # Requirements (already present in the local release workspace): nightly Rust
 # with the rust-src component, and the rockbox mipsel toolchain under
@@ -70,6 +71,16 @@ if ! grep -q '^\[patch.crates-io\]' "$SRC/Cargo.toml"; then
 		echo
 		echo '[patch.crates-io]'
 		echo 'hdf5-pure = { path = "hdf5-pure-stub" }'
+	} >> "$SRC/Cargo.toml"
+fi
+if ! grep -q '^\[profile.release\]' "$SRC/Cargo.toml"; then
+	{
+		echo
+		echo '[profile.release]'
+		echo 'opt-level = 3'
+		echo 'lto = "fat"'
+		echo 'codegen-units = 1'
+		echo 'panic = "abort"'
 	} >> "$SRC/Cargo.toml"
 fi
 

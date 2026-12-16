@@ -479,7 +479,7 @@ build_wasm/webemu/%.o: webemu/%.c
 
 target: $(TARGET_BIN) $(LAUNCH_BIN) compile_commands.json
 
-$(TARGET_BIN): $(TARGET_OBJS)
+$(TARGET_BIN): $(TARGET_OBJS) $(wildcard $(OPENJOC_LIB))
 	$(TARGET_LD) -o $@ $(TARGET_OBJS) $(TARGET_LDFLAGS)
 	@$(MAKE) --no-print-directory check-abi
 	@$(MAKE) --no-print-directory strip-target

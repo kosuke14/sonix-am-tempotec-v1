@@ -121,6 +121,11 @@ jocdec_t *jocdec_open(void) {
 	cfg.speaker_layout = "5.1.4";
 	cfg.downmix = OPENJOC_DOWNMIX_AUTO;
 	cfg.validation_profile = OPENJOC_VALIDATION_AUTO;
+	// E-AC-3 dialnorm is a broadcast calibration gain; on a portable player it
+	// can attenuate music by tens of dB. Use the unity (analog) branch so the
+	// stereo fold stays at a normal listening level and avoids the f64
+	// calibration pass over the base planes.
+	cfg.dialnorm_mode = OPENJOC_DIALNORM_ANALOG;
 
 	openjoc_decoder *sd = NULL;
 	if (openjoc_decoder_create(&cfg, &sd) != OPENJOC_STATUS_OK || !sd) {
