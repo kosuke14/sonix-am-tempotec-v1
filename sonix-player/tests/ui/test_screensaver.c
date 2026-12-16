@@ -1430,6 +1430,89 @@ int main(int argc, char **argv) {
 	pump(50);
 	assert(lv_image_get_src(pulse));
 	assert(lv_obj_get_height(pulse) == screen_h - strip_h);
+	// The deck is a separate layer and follows the same lifecycle in both sizes.
+	screensaver_set_visualizer_style(SCREENSAVER_VIZ_STYLE_TAPE_DECK);
+	assert(screensaver_visualizer_style() == SCREENSAVER_VIZ_STYLE_TAPE_DECK);
+	state.progress_total_secs = 100; state.progress_current_secs = 25;
+	pump(100);
+	lv_obj_t *deck = lv_obj_get_child(spectrum, -1);
+	assert(deck && !lv_obj_is_hidden(deck));
+	lv_obj_update_layout(saver_obj());
+	assert(lv_obj_get_width(deck) == screen_w);
+	assert(lv_obj_get_height(deck) == screen_h - strip_h);
+	// Both parts of the title are centered as a single group in the label.
+	lv_obj_t *title_field = lv_obj_get_child(deck, 2);
+	lv_obj_t *side_text = lv_obj_get_child(deck, 3);
+	lv_obj_t *name_text = lv_obj_get_child(deck, 4);
+	int field_mid_x = 2 * lv_obj_get_x(title_field) + lv_obj_get_width(title_field);
+	int text_mid_x = lv_obj_get_x(side_text) + lv_obj_get_x(name_text) + lv_obj_get_width(name_text);
+	assert(abs(field_mid_x - text_mid_x) <= 2);
+	assert(abs(2 * lv_obj_get_y(side_text) + lv_obj_get_height(side_text) -
+	           (2 * lv_obj_get_y(title_field) + lv_obj_get_height(title_field))) <= 2);
+	assert(lv_obj_get_x(side_text) >= lv_obj_get_x(title_field));
+	assert(lv_obj_get_x(name_text) + lv_obj_get_width(name_text) <=
+	       lv_obj_get_x(title_field) + lv_obj_get_width(title_field));
+	// Tape area follows progress, and all eight EQ bars fit below the shell.
+	lv_obj_t *aperture = lv_obj_get_child(deck, 5);
+	lv_obj_t *supply = lv_obj_get_child(aperture, 0);
+	lv_obj_t *takeup = lv_obj_get_child(aperture, 1);
+	assert(lv_obj_get_width(supply) > lv_obj_get_width(takeup));
+	// The inner dark wells and rings must have the same center in both hubs;
+	// an LVGL border insets child coordinates by one pixel on each axis.
+	for (int i = 0; i < 2; i++) {
+		lv_obj_t *hub = lv_obj_get_child(deck, i ? 13 : 6);
+		lv_obj_t *well = lv_obj_get_child(hub, 0);
+		lv_area_t outer, inner;
+		lv_obj_get_coords(hub, &outer); lv_obj_get_coords(well, &inner);
+		assert(outer.x1 + outer.x2 == inner.x1 + inner.x2);
+		assert(outer.y1 + outer.y2 == inner.y1 + inner.y2);
+	}
+	// The reel keeps rotating; the new plate has two holes and a screw.
+	lv_obj_t *spoke = lv_obj_get_child(deck, 7);
+	lv_obj_t *plate = lv_obj_get_child(deck, 20);
+	assert(lv_obj_get_child_count(plate) == 3);
+	int spoke_x = lv_obj_get_x(spoke), spoke_y = lv_obj_get_y(spoke);
+	int spoke_angle = lv_obj_get_style_transform_rotation(spoke, 0);
+	assert(lv_obj_get_width(spoke) < lv_obj_get_height(spoke));
+	// Each 50 ms frame advances by less than a full 32-step LUT slot,
+	// rather than pausing and jumping to the next discrete angle.
+	for (int frame = 0; frame < 4; frame++) {
+		int before = lv_obj_get_style_transform_rotation(spoke, 0);
+		pump(50);
+		int delta = (lv_obj_get_style_transform_rotation(spoke, 0) - before + 3600) % 3600;
+		assert(delta > 0 && delta < 112);
+	}
+	pump(200); lv_obj_update_layout(saver_obj());
+	assert(lv_obj_get_x(spoke) != spoke_x || lv_obj_get_y(spoke) != spoke_y);
+	assert(lv_obj_get_style_transform_rotation(spoke, 0) != spoke_angle);
+	state.progress_current_secs = 75;
+	pump(50); lv_obj_update_layout(saver_obj());
+	assert(lv_obj_get_width(supply) < lv_obj_get_width(takeup));
+	assert(lv_obj_get_child_count(deck) == 34); // details, but no transport buttons
+	for (int i = 0; i < 8; i++) {
+		lv_obj_t *bar = lv_obj_get_child(deck, 22 + i);
+		assert(lv_obj_get_width(bar) > 0 && lv_obj_get_height(bar) >= 2);
+		assert(lv_obj_get_y(bar) >= 0 && lv_obj_get_y(bar) + lv_obj_get_height(bar) <= lv_obj_get_height(deck));
+	}
+	// The tape stays behind the label; the shell stays neutral while the
+	// EQ follows accent changes without rebuilding the visualizer.
+	state.progress_current_secs = 0;
+	pump(50); lv_obj_update_layout(saver_obj());
+	lv_obj_t *label_field = lv_obj_get_child(deck, 2);
+	assert(lv_obj_get_y(aperture) >= lv_obj_get_y(label_field) + lv_obj_get_height(label_field));
+	assert(lv_obj_get_parent(supply) == aperture && lv_obj_get_parent(takeup) == aperture);
+	theme_set_accent(1);
+	assert(lv_color_eq(lv_obj_get_style_bg_color(lv_obj_get_child(deck, 0), 0), lv_color_hex(0x555b59)));
+	for (int i = 0; i < 8; i++)
+		assert(lv_color_eq(lv_obj_get_style_bg_color(lv_obj_get_child(deck, 22+i), 0), theme()->accent));
+	theme_set_accent(0);
+	assert(lv_color_eq(lv_obj_get_style_bg_color(lv_obj_get_child(deck, 0), 0), lv_color_hex(0x555b59)));
+	dump_snapshot("tape-deck");
+	state.status = AUDIO_STATUS_PAUSED;
+	pump(50);
+	assert(!lv_obj_is_hidden(idle_note));
+	state.status = AUDIO_STATUS_PLAYING;
+	pump(50);
 	// Leave iTunes selected for the sections below, as the filaments block did.
 	screensaver_set_visualizer_style(SCREENSAVER_VIZ_STYLE_FILAMENTS);
 	assert(lv_image_get_src(pulse) == NULL);
