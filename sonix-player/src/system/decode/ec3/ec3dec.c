@@ -21,6 +21,7 @@ struct ec3dec {
 	AVCodecContext avctx;
 	AVFrame frame;
 	int16_t *pcm;
+	int pcm_cap; // capacity in int16_t samples
 	int pcm_frames;
 	int channels;
 };
@@ -98,16 +99,29 @@ int ec3dec_decode(ec3dec_t *d, const uint8_t *data, int len,
 		drop_frame(d);
 		return -1;
 	}
-	int16_t *pcm = malloc((size_t)ch * n * sizeof(int16_t));
-	if (!pcm) {
-		drop_frame(d);
-		return -1;
+	int need = ch * n;
+	if (need > d->pcm_cap) {
+		int16_t *grown = realloc(d->pcm, (size_t)need * sizeof(int16_t));
+		if (!grown) {
+			drop_frame(d);
+			return -1;
+		}
+		d->pcm = grown;
+		d->pcm_cap = need;
 	}
-	for (int i = 0; i < n; i++)
-		for (int c = 0; c < ch; c++)
-			pcm[i * ch + c] = ((const int16_t *)d->frame.data[c])[i];
-	free(d->pcm);
-	d->pcm = pcm;
+	int16_t *pcm = d->pcm;
+	if (ch == 2) {
+		const int16_t *p0 = (const int16_t *)d->frame.data[0];
+		const int16_t *p1 = (const int16_t *)d->frame.data[1];
+		for (int i = 0; i < n; i++) {
+			pcm[i * 2] = p0[i];
+			pcm[i * 2 + 1] = p1[i];
+		}
+	} else {
+		for (int i = 0; i < n; i++)
+			for (int c = 0; c < ch; c++)
+				pcm[i * ch + c] = ((const int16_t *)d->frame.data[c])[i];
+	}
 	d->pcm_frames = n;
 	d->channels = ch;
 	*out = pcm;

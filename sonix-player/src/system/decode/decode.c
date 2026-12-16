@@ -3199,6 +3199,39 @@ static decoder_t *decoder_open_file(const char *filepath, decode_format_t format
 	return dec;
 }
 
+decode_format_t decoder_format(const decoder_t *dec) {
+	return dec ? dec->format : DECODE_FORMAT_UNKNOWN;
+}
+
+void decoder_disable_joc(decoder_t *dec) {
+#ifndef SONIX_NO_EC3
+	if (!dec) {
+		return;
+	}
+	switch (dec->format) {
+	case DECODE_FORMAT_EC3:
+		if (dec->impl.ec3 && !dec->impl.ec3->joc) {
+			dec->impl.ec3->joc_checked = true;
+		}
+		break;
+	case DECODE_FORMAT_EC3_MP4:
+		if (dec->impl.ec3m && !dec->impl.ec3m->joc) {
+			dec->impl.ec3m->joc_checked = true;
+		}
+		break;
+	case DECODE_FORMAT_EC3_STREAM:
+		if (dec->impl.ec3s && !dec->impl.ec3s->joc) {
+			dec->impl.ec3s->joc_checked = true;
+		}
+		break;
+	default:
+		break;
+	}
+#else
+	(void)dec;
+#endif
+}
+
 int decoder_channels(const decoder_t *dec) { return dec->channels; }
 
 int decoder_source_bits(const decoder_t *dec) {

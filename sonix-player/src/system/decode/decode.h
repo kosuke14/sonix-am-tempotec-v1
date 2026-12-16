@@ -67,6 +67,16 @@ decode_format_t decode_detect_format(const char *filepath);
 // Opens a decoder for the given file/format. Returns NULL on failure.
 decoder_t *decoder_open(const char *filepath, decode_format_t format);
 
+// Actual container/stream format settled on by decoder_open(). This can differ
+// from decode_detect_format(): an .m4a may be ALAC or E-AC-3, and an Apple
+// Music stream may resolve to ALAC or E-AC-3 once its init segment arrives.
+decode_format_t decoder_format(const decoder_t *dec);
+
+// For background callers (e.g. waveform generation) that only need a rough
+// loudness envelope: keep EC-3 streams on the base FFmpeg decoder instead of
+// spinning up a second OpenJOC session. Call before the first read.
+void decoder_disable_joc(decoder_t *dec);
+
 int decoder_channels(const decoder_t *dec);
 int decoder_source_bits(const decoder_t *dec); // 16 for mp3/ogg, the real depth for flac
 int decoder_sample_rate(const decoder_t *dec);
