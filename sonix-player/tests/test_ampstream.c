@@ -1,12 +1,13 @@
 // The Apple Music streaming source against local fakes: a canned HTTP daemon
-// for the playback dispatch and the HLS pieces, and a TCP decrypt peer that
-// speaks the WV2D framing back (plaintext = ciphertext ^ 0xff, which the test
-// knows to expect). What is under test is the whole producer pipeline -- the
-// queue's pseudo-paths, the playlist walk, the fMP4 slicing, the batching and
-// the ADTS re-emission -- without any Apple anything and beyond loopback only
-// in imagination.
+// for the HLS pieces, stubbed native token/license calls, and real native
+// AES-CBC sample decryption. What is under test is the whole producer pipeline
+// -- the queue's pseudo-paths, the playlist walk, the fMP4 slicing, the
+// batching and the ADTS re-emission -- without any Apple anything.
 #include "src/system/streaming/ampstream.h"
 #include "src/system/streaming/ampfp4.h"
+#include "src/system/streaming/ampfairplay.h"
+#include "src/system/streaming/ampkey.h"
+#include "src/system/streaming/ampnative.h"
 #include "src/system/core/config.h"
 #include "src/system/net/http.h"
 
@@ -273,25 +274,56 @@ static const char *g_variant = "#EXTM3U\n"
 							   "#EXTINF:3.0,\n"
 							   "seg2.mp4\n";
 
-static int g_http_port;
-
 // ---------------------------------------------------------------------------
 // the playback-dispatch stand-in
 // ---------------------------------------------------------------------------
 
-// The real amplocal_playback drives the guest daemon; the test cannot have
-// one. This strong definition overrides the weak one in amplocal.c and asks
-// the mock HTTP server the same question the wrapper client used to.
-bool amplocal_playback(const char *adam_id, char **body, size_t *body_len, char *error,
-					   size_t error_size) {
-	char url[128];
-	snprintf(url, sizeof(url), "http://127.0.0.1:%d/playback?adam_id=%s", g_http_port, adam_id);
-	http_req_t req = {.method = "GET", .no_https_downgrade = true};
-	int status = 0;
-	if (!http_request(url, &req, body, body_len, 1024 * 1024, 10, &status) || status != 200) {
-		snprintf(error, error_size, "amp_playback_failed");
-		return false;
+// The native session + playback/license stand-ins: the local HTTP daemon
+// serves the playlists/segments, and the key fetch hands back a fixed test key.
+static int g_http_port;
+static ampfairplay_key_t g_test_key;
+
+typedef struct {
+	char uri[128];
+	char adam[32];
+} key_call_t;
+static key_call_t g_key_calls_log[8];
+static int g_key_call_count;
+
+bool ampnative_me(ampnative_me_t *out, char *error, size_t error_size) {
+	(void)error;
+	(void)error_size;
+	memset(out, 0, sizeof(*out));
+	snprintf(out->dev_token, sizeof(out->dev_token), "dev");
+	snprintf(out->music_user_token, sizeof(out->music_user_token), "mus");
+	out->authenticated = true;
+	return true;
+}
+
+int ampapi_playback(const char *dev_token, const char *music_user_token, const char *adam_id,
+					char *playlist_url, size_t playlist_size, char *key_server,
+					size_t key_server_size, char *error, size_t error_size) {
+	(void)dev_token;
+	(void)music_user_token;
+	(void)adam_id;
+	(void)key_server;
+	(void)key_server_size;
+	(void)error;
+	(void)error_size;
+	snprintf(playlist_url, playlist_size, "http://127.0.0.1:%d/master.m3u8", g_http_port);
+	return 0;
+}
+
+bool ampkey_fetch(const char *adam_id, const char *key_uri, ampfairplay_key_t *out, char *error,
+				  size_t error_size) {
+	(void)error;
+	(void)error_size;
+	if (g_key_call_count < (int)(sizeof(g_key_calls_log) / sizeof(g_key_calls_log[0]))) {
+		key_call_t *log = &g_key_calls_log[g_key_call_count++];
+		snprintf(log->adam, sizeof(log->adam), "%s", adam_id);
+		snprintf(log->uri, sizeof(log->uri), "%s", key_uri);
 	}
+	*out = g_test_key;
 	return true;
 }
 
@@ -394,136 +426,6 @@ static void *http_serve(void *arg) {
 	return NULL;
 }
 
-// The WV2D peer: plaintext = ciphertext ^ 0xff, one batch at a time, each
-// batch's key URI and adam id remembered for the assertions below.
-typedef struct {
-	char uri[128];
-	char adam[32];
-	int count;
-} batch_log_t;
-static batch_log_t g_batches[8];
-static int g_batch_count;
-
-static void *decrypt_serve(void *arg) {
-	int lfd = (int)(intptr_t)arg;
-	int fd = accept(lfd, NULL, NULL);
-	if (fd < 0) {
-		return NULL;
-	}
-	for (;;) {
-		uint8_t head[16];
-		size_t got = 0;
-		while (got < sizeof(head)) {
-			ssize_t r = read(fd, head + got, sizeof(head) - got);
-			if (r <= 0) {
-				close(fd);
-				return NULL;
-			}
-			got += (size_t)r;
-		}
-		uint32_t magic = ((uint32_t)head[0] << 24) | ((uint32_t)head[1] << 16) |
-						 ((uint32_t)head[2] << 8) | head[3];
-		uint16_t kind = (uint16_t)((head[6] << 8) | head[7]);
-		uint32_t id = ((uint32_t)head[8] << 24) | ((uint32_t)head[9] << 16) |
-					  ((uint32_t)head[10] << 8) | head[11];
-		size_t plen = ((size_t)head[12] << 24) | ((size_t)head[13] << 16) |
-					  ((size_t)head[14] << 8) | head[15];
-		uint8_t *payload = malloc(plen ? plen : 1);
-		size_t have = 0;
-		while (have < plen) {
-			ssize_t r = read(fd, payload + have, plen - have);
-			if (r <= 0) {
-				free(payload);
-				close(fd);
-				return NULL;
-			}
-			have += (size_t)r;
-		}
-		if (magic != 0x57563244u) {
-			free(payload);
-			close(fd);
-			return NULL;
-		}
-		if (kind == 9) { // close
-			free(payload);
-			close(fd);
-			return NULL;
-		}
-		if (kind != 1) {
-			free(payload);
-			continue;
-		}
-		uint16_t adam_len = (uint16_t)((payload[0] << 8) | payload[1]);
-		uint16_t skd_len = (uint16_t)((payload[2] << 8) | payload[3]);
-		// The labels come first, before the sample table (the daemon's
-		// parse_batch order).
-		const uint8_t *labels = payload + 4;
-		const uint8_t *table = labels + (size_t)adam_len + (size_t)skd_len;
-		uint32_t count = ((uint32_t)table[0] << 24) | ((uint32_t)table[1] << 16) |
-						 ((uint32_t)table[2] << 8) | table[3];
-		table += 4;
-		const uint8_t *data = table + (size_t)count * 4;
-		if (g_batch_count < (int)(sizeof(g_batches) / sizeof(g_batches[0]))) {
-			batch_log_t *log = &g_batches[g_batch_count++];
-			snprintf(log->adam, sizeof(log->adam), "%.*s", adam_len, (const char *)labels);
-			snprintf(log->uri, sizeof(log->uri), "%.*s", skd_len,
-					 (const char *)labels + adam_len);
-			log->count = (int)count;
-		}
-		size_t rlen = 4 + (size_t)count * 4;
-		for (uint32_t i = 0; i < count; i++) {
-			size_t n = ((size_t)table[i * 4] << 24) | ((size_t)table[i * 4 + 1] << 16) |
-					   ((size_t)table[i * 4 + 2] << 8) | table[i * 4 + 3];
-			rlen += n;
-		}
-		uint8_t *reply = malloc(16 + rlen);
-		size_t at = 16;
-		memcpy(reply, "WV2D", 4);
-		reply[4] = 0;
-		reply[5] = 1;
-		reply[6] = 0;
-		reply[7] = 2; // ok
-		reply[8] = (uint8_t)(id >> 24);
-		reply[9] = (uint8_t)(id >> 16);
-		reply[10] = (uint8_t)(id >> 8);
-		reply[11] = (uint8_t)id;
-		reply[12] = (uint8_t)(rlen >> 24);
-		reply[13] = (uint8_t)(rlen >> 16);
-		reply[14] = (uint8_t)(rlen >> 8);
-		reply[15] = (uint8_t)rlen;
-		reply[at++] = (uint8_t)(count >> 24);
-		reply[at++] = (uint8_t)(count >> 16);
-		reply[at++] = (uint8_t)(count >> 8);
-		reply[at++] = (uint8_t)count;
-		for (uint32_t i = 0; i < count; i++) {
-			size_t n = ((size_t)table[i * 4] << 24) | ((size_t)table[i * 4 + 1] << 16) |
-					   ((size_t)table[i * 4 + 2] << 8) | table[i * 4 + 3];
-			reply[at++] = (uint8_t)(n >> 24);
-			reply[at++] = (uint8_t)(n >> 16);
-			reply[at++] = (uint8_t)(n >> 8);
-			reply[at++] = (uint8_t)n;
-		}
-		for (uint32_t i = 0; i < count; i++) {
-			size_t n = ((size_t)table[i * 4] << 24) | ((size_t)table[i * 4 + 1] << 16) |
-					   ((size_t)table[i * 4 + 2] << 8) | table[i * 4 + 3];
-			for (size_t j = 0; j < n; j++) {
-				reply[at++] = (uint8_t)(data[j] ^ 0xff);
-			}
-			data += n;
-		}
-		size_t sent = 0;
-		while (sent < 16 + rlen) {
-			ssize_t w = write(fd, reply + sent, 16 + rlen - sent);
-			if (w <= 0) {
-				break;
-			}
-			sent += (size_t)w;
-		}
-		free(reply);
-		free(payload);
-	}
-}
-
 // ---------------------------------------------------------------------------
 // the tests
 // ---------------------------------------------------------------------------
@@ -555,6 +457,7 @@ int main(void) {
 	// ---- the fixtures and the fakes ----
 	build_init(&g_init);
 	uint8_t d0[20], c1[36], c2[36], c3[36], c4[36];
+	uint8_t e1[36], e2[36], e3[36], e4[36];
 	for (int i = 0; i < 20; i++) {
 		d0[i] = (uint8_t)(0xa0 + i);
 	}
@@ -564,8 +467,20 @@ int main(void) {
 		c3[i] = (uint8_t)(0xd0 + i);
 		c4[i] = (uint8_t)(0xe0 + i);
 	}
-	build_segment(&g_seg1, d0, c1, c2);
-	build_segment(&g_seg2, NULL, c3, c4);
+	for (int i = 0; i < 16; i++) {
+		g_test_key.key[i] = (uint8_t)(0x10 + i);
+		g_test_key.iv[i] = (uint8_t)(0x40 + i);
+	}
+	memcpy(e1, c1, 36);
+	memcpy(e2, c2, 36);
+	memcpy(e3, c3, 36);
+	memcpy(e4, c4, 36);
+	ampfairplay_encrypt_sample(&g_test_key, e1 + 4, 32);
+	ampfairplay_encrypt_sample(&g_test_key, e2 + 4, 32);
+	ampfairplay_encrypt_sample(&g_test_key, e3 + 4, 32);
+	ampfairplay_encrypt_sample(&g_test_key, e4 + 4, 32);
+	build_segment(&g_seg1, d0, e1, e2);
+	build_segment(&g_seg2, NULL, e3, e4);
 	assert(g_init.len < sizeof(g_init.buf));
 	assert(g_seg1.len < sizeof(g_seg1.buf));
 
@@ -576,15 +491,7 @@ int main(void) {
 	pthread_t http_thread;
 	pthread_create(&http_thread, NULL, http_serve, (void *)(intptr_t)http_fd);
 
-	int dec_port = 0;
-	int dec_fd = listen_port(&dec_port);
-	assert(dec_fd >= 0);
-	pthread_t dec_thread;
-	pthread_create(&dec_thread, NULL, decrypt_serve, (void *)(intptr_t)dec_fd);
-
 	// ---- the configuration the source reads at open ----
-	config_set_int("applemusic", "translate", 1);
-	config_set_int("applemusic", "decrypt_port", dec_port);
 	config_set("applemusic", "storefront", "jp");
 
 	// ---- the queue management ----
@@ -656,17 +563,11 @@ int main(void) {
 		} else if (frames == 1 || frames == 3) {
 			const uint8_t *c = frames == 1 ? c1 : c3;
 			assert(plen == 36);
-			assert(memcmp(payload, c, 4) == 0);
-			for (int i = 4; i < 36; i++) {
-				assert(payload[i] == (uint8_t)(c[i] ^ 0xff));
-			}
+			assert(memcmp(payload, c, 36) == 0);
 		} else if (frames == 2 || frames == 4) {
 			const uint8_t *c = frames == 2 ? c2 : c4;
 			assert(plen == 36);
-			assert(memcmp(payload, c, 4) == 0);
-			for (int i = 4; i < 36; i++) {
-				assert(payload[i] == (uint8_t)(c[i] ^ 0xff));
-			}
+			assert(memcmp(payload, c, 36) == 0);
 		} else {
 			assert(0); // more frames than the segments hold
 		}
@@ -681,12 +582,12 @@ int main(void) {
 	assert(all[2] == (unsigned char)((1 << 6) | (4 << 2))); // profile 1, rate index 4
 	assert((all[3] >> 6) == 2);								// channel configuration
 
-	// Two batches went out, one per key URI, both for this adam id.
-	assert(g_batch_count == 2);
-	assert(strcmp(g_batches[0].uri, "skd://itunes.apple.com/k1") == 0);
-	assert(strcmp(g_batches[1].uri, "skd://itunes.apple.com/k2") == 0);
-	assert(strcmp(g_batches[0].adam, "4401234567") == 0);
-	assert(g_batches[0].count == 2 && g_batches[1].count == 2);
+	// Two key fetches, one per key URI, both for this adam id.
+	assert(g_key_call_count == 2);
+	assert(strcmp(g_key_calls_log[0].uri, "skd://itunes.apple.com/k1") == 0);
+	assert(strcmp(g_key_calls_log[1].uri, "skd://itunes.apple.com/k2") == 0);
+	assert(strcmp(g_key_calls_log[0].adam, "4401234567") == 0);
+	assert(strcmp(g_key_calls_log[1].adam, "4401234567") == 0);
 
 	ampstream_release(bridge);
 
@@ -704,9 +605,6 @@ int main(void) {
 	shutdown(http_fd, SHUT_RDWR);
 	close(http_fd);
 	pthread_join(http_thread, NULL);
-	shutdown(dec_fd, SHUT_RDWR);
-	close(dec_fd);
-	pthread_join(dec_thread, NULL);
 	printf("ampstream tests passed\n");
 	return 0;
 }

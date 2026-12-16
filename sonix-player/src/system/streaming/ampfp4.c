@@ -326,7 +326,7 @@ bool ampfp4_parse_init(const uint8_t *data, size_t len, ampfp4_init_t *out, char
 					// tenc payload: version/flags, reserved (1), then for
 					// version 1 the 1:9 pattern (1) before isEncrypted (1)
 					// and the IV size (1). Version 0 drops the pattern byte;
-					// the key id is not needed, the wrapper keys by URI.
+					// the key id is not needed, the key cache is by URI.
 					int version = tp[0];
 					int iv_pos = version ? 7 : 6;
 					if (version > 0) {
@@ -759,7 +759,7 @@ void ampfp4_free_fragment(ampfp4_fragment_t *frag) {
 }
 
 // ---------------------------------------------------------------------------
-// the wrapper's view of a sample
+// the decrypt batch's view of a sample
 // ---------------------------------------------------------------------------
 
 bool ampfp4_cbcs_split(const ampfp4_sample_t *s, ampfp4_cbcs_t *out) {

@@ -1,62 +1,113 @@
 # Apple Music on the TempoTec V1
 
-Native Apple Music streaming with FairPlay decryption running **on the device itself**. A normal Apple ID signs in from the player's own settings page -- Apple ID, password, and the six-digit two-factor code typed on the V1's keyboard. No app-specific password, no third-party anisette server, no PC in the loop: the sign-in, the catalog, the playback dispatch, the FairPlay key exchange and the sample decryption all happen on the V1.
+Native Apple Music streaming with FairPlay decryption running **on the device
+itself**, entirely in C. A normal Apple ID signs in from the player's own
+settings page — Apple ID, password, and the six-digit two-factor code typed on
+the V1's keyboard. No app-specific password, no PC, no qemu guest tree, no
+`ampdaemon`: the sign-in, the catalog, the playback dispatch, the FairPlay SPC
+exchange, the content-key unwrap and the sample decryption all run inside the
+player.
 
 ## Requirements
 
-- An **Apple Music subscription** (the catalog browse and the thirty-second previews work without one; full tracks decrypt subscriber streams only).
+- An **Apple Music subscription** (catalog browse and the thirty-second
+  previews work without one; full tracks decrypt subscriber streams only).
 - Wi-Fi on the V1.
-- The card's playback engine (see [The guest environment](#the-guest-environment)) -- downloaded by the player itself the first time.
+- Reachable anisette machine data. The player provisions it through the
+  built-in anisette service (with automatic fallbacks); `[applemusic]
+  anisette_url` overrides the server.
 
 ## Setup
 
 1. Enable **Apple Music** under **Settings → Plugins** if it is not already on.
-2. Open **Streaming → Apple Music → Wrapper settings** and sign in with your **Apple ID**. When Apple shows the two-factor prompt, type the code from your other device and send it.
-3. The account row shows whose session is live; **Sign out** ends it and clears the remembered credentials if **Remember password** was on.
+2. Open **Streaming → Apple Music → Apple Music settings** and sign in with
+   your **Apple ID**. When Apple asks for the second factor, type the code from
+   your other device and send it.
+3. The account row shows whose session is live; **Sign out** ends it and clears
+   the remembered credentials if **Remember password** was on.
 
-The sign-in runs on the V1 itself: GrandSlam (Apple's SRP authentication) with the anisette machine data the device provisions from its own ADI. The password lives in memory only while the flow runs, unless **Remember password** is on -- then it is written `0600` to a private device-local file, never to the card.
+The sign-in runs on the V1 itself: GrandSlam (Apple's SRP authentication) with
+the anisette machine data, plus the native Store session
+(`auth.itunes.apple.com/auth/v1/native/fast/`) that produces the cookies the
+FairPlay `/music/fps` endpoint requires. The password lives in memory only
+while the flow runs, unless **Remember password** is on — then it is written
+`0600` to a private device-local file, never to the card. The session state
+lives under `.local/amp-account/session.txt`.
 
-## The guest environment
+## Playback pipeline
 
-Apple ships FairPlay only as Android libraries the MIPS player cannot run directly, so the card carries a small engine: Apple's Android libraries under `qemu` in a `.ampguest` tree on the microSD. The player manages it end to end -- with no tree on the card, the **Guest environment** row on the Apple Music settings page:
+- **Dispatch** — the native WebPlayback call supplies the legacy assets and
+  the MusicKit catalog call supplies `extendedAssetUrls.enhancedHls`, which is
+  where the ALAC and Atmos renditions live.
+- **HLS walk** — the player selects the rendition, fetches the `EXT-X-MAP`
+  init segment and slices each media segment's fMP4 samples itself.
+- **FairPlay** — `ampfairplay.c` builds a production SPC v2 request (RSA-OAEP
+  to Apple's FPS leaf key, the client `D(R2)` derivation, TLLV layout and
+  extended device auth block), posts it to `/music/fps` with the Store session
+  or to WebPlayback for `afs_...` keys, unwraps the CKC to AES-128-CBC key/IV
+  and decrypts each protected sample natively. No persistent-key blob and no
+  external decrypt peer.
+- **Output** — decrypted AAC is emitted as ADTS, ALAC as length-prefixed access
+  units, and E-AC-3 as length-prefixed syncframes, into the same RAM rings the
+  other streaming services use. The Lossless / Hi-Res badge reads what actually
+  plays.
 
-1. downloads the archive (~90 MB) over the player's own Wi-Fi, with the progress on the row;
-2. checks the sha256;
-3. unpacks it beside the old tree (the account's `data/` -- the ADI provisioning and the cached session -- moves aside for the swap and returns after, so an update never costs a sign-in);
-4. installs the engine your firmware ships, upgrading the tree's copy whenever they differ.
-
-The tree keeps a `data/` folder: the ADI machine provisioning and the cached session. Delete it and the next sign-in re-provisions from scratch.
+The player does not register a playback lease or report listening history to
+Apple; those official-client calls are omitted, so a play does not pause
+another signed-in device and does not appear in the account's play history.
 
 ## Browsing and playback
 
-- **Search** -- the Apple catalog (songs, albums, artists, playlists) and your own library (playlists, albums, artists, songs) once signed in. The storefront follows the player's language (Japanese → `jp`, English → `us`, and so on for all eleven); there is nothing to type.
-- **Full tracks** stream through the playback dispatch and the FairPlay lease; without the card's engine, tracks play the thirty-second previews.
-- **Album downloads** -- the album page can download its tracks one at a time; each lands as a plain, seekable `.m4a` under `Music/Apple Music/<artist>/<album>/` with a `.tags` sidecar and artwork, so the library scan finds an ordinary track with an ordinary title and sleeve.
-- **Keep on card** -- the track menu's download for the track playing now. Downloaded tracks are ordinary files: they play offline, they seek, they appear in the library like anything else on the card, and **Delete track** removes them.
-- **Lyrics** -- synced and unsynced words from LRCLIB on the lyrics overlay, looked up from the stream's own metadata.
+- **Search** — the Apple catalog (songs, albums, artists, playlists) and your
+  own library (playlists, albums, artists, songs) once signed in. The storefront
+  follows the player's language (Japanese → `jp`, English → `us`, and so on for
+  all eleven), with `[applemusic] storefront` as an override.
+- **Previews** — signed out, the token-free iTunes catalog answers searches
+  and plays thirty-second previews.
+- **Album downloads** — the album page can download its tracks one at a time;
+  each lands as a plain, seekable `.m4a` under
+  `Music/Apple Music/<artist>/<album>/` with a `.tags` sidecar and artwork, so
+  the library scan finds an ordinary track with an ordinary title and sleeve.
+- **Keep on card** — the track menu's download for the track playing now.
+  Downloaded tracks are ordinary files: they play offline, they seek, they
+  appear in the library like anything else on the card, and **Delete track**
+  removes them.
+- **Lyrics** — synced and unsynced words come from Apple Music's own catalog
+  endpoint as TTML, rendered on the lyrics overlay. Apple Music tracks do not
+  query LRCLIB.
 
-## Sound quality
+## Sound quality and Dolby Atmos
 
-Three renditions under the quality pills on the settings page:
+Four renditions under the quality pills:
 
 | Pill | Stream |
 |---|---|
 | **AAC 256 kbps** | the catalog's default AAC rendition |
 | **HE-AAC 64 kbps** | the data-saver rendition |
-| **Lossless (ALAC)** | the catalog's ALAC rendition, **up to 24-bit/192 kHz Hi-Res** |
+| **Lossless (ALAC)** | the catalog's ALAC rendition, up to 24-bit/48 kHz |
+| **Hi-Res Lossless** | ALAC above that, up to 24-bit/96 kHz on this device |
 
-Lossless picks the ALAC rendition and falls back AAC-ward when a track has none. Hi-Res Lossless reaches the catalog's 24-bit/192 kHz masters. When the card is momentarily too full for a 192 kHz slice (a few seconds of it weighs ~12 MB), the pick settles for the 24-bit/96 kHz rendition under it rather than pressure the rest of the system. Every lossless stream (Apple's or a local FLAC) earns the now-playing badge -- **LOSSLESS**, rising to **HI-RES** above 16 bit or 48 kHz and on DSD.
+Lossless picks ALAC and falls back AAC-ward when a track has none. A 24-bit/192
+kHz rendition steps down to 24-bit/96 kHz because the larger slices do not fit
+the device's RAM budget.
 
-## The playback lease and listening history
-
-The official clients register every playback with the store -- the playback lease, `leaseStart` from the URL bag, with **interrupts other devices** set. The player does the same when a track starts streaming: that is the store-side registration that makes the same-account conflict pause a phone elsewhere, and it is released when the stream closes (and at shutdown, before the engine can die, so no other device is locked out).
-
-**Send listening history to Apple** (on by default) controls whether a finished play is reported to Apple's play-activity feed, the way the official clients report plays so the song joins the account's listening history. Turn it off to keep plays private.
+**Dolby Atmos** is a separate toggle in Apple Music settings, not a quality
+pill. When on and the track has an Atmos rendition (E-AC-3 with JOC), playback
+prefers it — even when the selected quality is Lossless/ALAC. When off, the
+selected quality plays even on tracks that have Atmos. The E-AC-3 5.1/7.1 bed
+is folded to stereo, JOC objects are rendered by the bundled OpenJOC decoder,
+and the result runs through the Spatial Audio DSP plugin like every other codec.
+E-AC-3 playback works from Apple's HLS stream and from M4A/MP4 containers
+(including kept/downloaded files).
 
 ## Notes and limits
 
-- Streamed tracks do not seek -- the ring has no index. **Keep on card** files are ordinary m4a files and seek normally.
-- Dolby Atmos is not offered.
-- The engine shares the device's RAM; when a 24/192 slice does not fit beside it at the moment, the pick steps down to 24/96 rather than pressure the rest of the system.
-- The playback engine runs Android libraries under qemu at TCG speed: the first seconds of a cold start (engine boot, sign-in harvest, dispatch) take longer than a Wi-Fi round trip, and `streambridge` holds the stream's window open while that happens.
-- The catalog's storefront steers what the search answers; the account's own country must match for the library tabs to fill.
+- Streamed tracks do not seek — the ring has no index. **Keep on card** files
+  are ordinary m4a files and seek normally.
+- The catalog's storefront steers what the search answers; the account's own
+  country must match for the library tabs to fill.
+- OpenJOC renders the 5.1.4 speaker layout to stereo with the Spatial Audio
+  filter; the optional HRTF binaural assets are not bundled.
+- Network playback depends on Apple's endpoints and on reachable anisette
+  provisioning; a Store session can be invalidated server-side, in which case
+  sign out and sign in again.

@@ -5480,3 +5480,19 @@ already known to run, not from a fresh host-to-ear measurement. Please confirm
 on a V1 that Low latency now plays without freezing at 48 kHz and a higher rate,
 and report the audible delay versus the standard profile so the floor can be
 tightened further if the hardware allows it.
+
+## Apple Music native C port (no guest tree)
+
+The earlier Apple Music route — a wrapper daemon or an on-card qemu guest tree carrying Apple's Android FairPlay libraries — has been removed. The player now implements the complete path natively in C:
+
+- **`ampfairplay.c` / `ampfairplay.h`** — production SPC v2 construction (TLLV layout, extended device auth block, RSA-2048 OAEP-SHA256 to Apple's FPS leaf key, the client `D(R2)` derivation), CKC unwrap directly to the AES-128-CBC content key/IV, and sample decryption. No persistent-key blob and no ASK/DASk extraction path.
+- **`ampnative.c` / `ampnative.h`** — GrandSlam SRP sign-in with anisette provisioning, native Store login at `auth.itunes.apple.com/auth/v1/native/fast/` (including its two-factor attempt), session persistence, media-user/developer token minting, WebPlayback license fetch for `afs_...` keys, and `/music/fps` license fetch with the Store session cookies.
+- **`ampkey.c` / `ampkey.h`** — SPC → license → CKC unwrap → key/IV helper with per-track caching in `ampstream.c`/`ampkeep.c`.
+- **`ampstream.c` / `ampkeep.c`** — native streaming and download producers: dispatch through `ampapi_playback`, enhanced-HLS walk, fMP4 slicing, native sample decryption, and output framing for AAC/ALAC/E-AC-3; the TCP decrypt door, guest daemon spawn and lease/report calls are gone.
+- **`ampapi.c`** — playback dispatch prefers the MusicKit `extendedAssetUrls.enhancedHls` master (where ALAC/Atmos renditions live) and keeps legacy `:cbcp` assets as a fallback.
+- **`amppage.c`** — native sign-in/2FA/sign-out and session state; the guest setup row and guest-only settings are removed; signed-in song rows queue full native playback and signed-out rows play token-free previews; Dolby Atmos remains a separate toggle.
+- **Removed** — `ampguest.c`, `amplocal.c`, `ampwrapper.c`, `fairplay_native.c`, `fp_rinha*`, the old tests and generator tools, and the bundled `ampdaemon-auth` asset. Guest-specific translation keys were removed from all eleven language files.
+- **Lyrics** come from Apple Music's catalog TTML endpoint; LRCLIB is not used for Apple Music.
+- **Tests** — `test_ampfairplay` covers D-function vectors, CKC unwrap parity and SPC shape; the updated amp suites cover native dispatch, HLS/ALAC/EC-3 selection, UI and download paths. The manual `hostplay.mk` harness runs the native pipeline against a real signed-in session.
+
+Lease and listening-history report calls are safely omitted: the player does not claim a store-side playback lease or post play activity to Apple.

@@ -11,7 +11,7 @@
 // The Apple Music streaming source: the Apple twin of subsonicstream. Tracks
 // are named by pseudo-paths -- "amp://<generation>/<index>.aac" -- that name
 // slots, not URLs, so the audio side never does I/O by accident; the producer
-// behind the bridge fetches the track's HLS, decrypts it through wrapper-v2
+// behind the bridge fetches the track's HLS, decrypts it natively
 // and re-emits plain ADTS AAC into the ring, where the existing ADTS decoder
 // plays it. No spool file, a bounded ring, nothing on the card.
 
@@ -29,7 +29,7 @@ bool ampstream_queue(const ampapi_song_t *tracks, int count, int start, char pat
 
 // The device_state prepare callback: pins the playing track's slot. Always
 // true: the decoder is allowed to wait for LOCAL bytes at open, and failure
-// surfaces through the lease or the GUI error timer, not here.
+// surfaces through the stream error state or the GUI error timer, not here.
 bool ampstream_prepare(char *path, size_t path_size);
 // The 90%-progress prefetch, from the GUI tick.
 void ampstream_prefetch(const char *path);

@@ -5,9 +5,8 @@
 #include <stddef.h>
 
 // The Apple Music catalog, reached directly (https://amp-api.music.apple.com)
-// with the tokens the guest daemon's account snapshot carries. Search and
-// metadata only -- the audio comes through the on-device guest daemons, and
-// nothing here can play anything.
+// with the native account tokens minted by ampnative.c. Search, metadata and
+// playback dispatch; the audio is fetched and decrypted natively by ampstream.
 
 typedef struct {
 	char id[32];	   // the Adam ID every playback call is keyed by
@@ -16,7 +15,7 @@ typedef struct {
 	char artist[256];
 	char album[256];
 	char artwork[512]; // a JPEG/PNG URL template; {w}x{h} in the middle
-	char preview[512]; // a DRM-free preview m4a; the guest catalog only, empty elsewhere
+	char preview[512]; // a DRM-free preview m4a; the token-free catalog only, empty elsewhere
 	int duration_ms;
 } ampapi_song_t;
 
@@ -45,7 +44,7 @@ typedef enum {
 const char *ampapi_default_storefront(void);
 
 // Searches the catalog for songs. `token` is the developer (JWT) token,
-// `music_user_token` the per-account one, both from amplocal_me(). Results go to
+// `music_user_token` the per-account one, both from ampnative_me(). Results go to
 // `out` (at most `max`); the count is returned, -1 on transport failure and
 // -2 on an API error body. `error` carries the message either way. A NULL or
 // empty `storefront` falls back to ampapi_default_storefront().

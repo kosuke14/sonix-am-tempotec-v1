@@ -20,10 +20,10 @@
 #include "src/system/playback/device_state.h"
 #include "src/system/playback/playlist.h"
 #include "src/system/streaming/ampapi.h"
-#include "src/system/streaming/ampguest.h"
 #include "src/system/streaming/ampitunes.h"
+#include "src/system/streaming/ampnative.h"
 #include "src/system/streaming/ampstream.h"
-#include "src/system/streaming/amplocal.h"
+#include "src/system/streaming/anisette.h"
 #include "src/system/streaming/streamturn.h"
 #include "src/system/net/http.h"
 
@@ -43,9 +43,6 @@ static lv_obj_t *settings_screen, *edit_screen, *list_screen, *login_screen;
 static lv_obj_t *list_container, *list_title;
 static lv_obj_t *account_value;
 static lv_obj_t *login_row, *signout_row, *test_row, *account_row;
-static lv_obj_t *guest_row, *guest_value, *note_guest;
-static lv_obj_t *report_card, *report_switch;
-static lv_obj_t *singlestep_card, *singlestep_switch;
 static lv_obj_t *quality_card, *note_quality, *note_2fa, *note_settings;
 static lv_obj_t *quality_pill[4], *quality_pills_parent;
 static lv_obj_t *atmos_card, *atmos_switch, *note_atmos;
@@ -123,7 +120,7 @@ typedef struct {
 	job_t job;
 	ampapi_song_t *songs;
 	int count;
-	bool signed_in;   // the daemon's session state, read with every job
+	bool signed_in;   // native session state, read with every job
 	char apple_id[128];
 	char file[768];   // the preview a JOB_PREVIEW put on the card
 	char error[192];
@@ -189,34 +186,34 @@ static void *worker_main(void *arg) {
 		if (result) {
 			result->job = job;
 			if (job.kind == JOB_LOGIN) {
-				// The daemon's own GrandSlam flow is the sign-in: the 3.6.0
-				// runtime on the card provisions its anisette machine data
-				// from its own ADI -- no external server, and every field
-				// the user types is wiped the moment this returns.
 				char password[128];
 				snprintf(password, sizeof(password), "%s", job.password);
-				amplocal_login_result_t r =
-					amplocal_signin(job.username, password, result->error,
-									sizeof(result->error));
-				result->count =
-					r == AMPLOCAL_LOGIN_OK ? 0 : r == AMPLOCAL_LOGIN_2FA ? 1 : -1;
+				ampnative_result_t r = ampnative_signin(job.username, password,
+														result->error, sizeof(result->error));
+				result->count = r == AMPNATIVE_OK ? 0 : r == AMPNATIVE_2FA ? 1 : -1;
 				memset(password, 0, sizeof(password));
 			} else if (job.kind == JOB_2FA) {
-				// The daemon's flow is waiting for the second factor: feed
-				// it the code and the flow finishes on its own.
+				char user[128], pass[128];
+				snprintf(user, sizeof(user), "%s", pending_user);
+				snprintf(pass, sizeof(pass), "%s", pending_pass);
 				memset(pending_user, 0, sizeof(pending_user));
 				memset(pending_pass, 0, sizeof(pending_pass));
-				result->count = amplocal_2fa(job.code, result->error,
-											 sizeof(result->error)) == AMPLOCAL_LOGIN_OK
-									? 0
-									: -1;
+				ampnative_result_t r = ampnative_2fa(user, pass, job.code, result->error,
+													 sizeof(result->error));
+				result->count = r == AMPNATIVE_OK ? 0 : -1;
+				memset(user, 0, sizeof(user));
+				memset(pass, 0, sizeof(pass));
 				memset(job.code, 0, sizeof(job.code));
 			} else if (job.kind == JOB_LOGOUT) {
-				result->count = amplocal_logout(result->error, sizeof(result->error)) ? 0 : -1;
+				ampnative_logout();
+				result->error[0] = '\0';
+				result->count = 0;
+				memset(pending_user, 0, sizeof(pending_user));
+				memset(pending_pass, 0, sizeof(pending_pass));
 		} else if (job.kind == JOB_PREVIEW) {
-			// The guest catalog: the row's thirty-second preview, fetched
-			// to the card and then handed to the queue like any local
-			// file. One track per tap -- the whole page would mean
+			// The token-free catalog's row: its thirty-second preview,
+			// fetched to the card and then handed to the queue like any
+			// local file. One track per tap -- the whole page would mean
 			// downloading twenty files to hear one.
 			if (ampitunes_fetch(&job.song, result->error, sizeof(result->error)) &&
 				ampitunes_ready(&job.song, result->file, sizeof(result->file))) {
@@ -228,12 +225,12 @@ static void *worker_main(void *arg) {
 				}
 			}
 		} else {
-			amplocal_me_t me;
-			// The tokens are the daemon's: its OpMe answers from the account
-			// session the card carries, and the media API rotates them. Not
-			// signed in is the missing session, and the search still answers
-			// from the token-free catalog.
-			bool have_me = amplocal_me(&me, result->error, sizeof(result->error));
+			ampnative_me_t me;
+			// The tokens are minted natively from the card's session cookies:
+			// the media API rotates them. Not signed in is the missing
+			// session, and the search still answers from the token-free
+			// catalog.
+			bool have_me = ampnative_me(&me, result->error, sizeof(result->error));
 if (job.kind == JOB_SEARCH) {
 				char storefront[32];
 				snprintf(storefront, sizeof(storefront), "%.20s",
@@ -334,12 +331,20 @@ if (job.kind == JOB_SEARCH) {
 		}
 		// A sign-in hop changes the session behind the flow, so the
 		// account row is refreshed from a fresh snapshot inside the job.
-			if (job.kind == JOB_LOGIN || job.kind == JOB_2FA || job.kind == JOB_LOGOUT) {
+			if (job.kind == JOB_LOGIN || job.kind == JOB_2FA) {
 				if (result->count >= 0) {
-					result->signed_in = false;
+					result->signed_in = true;
 					snprintf(result->apple_id, sizeof(result->apple_id), "%s",
 							 config_get("applemusic", "last_apple_id", ""));
 				}
+			} else if (job.kind == JOB_LOGOUT) {
+				if (result->count >= 0) {
+					result->signed_in = false;
+					result->apple_id[0] = '\0';
+				}
+			} else if (result->signed_in) {
+				snprintf(result->apple_id, sizeof(result->apple_id), "%s",
+						 config_get("applemusic", "last_apple_id", ""));
 			}
 			if (result->count < 0 && !result->error[0]) {
 				snprintf(result->error, sizeof(result->error), "ampapi_failed");
@@ -415,8 +420,8 @@ static void page_left_cb(lv_event_t *e) {
 }
 
 // ---------------------------------------------------------------------------
-// the settings draft: the guest config is saved; the credentials are only
-// when the Remember-password switch says so, in a private file of their own
+// the settings draft: the native config is saved; the credentials are only
+// kept when the Remember-password switch says so, in a private file of their own
 // ---------------------------------------------------------------------------
 
 static char draft_user[128], draft_pass[128]; // the login screen's fields
@@ -555,71 +560,19 @@ static void draft_load(void) {
 	}
 }
 
-// The row's value label mirrors the fetch: percentage while it runs, the
-// ready note or the invitation otherwise.
-static void guest_refresh(void) {
-	if (!guest_value) {
-		return;
-	}
-	if (ampguest_busy()) {
-		lv_label_set_text(guest_value, tr("amp_guest_busy"));
-		return;
-	}
-	lv_label_set_text(guest_value,
-					  tr(ampguest_present() ? "amp_guest_ready" : "amp_guest_missing"));
-}
-
-// The guest tree row: when the card has none, the tap opens a simple prompt
-// -- the transfer size and the card's storage as it stands -- and the
-// confirmed download runs unattended (the row reads Ready when it lands).
-static void guest_download_confirmed(void *user) {
-	(void)user;
-	if (ampguest_present() || ampguest_busy()) {
-		return;
-	}
-	if (!ampguest_fetch_start()) {
-		toast_error("amp_guest_failed");
-	}
-	guest_refresh();
-}
-
-static void guest_download_cb(lv_event_t *e) {
-	(void)e;
-	if (ampguest_present() || ampguest_busy()) {
-		return;
-	}
-	struct statvfs vfs;
-	if (statvfs(storage_sd_root(), &vfs) != 0) {
-		toast_error("amp_guest_failed");
-		return;
-	}
-	double unit = vfs.f_frsize ? (double)vfs.f_frsize : (double)vfs.f_bsize;
-	double used_gb = ((double)(vfs.f_blocks - vfs.f_bfree) * unit) / (1024.0 * 1024.0 * 1024.0);
-	double free_gb = ((double)vfs.f_bavail * unit) / (1024.0 * 1024.0 * 1024.0);
-	char message[192];
-	snprintf(message, sizeof(message), "%s %s\n%s %.1f GB / %s %.1f GB",
-			 tr("amp_guest_transfer"), tr("amp_guest_size"),
-			 tr("amp_guest_card_used"), used_gb, tr("amp_guest_card_free"), free_gb);
-	confirm_show("amp_guest", message, "amp_guest_download", guest_download_confirmed, NULL);
-}
-
-// The page shows only what the state can use: before the guest tree exists,
-// nothing but the setup row (a sign-in form here would only fail at tap
-// time -- the auth daemon it needs lives in the tree); with the tree but no
-// session, the sign-in; signed in, the settings themselves. The rows are
-// all built once and the refresh decides who is on the page.
+// The page shows only what the state can use: signed out, the sign-in row;
+// signed in, the account and sign-out rows. The sound-quality and Atmos
+// settings stay visible in both states. The rows are all built once and the
+// refresh decides who is on the page.
 static void settings_refresh(void) {
 	bool signed_in = session_signed_in;
-	bool guest_ready = ampguest_present();
 	lv_obj_t *const login_only[] = {login_row, note_2fa};
-	lv_obj_t *const always[] = {quality_card,
-								test_row, note_settings,
-								note_quality, atmos_card, note_atmos, guest_row, note_guest,
-								report_card, singlestep_card};
+	lv_obj_t *const always[] = {quality_card, test_row, note_settings, note_quality, atmos_card,
+								note_atmos};
 	lv_obj_t *const signed_rows[] = {account_row, signout_row};
 	for (size_t i = 0; i < sizeof(login_only) / sizeof(*login_only); i++) {
 		if (login_only[i]) {
-			lv_obj_set_hidden(login_only[i], signed_in || !guest_ready);
+			lv_obj_set_hidden(login_only[i], signed_in);
 		}
 	}
 	for (size_t i = 0; i < sizeof(always) / sizeof(*always); i++) {
@@ -632,9 +585,8 @@ static void settings_refresh(void) {
 			lv_obj_set_hidden(signed_rows[i], !signed_in);
 		}
 	}
-	// The account row mirrors the session as the last job saw it, the
-	// native one included: a sign-in that ran without the daemon still
-	// shows here.
+	// The account row mirrors the session as the last job saw it, so a
+	// sign-in or refresh always shows the current state here.
 	if (session_signed_in && session_apple_id[0]) {
 		lv_label_set_text(account_value, session_apple_id);
 	} else {
@@ -657,20 +609,6 @@ static void settings_refresh(void) {
 			lv_obj_remove_state(atmos_switch, LV_STATE_CHECKED);
 		}
 	}
-	if (report_switch) {
-		if (config_get_int("applemusic", "report_playback", 1) != 0) {
-			lv_obj_add_state(report_switch, LV_STATE_CHECKED);
-		} else {
-			lv_obj_remove_state(report_switch, LV_STATE_CHECKED);
-		}
-	}
-	if (singlestep_switch) {
-		if (config_get_int("applemusic", "translate_singlestep", 0) == 1) {
-			lv_obj_add_state(singlestep_switch, LV_STATE_CHECKED);
-		} else {
-			lv_obj_remove_state(singlestep_switch, LV_STATE_CHECKED);
-		}
-	}
 	if (remember_switch) {
 		if (remember_checked) {
 			lv_obj_add_state(remember_switch, LV_STATE_CHECKED);
@@ -678,7 +616,6 @@ static void settings_refresh(void) {
 			lv_obj_remove_state(remember_switch, LV_STATE_CHECKED);
 		}
 	}
-	guest_refresh();
 }
 
 static void apply_state(result_t *result) {
@@ -782,20 +719,6 @@ static void atmos_cb(lv_event_t *e) {
 	config_save();
 }
 
-static void report_playback_cb(lv_event_t *e) {
-	bool on = lv_obj_has_state(lv_event_get_target_obj(e), LV_STATE_CHECKED);
-	config_set_int("applemusic", "report_playback", on ? 1 : 0);
-}
-
-// The X1600 workaround: the guest daemon segfaults at the same mark on this
-// SoC and boots everywhere else -- the generated-code icache is the suspect.
-// Single-step retires each translation before the next runs, which survives
-// the stale-cache window at the cost of a very slow guest.
-static void singlestep_cb(lv_event_t *e) {
-	bool on = lv_obj_has_state(lv_event_get_target_obj(e), LV_STATE_CHECKED);
-	config_set_int("applemusic", "translate_singlestep", on ? 1 : 0);
-}
-
 // ---------------------------------------------------------------------------
 // the settings page: connect saves the draft, the sign-in rows drive the flow
 // ---------------------------------------------------------------------------
@@ -806,15 +729,15 @@ static void test_cb(lv_event_t *e) {
 		return;
 	}
 	// The user asked: its answer may toast. The page-open refresh of the
-	// same kind stays silent -- a daemon that is down at page-open time
-	// must not greet the user with an error they did not ask for.
+	// same kind stays silent -- a network failure at page-open time must
+	// not greet the user with an error they did not ask for.
 	job_t job = {.kind = JOB_ME, .test = true};
 	submit(&job);
 }
 
 // The whole sign-in runs from this device: the Apple ID and password typed
-// here, the 2FA code Apple sends typed here, and the daemon only doing the
-// network legwork on behalf of this session.
+// here and the 2FA code Apple sends typed here, with the native GrandSlam
+// and Store session doing the network legwork for this session.
 // Sign-in happens on its own screen, the qobuz page's shape: two fields, the
 // password shown as dots from the first keystroke with an eye to reveal, and
 // the remember switch under them. The keyboard's ok starts the flow.
@@ -1243,8 +1166,8 @@ static void run_search(const char *term) {
 // The album page: the catalog album's tracks in the list the search uses.
 // Called from the track menu on a playing Apple Music track.
 bool amppage_open_album(const char *album_id, const char *title) {
-	// The album answers with or without the guest tree: MusicKit when signed
-	// in, the iTunes lookup when not.
+	// The album answers with or without an account: MusicKit when signed
+	// in, the token-free iTunes lookup when not.
 	if (!album_id || !album_id[0] || busy) {
 		return false;
 	}
@@ -1266,10 +1189,8 @@ static void search_cb(lv_event_t *e) {
 	if (busy || switcher_back_drag_active()) {
 		return;
 	}
-	// No gate on the guest tree: the search answers with or without it.
-	// Signed in, the MusicKit catalog; not, the token-free iTunes one whose
-	// rows play their previews. This is what the page does before any
-	// sign-in, which is the whole point of the guest catalog.
+	// Search works with or without an account. Signed in, the MusicKit
+	// catalog; not, the token-free iTunes one whose rows play their previews.
 	searching = true; // the shared keyboard field is the search term here
 	lv_label_set_text(edit_title, tr("applemusic_search"));
 	lv_textarea_set_text(edit_field, "");
@@ -1296,7 +1217,7 @@ static void open_library_kind_cb(lv_event_t *e) {
 	// The library endpoints are the media token's alone: without a session
 	// there is nothing to list. The card, not the last job's snapshot -- a
 	// fresh start has run no job yet, and a sign-out lands between jobs.
-	if (!amplocal_me(&(amplocal_me_t){0}, NULL, 0)) {
+	if (!ampnative_signed_in()) {
 		toast_error("amp_not_authenticated");
 		return;
 	}
@@ -1331,12 +1252,29 @@ static void row_cb(lv_event_t *e) {
 		drill_open(JOB_DRILL, VIEW_PLAYLIST_TRACKS, lib, row->id, row->title);
 		return;
 	}
-	// The native playback: the row's DRM-free thirty-second preview, fetched
-	// to the card first and then played like any local file. One track per
-	// tap -- the whole page would mean downloading twenty files to hear one.
-	// The full-track FairPlay decrypt is the research wall it has always
-	// been: the daemon path beneath it only ever answered
-	// "amp_guest_write_failed", so the tap goes straight to what plays.
+	// Signed in: the whole page becomes the queue and the native FairPlay
+	// producer streams full tracks. Signed out: the token-free iTunes
+	// catalog's DRM-free thirty-second preview, fetched to the card.
+	if (ampnative_signed_in()) {
+		char (*paths)[AMP_PATH_MAX] = calloc((size_t)shown_count, sizeof(*paths));
+		const char **pointers = calloc((size_t)shown_count, sizeof(*pointers));
+		int queued = 0, selected = 0;
+		char error[192] = "";
+		bool ok = paths && pointers &&
+				  ampstream_queue(shown, shown_count, index, paths, pointers, &queued,
+								  &selected, error, sizeof(error));
+		if (ok) {
+			streamturn_abandon_all();
+			device_state_play_list(pointers, queued, selected);
+			player_refresh_now_playing();
+			player_sheet_open(true);
+		} else {
+			toast_error(error[0] ? error : "ampapi_failed");
+		}
+		free(pointers);
+		free(paths);
+		return;
+	}
 	job_t job = {.kind = JOB_PREVIEW};
 	job.song = *row;
 	submit(&job);
@@ -1611,6 +1549,9 @@ void amppage_init(gui_config_t *cfg) {
 		config_save();
 	}
 	creds_path_init(); // the remembered credentials have a place to live now
+	ampnative_set_root(storage_sd_root());
+	anisette_set_root(storage_sd_root());
+	anisette_set_server(config_get("applemusic", "anisette_url", ""));
 	device_state_add_prepare_cb(ampstream_prepare);
 	streamturn_register_abandon(ampstream_cancel);
 	ampitunes_set_root(storage_sd_root());
@@ -1707,9 +1648,8 @@ void amppage_init(gui_config_t *cfg) {
 	player_sheet_attach_drag(home, true);
 
 	// The settings page, in two states the refresh switches between: the
-	// sign-in (native, no tree wanted) and the settings themselves. What the
-	// guest tree still gives -- the daemon's full-track playback -- shows as
-	// the daemon fallback in the worker, never as a prerequisite here.
+	// sign-in and the settings themselves. Full-track playback is native and
+	// needs no extra setup step before signing in.
 	settings_screen = screen();
 	lv_obj_t *container = settingsrow_page(settings_screen, config, "amp_wrapper_settings");
 	settingsrow_toggle(container, "amp_remember_password", &remember_switch, remember_cb);
@@ -1717,13 +1657,6 @@ void amppage_init(gui_config_t *cfg) {
 	settingsrow_add_icon(login_row, &icon_check, THEME_SEMANTIC_GREEN);
 	account_row = settingsrow_add(container, "amp_account", &account_value, NULL, NULL);
 	settingsrow_add_icon(account_row, &icon_artist, THEME_SEMANTIC_GREEN);
-
-	// The guest environment: the card's playback engine, fetched by the
-	// player itself when the row is tapped and kept current by every release
-	// after -- the row reads Ready once the tree is whole.
-	guest_row = settingsrow_add(container, "amp_guest", &guest_value, guest_download_cb, NULL);
-	settingsrow_add_icon(guest_row, &icon_download, THEME_SEMANTIC_CYAN);
-	note_guest = add_note(container, "amp_guest_note");
 
 	// Sound quality: AAC 256, the data-saver HE-AAC, or the lossless ALAC
 	// renditions. Dolby Atmos is a separate switch below, not a quality tier.
@@ -1742,16 +1675,6 @@ void amppage_init(gui_config_t *cfg) {
 	// otherwise play the selected sound quality.
 	atmos_card = settingsrow_toggle(container, "amp_atmos", &atmos_switch, atmos_cb);
 	note_atmos = add_note(container, "amp_atmos_note");
-
-	// Listening history: whether a finished play is reported to Apple's
-	// play-activity feed, the way the official clients do. On by default.
-	report_card = settingsrow_toggle(container, "amp_report_playback", &report_switch,
-									report_playback_cb);
-
-	// The single-step guest boot: off unless the daemon crashes on this
-	// device -- see the amp_guest_crashed errors in the guest log.
-	singlestep_card = settingsrow_toggle(container, "amp_guest_singlestep",
-										 &singlestep_switch, singlestep_cb);
 
 	signout_row = settingsrow_action(container, "amp_sign_out", logout_cb, NULL);
 	settingsrow_add_icon(signout_row, &icon_close, THEME_SEMANTIC_RED);
@@ -1891,9 +1814,9 @@ static void poll_cb(lv_timer_t *timer) {
 			busy = false;
 			toast_busy_end();
 			if (result->count < 0) {
-				// The page-open session refresh of a down daemon is not a
-				// message the user asked for: the account row already says
-				// the state. Only user-initiated jobs toast their errors.
+				// The page-open session refresh is not a message the user
+				// asked for: the account row already says the state. Only
+				// user-initiated jobs toast their errors.
 				if (result->job.kind != JOB_ME || result->job.test) {
 					toast_error(result->error[0] ? result->error : "ampapi_failed");
 				}
@@ -1914,7 +1837,7 @@ static void poll_cb(lv_timer_t *timer) {
 				rebuild_list();
 			} else if (result->job.kind == JOB_PREVIEW) {
 				if (result->file[0]) {
-					// A queue of exactly one: the guest catalog has no
+					// A queue of exactly one: the preview catalog has no
 					// next track to advance to, and stopping beats picking
 					// something at random from the user's library.
 					const char *one[1] = {result->file};
@@ -1944,7 +1867,7 @@ static void poll_cb(lv_timer_t *timer) {
 					toast_success(result->signed_in ? "amp_connected" : "amp_not_signed_in");
 				}
 			}
-			// The account row follows the daemon's session state, whatever
+			// The account row follows the native session state, whatever
 			// the job was.
 			apply_state(result);
 		}
@@ -1958,20 +1881,6 @@ static void poll_cb(lv_timer_t *timer) {
 		toast_error(error);
 	}
 
-	// The guest tree's fetch reports here: the row is its progress bar, and
-	// a finished run toasts either way. A finished run also changes who
-	// belongs on the page -- the sign-in rows wait for the tree -- so the
-	// refresh runs again, not just the row's value label.
-	char guest_error[96];
-	if (ampguest_take_result(guest_error, sizeof(guest_error))) {
-		if (guest_error[0]) {
-			toast_error(guest_error);
-		} else {
-			toast_success("amp_guest_ready");
-		}
-		settings_refresh();
-	}
-	guest_refresh();
 	if (audio_get_status() == AUDIO_STATUS_PLAYING) {
 		char current[512], next[512];
 		audio_get_current_file(current, sizeof(current));

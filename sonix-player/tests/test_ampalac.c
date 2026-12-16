@@ -8,6 +8,8 @@
 #include "src/system/streaming/ampstream.h"
 #include "src/system/streaming/ampfp4.h"
 #include "src/system/streaming/amphls.h"
+#include "src/system/streaming/ampkey.h"
+#include "src/system/streaming/ampnative.h"
 #include "src/system/decode/decode.h"
 #include "src/system/core/config.h"
 #include "src/system/net/http.h"
@@ -356,20 +358,41 @@ static void build_playlists(void) {
 			 g_init.len, g_seg.len, g_init.len);
 }
 
-// The real amplocal_playback drives the guest daemon; the test cannot have one.
-// This strong definition overrides the weak one and asks the mock daemon the
-// same question with the same JSON shape.
-bool amplocal_playback(const char *adam_id, char **body, size_t *body_len, char *error,
-					   size_t error_size) {
-	char url[160];
-	snprintf(url, sizeof(url), "http://127.0.0.1:%d/playback?adam_id=%s", g_http_port, adam_id);
-	http_req_t req = {.method = "GET", .no_https_downgrade = true};
-	int status = 0;
-	if (!http_request(url, &req, body, body_len, 1024 * 1024, 10, &status) || status != 200) {
-		snprintf(error, error_size, "amp_playback_failed");
-		return false;
-	}
+// Native session/playback/license stand-ins: the local daemon serves the
+// playlists and clear ALAC samples; no license is needed for plain samples.
+bool ampnative_me(ampnative_me_t *out, char *error, size_t error_size) {
+	(void)error;
+	(void)error_size;
+	memset(out, 0, sizeof(*out));
+	snprintf(out->dev_token, sizeof(out->dev_token), "dev");
+	snprintf(out->music_user_token, sizeof(out->music_user_token), "mus");
+	out->authenticated = true;
 	return true;
+}
+
+int ampapi_playback(const char *dev_token, const char *music_user_token, const char *adam_id,
+					char *playlist_url, size_t playlist_size, char *key_server,
+					size_t key_server_size, char *error, size_t error_size) {
+	(void)dev_token;
+	(void)music_user_token;
+	(void)adam_id;
+	(void)key_server;
+	(void)key_server_size;
+	(void)error;
+	(void)error_size;
+	snprintf(playlist_url, playlist_size, "http://127.0.0.1:%d/master.m3u8", g_http_port);
+	return 0;
+}
+
+bool ampkey_fetch(const char *adam_id, const char *key_uri, ampfairplay_key_t *out, char *error,
+				  size_t error_size) {
+	(void)adam_id;
+	(void)key_uri;
+	(void)out;
+	if (error && error_size) {
+		snprintf(error, error_size, "not needed");
+	}
+	return false;
 }
 
 static int listen_port(int *out) {
@@ -469,26 +492,6 @@ static void *http_serve(void *arg) {
 		}
 		close(fd);
 	}
-	return NULL;
-}
-
-// The producer opens the decrypt door at stream start. No batch is ever sent
-// (the samples are clear), so the peer only has to accept and then discard
-// until the lease closes it.
-static void *decrypt_serve(void *arg) {
-	int lfd = (int)(intptr_t)arg;
-	int fd = accept(lfd, NULL, NULL);
-	if (fd < 0) {
-		return NULL;
-	}
-	uint8_t buf[256];
-	for (;;) {
-		ssize_t r = read(fd, buf, sizeof(buf));
-		if (r <= 0) {
-			break;
-		}
-	}
-	close(fd);
 	return NULL;
 }
 
@@ -674,21 +677,14 @@ int main(void) {
 	int http_port = 0, http_fd = listen_port(&http_port);
 	assert(http_fd >= 0);
 	g_http_port = http_port;
-	pthread_t http_thread, dec_thread;
+	pthread_t http_thread;
 	pthread_create(&http_thread, NULL, http_serve, (void *)(intptr_t)http_fd);
 
-	int dec_port = 0, dec_fd = listen_port(&dec_port);
-	assert(dec_fd >= 0);
-	pthread_create(&dec_thread, NULL, decrypt_serve, (void *)(intptr_t)dec_fd);
-
-	// The source refuses to start without the translate switch and the queue's
-	// storefront; the quality picks the ALAC variant.
+	// The queue's storefront picks the ALAC variant.
 	char config_path[128];
 	snprintf(config_path, sizeof(config_path), "/tmp/ampalac-%ld.ini", (long)getpid());
 	unlink(config_path);
 	(void)config_init(config_path); // no file yet: defaults are fine
-	config_set_int("applemusic", "translate", 1);
-	config_set_int("applemusic", "decrypt_port", dec_port);
 	pick_atmos_checks();
 	config_set_int("applemusic", "quality", 2);
 	config_set("applemusic", "storefront", "jp");
@@ -751,9 +747,6 @@ int main(void) {
 	shutdown(http_fd, SHUT_RDWR);
 	close(http_fd);
 	pthread_join(http_thread, NULL);
-	shutdown(dec_fd, SHUT_RDWR);
-	close(dec_fd);
-	pthread_join(dec_thread, NULL);
 	printf("ALAC stream tests passed: %d exact PCM frames via amp:// -> ring -> ALAC\n",
 		   AU_COUNT * AU_FRAMES);
 	return 0;

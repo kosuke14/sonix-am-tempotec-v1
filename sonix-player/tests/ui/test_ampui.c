@@ -3,8 +3,7 @@
  * dimensions (240x320).
  *
  * What is checked is the part that only exists with a screen: the home's
- * tiles, the settings page's rows in their states, the guest download's
- * prompt with the transfer size and the card's storage, the library's four
+ * tiles, the settings page's rows in their states, the library's four
  * kinds, and the search path a signed-out visitor walks -- every control
  * pressed the way a finger presses it, every destination landed on. The
  * streaming backends under the page are stubs (the playback chain has its own
@@ -28,9 +27,8 @@
 #include "src/gui/shell/theme.h"
 #include "src/gui/streaming/amppage.h"
 #include "src/system/streaming/ampapi.h"
-#include "src/system/streaming/ampguest.h"
 #include "src/system/streaming/ampitunes.h"
-#include "src/system/streaming/amplocal.h"
+#include "src/system/streaming/ampnative.h"
 #include "src/system/streaming/ampstream.h"
 #include "src/gui/nowplaying/cover.h"
 #include "src/gui/streaming/qobuzart.h"
@@ -197,36 +195,28 @@ bool ampstream_take_error(char *out, size_t size) {
 	return false;
 }
 
-amplocal_login_result_t amplocal_signin(const char *username, const char *password, char *error,
-										size_t error_size) {
+void ampnative_set_root(const char *sd_root) { (void)sd_root; }
+void anisette_set_root(const char *sd_root) { (void)sd_root; }
+void anisette_set_server(const char *url) { (void)url; }
+ampnative_result_t ampnative_signin(const char *username, const char *password, char *error,
+									size_t error_size) {
 	(void)username; (void)password;
-	if (error && error_size) { snprintf(error, error_size, "%s", "amp_login_failed"); }
-	return AMPLOCAL_LOGIN_FAILED;
+	if (error && error_size) { snprintf(error, error_size, "%s", "ampnative_login_failed"); }
+	return AMPNATIVE_FAILED;
 }
-amplocal_login_result_t amplocal_2fa(const char *code, char *error, size_t error_size) {
-	(void)code;
-	if (error && error_size) { snprintf(error, error_size, "%s", "amp_login_failed"); }
-	return AMPLOCAL_LOGIN_FAILED;
+ampnative_result_t ampnative_2fa(const char *apple_id, const char *password, const char *code,
+								 char *error, size_t error_size) {
+	(void)apple_id; (void)password; (void)code;
+	if (error && error_size) { snprintf(error, error_size, "%s", "ampnative_login_failed"); }
+	return AMPNATIVE_FAILED;
 }
-bool amplocal_logout(char *error, size_t error_size) {
-	(void)error; (void)error_size;
-	return true;
-}
-bool amplocal_me(amplocal_me_t *out, char *error, size_t error_size) {
-	(void)out; (void)error; (void)error_size;
+bool ampnative_signed_in(void) { return false; }
+void ampnative_logout(void) {}
+bool ampnative_me(ampnative_me_t *out, char *error, size_t error_size) {
+	if (out) { memset(out, 0, sizeof(*out)); }
+	if (error && error_size) { snprintf(error, error_size, "%s", "ampnative_no_session"); }
 	return false;
 }
-
-bool ampguest_present(void) { return false; }
-bool ampguest_enabled(void) { return false; }
-bool ampguest_sync_daemon(void) { return false; }
-bool ampguest_busy(void) { return false; }
-int ampguest_progress(void) { return -1; }
-bool ampguest_take_result(char *error, size_t error_size) {
-	if (error && error_size) { error[0] = '\0'; }
-	return false;
-}
-bool ampguest_fetch_start(void) { return false; }
 
 int ampapi_search_songs(const char *dev_token, const char *music_user_token,
 						const char *storefront, const char *term, ampapi_song_t *out, int max,
@@ -316,28 +306,6 @@ void cover_free(cover_image_t *image) {
 }
 
 /* ---- the widgets ---------------------------------------------------------- */
-
-static lv_obj_t *find_button_with_text(lv_obj_t *root, const char *text) {
-	if (!lv_obj_check_type(root, &lv_label_class) && lv_obj_check_type(root, &lv_button_class) &&
-		lv_obj_is_visible(root)) {
-		uint32_t n = lv_obj_get_child_count(root);
-		for (uint32_t i = 0; i < n; i++) {
-			lv_obj_t *child = lv_obj_get_child(root, i);
-			if (lv_obj_check_type(child, &lv_label_class) &&
-				strcmp(lv_label_get_text(child), text) == 0) {
-				return root;
-			}
-		}
-	}
-	uint32_t n = lv_obj_get_child_count(root);
-	for (uint32_t i = 0; i < n; i++) {
-		lv_obj_t *hit = find_button_with_text(lv_obj_get_child(root, i), text);
-		if (hit) {
-			return hit;
-		}
-	}
-	return NULL;
-}
 
 static lv_obj_t *find_label_with_text(lv_obj_t *root, const char *text) {
 	if (lv_obj_check_type(root, &lv_label_class) &&
@@ -456,19 +424,16 @@ static void test_home(void) {
 	printf("PASS home: two tiles side by side plus a full-width settings card, inside the panel\n");
 }
 
-static lv_obj_t *settings_guest_row;
-
 static void test_settings_signed_out(void) {
 	press(home_settings_card);
 
-	// The test card has no guest tree, so the page offers the setup row
-	// only: the sign-in waits until the tree is on the card, because the
-	// auth daemon it drives lives inside that tree.
+	// Signed out: the sign-in row and the quality/Atmos settings are on the
+	// page, and nothing about a guest tree is offered any more.
 	char labels[64][128];
 	int count = 0;
 	collect_labels(lv_screen_active(), labels, 64, &count);
-	assert(!has_text(labels, count, tr("amp_sign_in")));
-	assert(has_text(labels, count, tr("amp_guest")));
+	assert(has_text(labels, count, tr("amp_sign_in")));
+	assert(!has_text(labels, count, tr("amp_guest")));
 	assert(has_text(labels, count, tr("amp_quality")));
 	assert(has_text(labels, count, tr("amp_atmos")));
 	// Dolby Atmos has its own toggle card, separate from the quality pills.
@@ -483,26 +448,9 @@ static void test_settings_signed_out(void) {
 	lv_obj_remove_state(atmos_switch, LV_STATE_CHECKED);
 	lv_obj_send_event(atmos_switch, LV_EVENT_VALUE_CHANGED, NULL);
 	assert(config_get_int("applemusic", "atmos", 0) == 0);
-	// The guest row, captured before the draw dots its label text.
-	settings_guest_row = find_button_with_text(lv_screen_active(), tr("amp_guest"));
-	assert(settings_guest_row);
 	lv_timer_handler();
 	assert_inside_panel(lv_screen_active());
-	printf("PASS settings (signed out, no tree): setup + quality rows, Atmos toggle, no sign-in yet\n");
-}
-
-static void test_guest_prompt(void) {
-	assert(settings_guest_row);
-	press(settings_guest_row);
-	assert(confirm_up);
-	// The prompt names the transfer and the card's used/free space, and
-	// nothing else -- the shape the releases settled on.
-	assert(strstr(last_confirm_message, tr("amp_guest_size")));
-	assert(strstr(last_confirm_message, tr("amp_guest_card_used")));
-	assert(strstr(last_confirm_message, tr("amp_guest_card_free")));
-	assert(strcmp(last_confirm_title, tr("amp_guest")) == 0);
-	confirm_up = false;
-	printf("PASS guest prompt: transfer size + card used/free, title Guest environment\n");
+	printf("PASS settings (signed out): native sign-in + quality rows, Atmos toggle\n");
 }
 
 static void test_home_again(void) {
@@ -584,7 +532,6 @@ int main(int argc, char **argv) {
 
 	test_home();
 	test_settings_signed_out();
-	test_guest_prompt();
 	test_library();
 	test_search_signed_out();
 

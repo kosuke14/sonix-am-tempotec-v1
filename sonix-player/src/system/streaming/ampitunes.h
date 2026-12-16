@@ -6,10 +6,10 @@
 
 #include "ampapi.h"
 
-// The guest catalog: the iTunes Search API, reached with no tokens of any
+// The token-free catalog: the iTunes Search API, reached with no tokens of any
 // kind. It answers with the track's name, its artist, its album, its
 // artwork and a previewUrl -- thirty seconds of DRM-free AAC in an MP4 box.
-// That preview is what the guest mode plays: fetched to the card once, then
+// That preview is what signed-out playback uses: fetched on demand, then
 // played like any other file. The full-track FairPlay path stays with
 // ampstream; this module is what makes the page usable before any sign-in.
 

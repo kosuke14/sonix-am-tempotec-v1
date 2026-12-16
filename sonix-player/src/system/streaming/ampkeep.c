@@ -3,10 +3,10 @@
 
 #include "amphls.h"
 #include "ampfp4.h"
-#include "amplocal.h"
-#include "ampwrapper.h"
+#include "ampfairplay.h"
+#include "ampkey.h"
+#include "ampnative.h"
 #include "src/system/core/config.h"
-#include "src/system/core/json.h"
 #include "src/system/core/lang.h"
 #include "src/system/core/utils.h"
 #include "src/system/device/system.h"
@@ -26,7 +26,7 @@
 // The Apple twin of streamkeep's copy: the hard part is that there is no
 // file to copy. Every piece of the finished track arrives encrypted, so the
 // download is an assembly line: dispatch -> playlist -> init rewrite ->
-// segment fetch -> sample decrypt (guest daemon or the public prefetch key)
+// segment fetch -> native sample decrypt (SPC->CKC->key/IV)
 // -> splice back -> append. See ampkeep.h for the destination layout.
 
 #define AMPKEEP_PART_SUFFIX ".part"
@@ -34,8 +34,8 @@
 // segment's worth of protected ranges stays far under this.
 #define AMPKEEP_BATCH_MAX 128
 // The batch's protected-range scratch: a lossless ALAC frame is ~16 KB, so
-// 2 MB still fills a whole 128-sample batch per daemon round trip while
-// keeping the download's working set inside the device's scratch budget.
+// 2 MB still fills a whole 128-sample batch while keeping the download's
+// working set inside the device's scratch budget.
 #define AMPKEEP_CONCAT_SIZE (2 * 1024 * 1024)
 // A media segment is a few seconds of AAC -- a few hundred kilobytes -- or
 // fifteen seconds of 24-bit ALAC: 5.8 MB at 96 kHz. Downloads run one
@@ -120,25 +120,6 @@ static bool destination_path(const ampapi_song_t *song, char *out, size_t size) 
 	snprintf(out, size, "%s/Music/Apple Music/%s/%s/%s.m4a", sd, name_artist, name_album,
 			 name_title);
 	return out[0] != '\0';
-}
-
-// songList[0]'s master playlist URL out of the playback dispatch -- the same
-// walk ampstream.c does on the streaming path.
-static bool playback_url(const char *json_text, char *url, size_t size, char *error,
-						 size_t error_size) {
-	json_doc_t doc;
-	if (!json_parse(json_text, &doc)) {
-		snprintf(error, error_size, "amp_playback_failed");
-		return false;
-	}
-	int songs = json_path(&doc, json_root(&doc), "songList");
-	int first = songs >= 0 ? json_at(&doc, songs, 0) : -1;
-	bool ok = first >= 0 && json_obj_str(&doc, first, "hls-playlist-url", url, size) && url[0];
-	if (!ok) {
-		snprintf(error, error_size, "amp_playback_failed");
-	}
-	json_free(&doc);
-	return ok;
 }
 
 // The dispatch points at P<adam>_lossy.m3u8, whose variant list has no ALAC
@@ -489,28 +470,41 @@ static bool plain_init(const uint8_t *init, size_t init_len, const ampfp4_init_t
 // the segment assembly
 // ---------------------------------------------------------------------------
 
+// The key cache for one download: a track's segments mostly share one key
+// URI, with the prefetch description on a second. Fetching once per URI keeps
+// a whole album to one license round trip per track.
+typedef struct {
+	bool valid;
+	char uri[512];
+	ampfairplay_key_t key;
+} ampkeep_key_t;
+
 // Decrypts one fetched media segment in place. `key_uri` is the FairPlay key
-// guarding the segment; `dec` is the loopback decrypt connection (lazily
-// opened by the caller's batch flushes). `tables_out`, when non-NULL,
-// receives the parsed fragment -- sizes, durations, IVs -- so the caller can
-// build sample tables without a second parse; it must then call
-// ampfp4_free_fragment() on it.
+// guarding the segment; `key_cache` saves the license round trip across
+// segments. `tables_out`, when non-NULL, receives the parsed fragment --
+// sizes, durations, IVs -- so the caller can build sample tables without a
+// second parse; it must then call ampfp4_free_fragment() on it.
 static bool decrypt_segment(const char *adam_id, const char *key_uri, uint8_t *resource,
-							size_t resource_len, const ampfp4_init_t *init, ampw_decrypt_t **dec,
-							int port, ampfp4_fragment_t *tables_out, char *error,
-							size_t error_size) {
+							size_t resource_len, const ampfp4_init_t *init,
+							ampkeep_key_t *key_cache, ampfp4_fragment_t *tables_out,
+							char *error, size_t error_size) {
 	ampfp4_fragment_t frag;
 	if (!ampfp4_parse_fragment(resource, resource_len, init->track_id, init, &frag, error,
 							   error_size)) {
 		// A plain segment (no moof/senc) passes through untouched.
 		return true;
 	}
+	if (!key_cache->valid || strcmp(key_cache->uri, key_uri) != 0) {
+		if (!ampkey_fetch(adam_id, key_uri, &key_cache->key, error, error_size)) {
+			ampfp4_free_fragment(&frag);
+			return false;
+		}
+		snprintf(key_cache->uri, sizeof(key_cache->uri), "%s", key_uri);
+		key_cache->valid = true;
+	}
 
-	// Collect the batch: everything the wrapper owes us for this segment.
-	const uint8_t *bufs[AMPKEEP_BATCH_MAX];
+	// Collect the batch: every protected sample the segment carries.
 	size_t lens[AMPKEEP_BATCH_MAX];
-	uint8_t *plains[AMPKEEP_BATCH_MAX];
-	size_t plain_lens[AMPKEEP_BATCH_MAX];
 	ampfp4_cbcs_t cbcs[AMPKEEP_BATCH_MAX];
 	ampfp4_sample_t *batch_samples[AMPKEEP_BATCH_MAX];
 	uint8_t *concat = malloc(AMPKEEP_CONCAT_SIZE);
@@ -519,21 +513,10 @@ static bool decrypt_segment(const char *adam_id, const char *key_uri, uint8_t *r
 		ampfp4_free_fragment(&frag);
 		return false;
 	}
-	if (!concat) {
-		ampfp4_free_fragment(&frag);
-		snprintf(error, error_size, "amp_out_of_memory");
-		return false;
-	}
 	size_t concat_used = 0;
 	int batch = 0;
 	bool ok = true;
-	// One decrypt round trip per batch; the batch fills mid-fragment too, so
-	// the flush lives in the loop.
 	for (int i = 0; ok && i <= frag.count; i++) {
-		// A sample whose protected bytes would not fit the batch's scratch
-		// forces the flush first: the batch never overflows mid-sample.
-		// The flush decrypts exactly `batch` entries, so the request rides
-		// a flag -- inflating the counter would send unfilled slots.
 		bool flush_now = false;
 		if (i < frag.count && batch > 0 && batch < AMPKEEP_BATCH_MAX) {
 			ampfp4_sample_t *s = &frag.samples[i];
@@ -552,27 +535,25 @@ static bool decrypt_segment(const char *adam_id, const char *key_uri, uint8_t *r
 				}
 				continue;
 			}
-			if (!*dec) {
-				*dec = ampw_decrypt_open("127.0.0.1", port, NULL, NULL);
-				if (!*dec) {
-					snprintf(error, error_size, "amp_decrypt_connect");
+			for (int j = 0; j < batch; j++) {
+				size_t n = lens[j];
+				uint8_t *plain = malloc(n ? n : 1);
+				if (!plain) {
+					snprintf(error, error_size, "amp_out_of_memory");
 					ok = false;
 					break;
 				}
-			}
-			if (!ampw_decrypt_batch(*dec, adam_id, key_uri, bufs, lens, batch, plains,
-									plain_lens, error, error_size)) {
-				ok = false;
-				break;
-			}
-			for (int j = 0; j < batch; j++) {
-				ampfp4_reassemble(batch_samples[j], plains[j], plain_lens[j], cbcs[j].tail,
+				if (n) {
+					memcpy(plain, cbcs[j].aligned, n);
+				}
+				ampfairplay_decrypt_sample(&key_cache->key, plain, n);
+				ampfp4_reassemble(batch_samples[j], plain, n, cbcs[j].tail,
 								  cbcs[j].tail_len, (uint8_t *)batch_samples[j]->data);
-				free(plains[j]);
+				free(plain);
 			}
 			concat_used = 0;
 			batch = 0;
-			if (i == frag.count) {
+			if (!ok || i == frag.count) {
 				break;
 			}
 		}
@@ -587,7 +568,6 @@ static bool decrypt_segment(const char *adam_id, const char *key_uri, uint8_t *r
 			break;
 		}
 		if (!cbc.aligned) {
-			// Subsampled: concatenate the protected ranges into batch storage.
 			size_t total = 0;
 			for (int j = 0; j < s->sub_count; j++) {
 				total += (size_t)s->sub[j].enc;
@@ -604,7 +584,6 @@ static bool decrypt_segment(const char *adam_id, const char *key_uri, uint8_t *r
 		}
 		cbcs[batch] = cbc;
 		batch_samples[batch] = s;
-		bufs[batch] = cbc.aligned;
 		lens[batch] = cbc.aligned_len;
 		batch++;
 	}
@@ -695,26 +674,29 @@ static void *keep_worker(void *arg) {
 	char part_path[800];
 	snprintf(part_path, sizeof(part_path), "%.700s%s", path, AMPKEEP_PART_SUFFIX);
 
-	char *dispatch = NULL;
-	size_t dispatch_len = 0;
 	amphls_playlist_t list = {0};
 	ampfp4_init_t init;
 	memset(&init, 0, sizeof(init));
 	uint8_t *init_plain = NULL;
 	size_t init_plain_len = 0;
-	ampw_decrypt_t *dec = NULL;
+	ampkeep_key_t keep_key;
+	memset(&keep_key, 0, sizeof(keep_key));
 	FILE *f = NULL;
-	int port = (int)config_get_int("applemusic", "decrypt_port", 10020);
 
-	// 1. the playback dispatch -> master -> variant -> parse
+	// 1. the native playback dispatch -> master -> variant -> parse
+	char master_url[640] = "";
 	if (ok) {
-		ok = amplocal_playback(song.id, &dispatch, &dispatch_len, error, sizeof(error));
+		ampnative_me_t me;
+		memset(&me, 0, sizeof(me));
+		if (!ampnative_me(&me, error, sizeof(error))) {
+			ok = false;
+		} else {
+			ok = ampapi_playback(me.dev_token, me.music_user_token, song.id, master_url,
+								 sizeof(master_url), NULL, 0, error, sizeof(error)) == 0 &&
+				 master_url[0];
+			memset(&me, 0, sizeof(me));
+		}
 	}
-	char master_url[640];
-	if (ok) {
-		ok = playback_url(dispatch, master_url, sizeof(master_url), error, sizeof(error));
-	}
-	free(dispatch);
 	uint8_t *body = NULL;
 	size_t body_len = 0;
 	if (ok) {
@@ -774,13 +756,21 @@ static void *keep_worker(void *arg) {
 		if (!amphls_pick_preferred((const char *)body, master_url, variant_url,
 								   sizeof(variant_url), fragment_cap, tier_cap,
 								   tier_floor)) {
-			snprintf(error, sizeof(error), "amp_no_variant");
-			ok = false;
+			if (body && strstr((const char *)body, "#EXT-X-KEY") &&
+				strstr((const char *)body, "#EXTINF")) {
+				snprintf(variant_url, sizeof(variant_url), "%s", master_url);
+			} else {
+				snprintf(error, sizeof(error), "amp_no_variant");
+				ok = false;
+			}
 		}
 	}
-	free(body);
-	body = NULL;
-	if (ok) {
+	bool reused_playlist = ok && strcmp(variant_url, master_url) == 0 && body != NULL;
+	if (!reused_playlist) {
+		free(body);
+		body = NULL;
+	}
+	if (ok && !reused_playlist) {
 		ok = fetch_url(variant_url, NULL, AMPKEEP_SEG_MAX, &body, &body_len, error,
 					   sizeof(error));
 	}
@@ -1148,7 +1138,7 @@ static void *keep_worker(void *arg) {
 			ampfp4_fragment_t frag;
 			memset(&frag, 0, sizeof(frag));
 			if (!decrypt_segment(song.id, key_uri, carry + scan,
-								 mdat_at + mdat_bs - scan, &init, &dec, port, &frag,
+								 mdat_at + mdat_bs - scan, &init, &keep_key, &frag,
 								 error, sizeof(error))) {
 				ok = false;
 				break;
@@ -1391,8 +1381,7 @@ static void *keep_worker(void *arg) {
 		f = NULL;
 	}
 
-	ampw_decrypt_close(dec);
-	dec = NULL;
+	memset(&keep_key, 0, sizeof(keep_key));
 	amphls_free_playlist(&list);
 	// 4. sidecars, then the rename that makes it a finished track
 	if (ok) {

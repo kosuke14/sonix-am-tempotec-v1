@@ -14,10 +14,8 @@ CFLAGS += -std=gnu11 -Wall -Wextra -Werror -D_FILE_OFFSET_BITS=64 -ffunction-sec
 # the same flag so the page they lay out is the page the firmware builds.
 CFLAGS += -DGB_CORE=1
 LDLIBS += -lpthread -ldl -lm
-FAIRPLAY_SRC = $(ROOT)/src/system/streaming/fairplay_native.c \
-               $(ROOT)/src/system/streaming/fp_rinha.c \
-               $(ROOT)/src/system/streaming/fp_rinha_tables.c \
-               $(ROOT)/src/system/core/base64.c $(ROOT)/src/system/core/sha1.c
+FAIRPLAY_SRC = $(ROOT)/src/system/streaming/ampfairplay.c \
+               $(ROOT)/src/system/core/sha1.c $(ROOT)/src/system/core/sha256.c
 LDFLAGS += -Wl,--gc-sections
 
 CORE = $(ROOT)/src/system/streaming/subsonic.c \
@@ -180,12 +178,6 @@ sanitize:
 .PHONY: sanitize-ampstream
 sanitize-ampstream:
 	$(MAKE) BUILD=.build/sanitize-ampstream CFLAGS='-O1 -g -std=gnu11 -Wall -Wextra -Werror -D_FILE_OFFSET_BITS=64 -ffunction-sections -fdata-sections -fno-omit-frame-pointer -fsanitize=address,undefined' LDFLAGS='-Wl,--gc-sections -fsanitize=address,undefined' ampstream
-
-# The same for the guest-tree fetcher: the inflate window and the tar walk
-# move every byte of a 180 MB tree, which is exactly where a slip hides.
-.PHONY: sanitize-ampguest
-sanitize-ampguest:
-	$(MAKE) BUILD=.build/sanitize-ampguest CFLAGS='-O1 -g -std=gnu11 -Wall -Wextra -Werror -D_FILE_OFFSET_BITS=64 -ffunction-sections -fdata-sections -fno-omit-frame-pointer -fsanitize=address,undefined' LDFLAGS='-Wl,--gc-sections -fsanitize=address,undefined' ampguest
 
 # The battery guard: when the player warns at five percent, when it switches
 # itself off at one, and which readings leave standby alone. The rule is its own
@@ -488,21 +480,6 @@ $(BUILD)/test_wifi: $(WIFI_SRC) $(ROOT)/src/system/net/wifi.h \
 	@mkdir -p $(BUILD)
 	$(CC) $(CPPFLAGS) -Istubs $(CFLAGS) -o $@ test_wifi.c $(ROOT)/src/system/net/wifi.c $(LDFLAGS) $(LDLIBS)
 
-# The wrapper-v2 client: the /me and /playback parsing against a canned HTTP
-# daemon, and the WV2D decrypt framing against a local peer that speaks it
-# back. Plain C, no LVGL, no Apple anything.
-AMPW_SRC = test_ampwrapper.c support.c $(ROOT)/src/system/streaming/ampwrapper.c \
-           $(ROOT)/src/system/net/http.c $(ROOT)/src/system/net/tls.c \
-           $(ROOT)/src/system/core/json.c $(ROOT)/src/system/core/config.c
-.PHONY: ampwrapper
-ampwrapper: $(BUILD)/test_ampwrapper
-	$(BUILD)/test_ampwrapper
-
-$(BUILD)/test_ampwrapper: $(AMPW_SRC) $(ROOT)/src/system/streaming/ampwrapper.h \
-                          $(ROOT)/src/system/net/http.h $(ROOT)/src/system/core/json.h
-	@mkdir -p $(BUILD)
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(AMPW_SRC) $(LDFLAGS) $(LDLIBS)
-
 # The native GrandSlam sign-in: the SRP and PBKDF2 vectors, the plist framing
 # roundtrip, and the AES decode of the spd blob. The live server is not
 # touched: the protocol shapes are checked offline.
@@ -568,49 +545,28 @@ AMPI_SRC = test_ampapi.c $(ROOT)/src/system/streaming/ampapi.c \
 ampapi: $(BUILD)/test_ampapi
 	$(BUILD)/test_ampapi
 
-# The daemon's reply envelope: the OpMe parser against the exact bytes the
-# auth daemon builds (status byte first, the poll-again marker while a login
-# runs). The sign-in died at its first poll while the parser demanded
-# "state=" inside the status byte.
-# amplocal.c is #included by the test (the parser under test is static).
-AMPL_SRC = test_amplocal.c $(ROOT)/src/system/streaming/ampguest.c \
-           $(ROOT)/src/system/image/tinfl.c \
-           $(ROOT)/src/system/net/http.c $(ROOT)/src/system/net/tls.c \
-           $(ROOT)/src/system/core/json.c $(ROOT)/src/system/core/config.c \
-           $(ROOT)/src/system/core/sha256.c $(FAIRPLAY_SRC)
-.PHONY: amplocal
-amplocal: $(BUILD)/test_amplocal
-	$(BUILD)/test_amplocal
-
+# Native FairPlay: D(R2) and CKC parity vectors plus the SPC v2 container
+# shape. No network, no Apple account.
 .PHONY: fairplay
-fairplay: $(BUILD)/test_fairplay
-	$(BUILD)/test_fairplay
+fairplay: $(BUILD)/test_ampfairplay
+	$(BUILD)/test_ampfairplay
 
-$(BUILD)/test_fairplay: test_fairplay.c $(FAIRPLAY_SRC) \
-						$(ROOT)/src/system/streaming/fairplay_native.h \
-						$(ROOT)/src/system/streaming/fp_rinha.h
+$(BUILD)/test_ampfairplay: test_ampfairplay.c $(FAIRPLAY_SRC) \
+						$(ROOT)/src/system/streaming/ampfairplay.h
 	@mkdir -p $(BUILD)
-	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ test_fairplay.c $(FAIRPLAY_SRC) $(LDFLAGS) $(LDLIBS)
-
-$(BUILD)/test_amplocal: $(AMPL_SRC) $(ROOT)/src/system/streaming/amplocal.c \
-						$(ROOT)/src/system/streaming/amplocal.h
-	@mkdir -p $(BUILD)
-	$(CC) $(CPPFLAGS) $(CFLAGS) -DHOST_BUILD -o $@ $(AMPL_SRC) $(LDFLAGS) $(LDLIBS)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ test_ampfairplay.c $(FAIRPLAY_SRC) $(LDFLAGS) $(LDLIBS)
 
 $(BUILD)/test_ampapi: $(AMPI_SRC) $(ROOT)/src/system/streaming/ampapi.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(AMPI_SRC) $(LDFLAGS) $(LDLIBS)
 
-AMPS_SRC = test_ampstream.c support.c $(ROOT)/src/system/streaming/ampstream.c \
-           $(ROOT)/src/system/streaming/amplocal.c \
-           $(ROOT)/src/system/streaming/ampguest.c \
-           $(ROOT)/src/system/streaming/ampwrapper.c $(ROOT)/src/system/streaming/ampapi.c \
+AMPS_SRC = test_ampstream.c ampstubs.c support.c $(ROOT)/src/system/streaming/ampstream.c \
            $(ROOT)/src/system/streaming/amphls.c $(ROOT)/src/system/streaming/ampfp4.c \
            $(ROOT)/src/system/streaming/streambridge.c \
            $(ROOT)/src/system/image/tinfl.c \
            $(ROOT)/src/system/net/http.c $(ROOT)/src/system/net/tls.c \
            $(ROOT)/src/system/core/json.c $(ROOT)/src/system/core/config.c \
-           $(ROOT)/src/system/core/sha256.c $(FAIRPLAY_SRC)
+           $(FAIRPLAY_SRC)
 .PHONY: ampstream
 ampstream: $(BUILD)/test_ampstream
 	$(BUILD)/test_ampstream
@@ -619,24 +575,6 @@ $(BUILD)/test_ampstream: $(AMPS_SRC) $(ROOT)/src/system/streaming/ampstream.h \
                          $(ROOT)/src/system/streaming/ampfp4.h $(ROOT)/src/system/streaming/amphls.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(AMPS_SRC) $(LDFLAGS) $(LDLIBS)
-
-# The guest-tree fetcher: the space check, the sha256 gate, the gzip inflate
-# and the tar walk, against a fixture archive and a card in /tmp. The pinned
-# URL and hash are compiled over with the fixture's own, so the module is the
-# stock one and only its constants move.
-AG_SRC = test_ampguest.c $(ROOT)/src/system/streaming/ampguest.c \
-         $(ROOT)/src/system/core/sha256.c $(ROOT)/src/system/image/tinfl.c
-.PHONY: ampguest
-ampguest: $(BUILD)/test_ampguest
-	$(BUILD)/test_ampguest
-
-$(BUILD)/test_ampguest: $(AG_SRC) $(ROOT)/src/system/streaming/ampguest.h
-	@mkdir -p $(BUILD)
-	$(CC) $(CPPFLAGS) $(CFLAGS) -DHOST_BUILD \
-		-DAMPGUEST_URL='"fixture://ampguest.tar.gz"' \
-		-DAMPGUEST_SHA256='"31cb33ccfb2a33a22bea3a7a262a239e5e4098cf30b51d526df91fc973e94cd1"' \
-		-DAMPGUEST_ARCHIVE_BYTES=304ULL -DAMPGUEST_UNPACKED_BYTES=8192ULL \
-		-o $@ $(AG_SRC) $(LDFLAGS) $(LDLIBS)
 
 # Native transfer session against real TCP sockets and a temporary card. Use
 # an OS-assigned test port rather than the firmware's fixed port.
@@ -875,9 +813,6 @@ TAGS_DECODE_SRC = $(ROOT)/src/system/decode/decode.c \
                   $(ROOT)/src/system/decode/growfile.c \
                   $(ROOT)/src/system/streaming/streambridge.c \
                   $(ROOT)/src/system/streaming/ampstream.c \
-                  $(ROOT)/src/system/streaming/amplocal.c \
-                  $(ROOT)/src/system/streaming/ampwrapper.c \
-                  $(ROOT)/src/system/streaming/ampapi.c \
                   $(ROOT)/src/system/streaming/amphls.c \
                   $(ROOT)/src/system/streaming/ampfp4.c \
                   $(ROOT)/src/system/net/http.c $(ROOT)/src/system/net/tls.c \
@@ -1173,21 +1108,17 @@ CODEC = $(filter-out %/wavpackdec.c %/opusdec.c,$(wildcard $(ROOT)/src/system/de
 # the codec suite links it (with the full bridge closure -- under ASan the
 # --gc-sections pruning that hid these references no longer applies).
 AMPDECODE_SRC = $(ROOT)/src/system/streaming/ampstream.c \
-                $(ROOT)/src/system/streaming/amplocal.c \
-                $(ROOT)/src/system/streaming/ampguest.c \
                 $(ROOT)/src/system/streaming/ampfp4.c \
                 $(ROOT)/src/system/streaming/amphls.c \
-                $(ROOT)/src/system/streaming/ampwrapper.c \
-                $(ROOT)/src/system/streaming/ampapi.c \
-                $(ROOT)/src/system/core/sha256.c $(FAIRPLAY_SRC)
+                $(FAIRPLAY_SRC)
 .PHONY: codecs sanitize-codecs
 codecs: $(BUILD)/test_codecs
 	python3 run_subsonic_tests.py $(BUILD)/test_codecs
 
-$(BUILD)/test_codecs: test_codecs.c support.c $(CORE) $(CODEC) $(AMPDECODE_SRC)
+$(BUILD)/test_codecs: test_codecs.c ampstubs.c support.c $(CORE) $(CODEC) $(AMPDECODE_SRC)
 	@mkdir -p $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DTEST_REAL_CODECS=1 $(shell $(PKG_CONFIG) --cflags opusfile wavpack) \
-		-o $@ test_codecs.c support.c $(CORE) $(CODEC) $(AMPDECODE_SRC) $(LDFLAGS) $(LDLIBS) $(shell $(PKG_CONFIG) --static --libs opusfile wavpack)
+		-o $@ test_codecs.c ampstubs.c support.c $(CORE) $(CODEC) $(AMPDECODE_SRC) $(LDFLAGS) $(LDLIBS) $(shell $(PKG_CONFIG) --static --libs opusfile wavpack)
 
 # Existing MP4 tag copies intentionally truncate display strings; GCC -O1
 # diagnoses those inlined bounded copies. Keep all other warnings fatal.
@@ -1202,10 +1133,10 @@ sanitize-codecs:
 ampalac: $(BUILD)/test_ampalac
 	$(BUILD)/test_ampalac
 
-$(BUILD)/test_ampalac: test_ampalac.c support.c $(CORE) $(CODEC) $(AMPDECODE_SRC)
+$(BUILD)/test_ampalac: test_ampalac.c ampstubs.c support.c $(CORE) $(CODEC) $(AMPDECODE_SRC)
 	@mkdir -p $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DTEST_REAL_CODECS=1 $(shell $(PKG_CONFIG) --cflags opusfile wavpack) \
-		-o $@ test_ampalac.c support.c $(CORE) $(CODEC) $(AMPDECODE_SRC) $(LDFLAGS) $(LDLIBS) \
+		-o $@ test_ampalac.c ampstubs.c support.c $(CORE) $(CODEC) $(AMPDECODE_SRC) $(LDFLAGS) $(LDLIBS) \
 		$(shell $(PKG_CONFIG) --static --libs opusfile wavpack)
 
 sanitize-ampalac:

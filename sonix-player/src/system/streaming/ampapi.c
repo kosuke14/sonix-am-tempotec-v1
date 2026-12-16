@@ -296,6 +296,48 @@ int ampapi_collection(const char *dev_token, const char *music_user_token,
 	return fetch_items(url, headers, "data", out, max, error, error_size);
 }
 
+static bool ampapi_account_storefront(const char *dev_token, const char *music_user_token,
+									  char *out, size_t out_size, char *error,
+									  size_t error_size);
+
+// MusicKit's song resources carry the enhanced HLS master URL under
+// attributes.extendedAssetUrls.enhancedHls. That master is the one with ALAC
+// and E-AC-3 variants; webPlayback's legacy assets cover AAC only.
+static bool ampapi_catalog_master(const char *dev_token, const char *music_user_token,
+								  const char *adam_id, char *out, size_t out_size, char *error,
+								  size_t error_size) {
+	char store[32];
+	if (!ampapi_account_storefront(dev_token, music_user_token, store, sizeof(store), error,
+								   error_size)) {
+		return false;
+	}
+	char headers[2812];
+	auth_headers(dev_token, music_user_token, headers, sizeof(headers));
+	char url[512];
+	snprintf(url, sizeof(url), "%s/v1/catalog/%.20s/songs/%.32s?extend=extendedAssetUrls",
+			 api_base, store, adam_id);
+	http_req_t req = {.extra_headers = headers, .want_error_body = true};
+	char *resp = NULL;
+	size_t len = 0;
+	int status = 0;
+	if (!http_request(url, &req, &resp, &len, AMP_API_LIMIT, AMP_API_TIMEOUT, &status) ||
+		status != 200) {
+		free(resp);
+		return false;
+	}
+	json_doc_t doc;
+	if (!json_parse(resp, &doc)) {
+		free(resp);
+		return false;
+	}
+	free(resp);
+	int tok = json_path(&doc, json_root(&doc),
+						"data.0.attributes.extendedAssetUrls.enhancedHls");
+	bool ok = tok >= 0 && json_str_exact(&doc, tok, out, out_size) && out[0];
+	json_free(&doc);
+	return ok;
+}
+
 int ampapi_playback(const char *dev_token, const char *music_user_token,
 					const char *adam_id, char *playlist_url, size_t playlist_size,
 					char *key_server, size_t key_server_size, char *error,
@@ -318,7 +360,6 @@ int ampapi_playback(const char *dev_token, const char *music_user_token,
 	snprintf(headers, sizeof(headers),
 			 "Authorization: Bearer %s\r\n"
 			 "X-Apple-Music-User-Token: %s\r\n"
-			 "Content-Type: application/json\r\n"
 			 "Origin: https://music.apple.com\r\n"
 			 "Referer: https://music.apple.com/\r\n",
 			 dev_token, music_user_token);
@@ -332,6 +373,7 @@ int ampapi_playback(const char *dev_token, const char *music_user_token,
 					  .body = body,
 					  .body_len = strlen(body),
 					  .method = "POST",
+					  .content_type = "application/json",
 					  .want_error_body = true,
 					  .allow_empty_body = true,
 					  .http_11 = true};
@@ -371,7 +413,38 @@ int ampapi_playback(const char *dev_token, const char *music_user_token,
 	if (key_server && key_server_size) {
 		json_obj_str(&doc, first, "hls-key-server-url", key_server, key_server_size);
 	}
+	// Remember a legacy cbcp asset as the last-resort fallback; the
+	// MusicKit enhanced master below is where ALAC/Atmos variants live.
+	char asset_url[640] = "";
+	if (!got && playlist_url && playlist_size) {
+		int assets = json_get(&doc, first, "assets");
+		int n = assets >= 0 ? json_len(&doc, assets) : 0;
+		for (int i = 0; i < n; i++) {
+			int a = json_at(&doc, assets, i);
+			if (a < 0) {
+				continue;
+			}
+			char flavor[64] = "", url[640] = "";
+			if (json_obj_str(&doc, a, "flavor", flavor, sizeof(flavor)) &&
+				strstr(flavor, ":cbcp") &&
+				json_obj_str(&doc, a, "URL", url, sizeof(url)) && url[0]) {
+				snprintf(asset_url, sizeof(asset_url), "%s", url);
+				break;
+			}
+		}
+	}
 	json_free(&doc);
+	if (!got && playlist_url && playlist_size) {
+		got = ampapi_catalog_master(dev_token, music_user_token, adam_id, playlist_url,
+									playlist_size, error, error_size);
+		if (!got && asset_url[0]) {
+			snprintf(playlist_url, playlist_size, "%s", asset_url);
+			got = 1;
+			if (error && error_size) {
+				error[0] = '\0';
+			}
+		}
+	}
 	if (!got) {
 		snprintf(error, error_size, "ampapi_no_playlist");
 		return -2;

@@ -1,13 +1,11 @@
 #include "ampstream.h"
 
-#include "ampguest.h"
-#include "amplocal.h"
+#include "ampnative.h"
 
 #include "amphls.h"
 #include "ampfp4.h"
-#include "ampwrapper.h"
-#include "src/system/core/config.h"
-#include "src/system/core/json.h"
+#include "ampfairplay.h"
+#include "ampkey.h"
 #include "src/system/net/http.h"
 
 #include <pthread.h>
@@ -17,12 +15,11 @@
 #include <string.h>
 
 // The producer half of Apple Music playback. One run_source() behind each
-// bridge owns the whole pipeline: the playback dispatch (via the on-device
-// guest daemon), the HLS walk (amphls.c), the fMP4 slicing (ampfp4.c) and
-// the decryption, in batches through the local listener's TCP door
-// (ampwrapper.c). What lands
-// in the ring is plain ADTS AAC or ALAC/EC-3 as framed access units when the
-// quality setting or the Atmos toggle picked that rendition.
+// bridge owns the whole pipeline: the playback dispatch through the native
+// catalog/WebPlayback APIs, the HLS walk (amphls.c), the fMP4 slicing
+// (ampfp4.c) and the native FairPlay decryption (ampkey.c/ampfairplay.c).
+// What lands in the ring is plain ADTS AAC or ALAC/EC-3 as framed access
+// units when the quality setting or the Atmos toggle picked that rendition.
 
 // Playlists and the init segment are text: a master is a few kilobytes, a
 // variant's one line per fifteen-second fragment.
@@ -36,30 +33,28 @@
 #define AMP_FRAGMENT_MAX (14 * 1024 * 1024)
 // The fragment buffer across BOTH sources: the wanted track and the
 // prefetch never hold more than this together. The device has 56 MB for
-// everything -- the guest runtime included -- so the second producer waits
-// for a window rather than doubling the peak. The variant pick plans
-// against the same ceiling, cut down by what MemAvailable reports.
+// everything, so the second producer waits for a window rather than doubling
+// the peak. The variant pick plans against the same ceiling, cut down by what
+// MemAvailable reports.
 #define AMP_SCRATCH_BUDGET (14 * 1024 * 1024)
 // A fragment this big also wants the system to have the room right now:
 // MemAvailable, page cache included, must cover it with change to spare.
 #define AMP_FRAGMENT_MARGIN (8 * 1024 * 1024)
 // The reassembly output a batch may claim. The bridge reads from here, so a
 // batch never starts unless its whole ADTS output fits. This also bounds the
-// protected-range storage: the ciphertext handed to the wrapper is never
+// protected-range storage: the ciphertext handed to native decryption is never
 // larger than the frames it will come back as.
 #define AMP_EMIT_SIZE (256 * 1024)
-// The wrapper's per-request sample ceiling (the WV2D frame budget).
+// The per-batch sample ceiling (the decrypt scratch frame budget).
 #define AMP_BATCH_MAX 128
 // The ADTS frame length field is thirteen bits; a larger sample cannot be
 // carried no matter how it was sliced.
 #define AMP_FRAME_MAX 8191
 #define AMP_TIMEOUT 20
 
-// The prefetch description (index 0) of an enhanced-HLS stream is guarded
-// with a key Apple publishes to every client -- but the published constant
-// does not open these samples (every local attempt decodes to noise, while
-// the daemon's own FairPlay context decrypts the same URI cleanly), so all
-// samples ride the daemon's batches, first fragment included.
+// The prefetch description (index 0) of an enhanced-HLS stream may carry a
+// key Apple publishes to every client; the samples still go through the same
+// per-segment FairPlay key lookup, first fragment included.
 
 // What the producer learned about the stream, per slot, for the decoder. The
 // producer publishes it right after parsing the init segment; the decoder
@@ -72,14 +67,20 @@ static bool slot_info_ready[2];
 // the source state: everything one start of one track owns
 // ---------------------------------------------------------------------------
 
+#define AMP_KEY_CACHE 4
+
 typedef struct {
 	char adam_id[32];
-	int decrypt_port;
 	int slot_index;
 
 	amphls_playlist_t list;
 	ampfp4_init_t init;
-	ampw_decrypt_t *dec;
+	struct {
+		bool valid;
+		char uri[512];
+		ampfairplay_key_t key;
+	} keys[AMP_KEY_CACHE];
+	int key_next;
 
 	uint8_t *text;	// playlists and the init segment: small, fixed
 	uint8_t *scratch; // one media segment, sized to the fragment, freed spent
@@ -88,9 +89,6 @@ typedef struct {
 	uint8_t *emit;	// reassembled ADTS, drained by the bridge
 	size_t emit_len;
 	size_t concat_used;
-	bool reported; // the end-of-stream play report fired once
-	bool leased;   // the playback lease was taken for this stream
-
 	int seg_next;	  // the next segment to fetch
 	char seg_key[512]; // the FairPlay key URI of the loaded segment
 
@@ -161,26 +159,6 @@ static size_t write_frame_header(unsigned char *h, const ampfp4_init_t *init, si
 	return 7;
 }
 
-// The host part of the configured wrapper base, for the TCP decrypt door.
-// The HTTP port the base carries is the daemon's own; the decrypt port is
-// configured separately and may differ.
-// songList[0]'s master playlist URL out of the playback dispatch.
-static bool playback_url(const char *body, char *url, size_t size, char *error, size_t error_size) {
-	json_doc_t doc;
-	if (!json_parse(body, &doc)) {
-		snprintf(error, error_size, "amp_playback_failed");
-		return false;
-	}
-	int songs = json_path(&doc, json_root(&doc), "songList");
-	int first = songs >= 0 ? json_at(&doc, songs, 0) : -1;
-	bool ok = first >= 0 && json_obj_str(&doc, first, "hls-playlist-url", url, size) && url[0];
-	if (!ok) {
-		snprintf(error, error_size, "amp_playback_failed");
-	}
-	json_free(&doc);
-	return ok;
-}
-
 // The dispatch points at P<adam>_lossy.m3u8, whose variant list has no ALAC
 // rendition; the same directory's P<adam>_default.m3u8 does. Rewrites only
 // the basename, leaving scheme, host and directory untouched.
@@ -200,12 +178,6 @@ static bool default_master_url(const char *master, char *out, size_t size) {
 // fetching: every network step goes through the bridge's socket hook, so a
 // canceled stream breaks a recv in progress instead of waiting out a timeout
 // ---------------------------------------------------------------------------
-
-// ampw_decrypt_open polls this between socket waits.
-static bool decrypt_stale(void *user) {
-	streambridge_source_t *src = user;
-	return src->stale(src);
-}
 
 // One piece of a resource. Apple's music playlists point every fragment at
 // the same `_m.mp4` and select it with EXT-X-BYTERANGE, so a plain GET would
@@ -293,8 +265,29 @@ static bool fetch_text(streambridge_source_t *src, const char *url, uint8_t *buf
 }
 
 // ---------------------------------------------------------------------------
-// the batch: one key URI's worth of ciphertext, sent in one WV2D round trip
+// the batch: one key URI's worth of ciphertext, decrypted natively in place
 // ---------------------------------------------------------------------------
+
+static bool source_key(amp_source_t *st, const char *uri, ampfairplay_key_t *out, char *error,
+					   size_t error_size) {
+	for (int i = 0; i < AMP_KEY_CACHE; i++) {
+		if (st->keys[i].valid && strcmp(st->keys[i].uri, uri) == 0) {
+			*out = st->keys[i].key;
+			return true;
+		}
+	}
+	ampfairplay_key_t key;
+	if (!ampkey_fetch(st->adam_id, uri, &key, error, error_size)) {
+		return false;
+	}
+	int slot = st->key_next % AMP_KEY_CACHE;
+	st->key_next = (slot + 1) % AMP_KEY_CACHE;
+	snprintf(st->keys[slot].uri, sizeof(st->keys[slot].uri), "%s", uri);
+	st->keys[slot].key = key;
+	st->keys[slot].valid = true;
+	*out = key;
+	return true;
+}
 
 // Writes the batch's reassembled frames into the emit buffer. Runs only
 // between read() calls, when the bridge has drained emit: the batch bound
@@ -303,35 +296,33 @@ static int flush_batch(amp_source_t *st, char *error, size_t error_size) {
 	if (!st->batch.count) {
 		return 1;
 	}
-	if (!st->dec) {
-		snprintf(error, error_size, "amp_decrypt_closed");
-		return -1;
-	}
-	const uint8_t *bufs[AMP_BATCH_MAX];
-	size_t lens[AMP_BATCH_MAX];
-	uint8_t *plains[AMP_BATCH_MAX];
-	size_t plain_lens[AMP_BATCH_MAX];
-	for (int i = 0; i < st->batch.count; i++) {
-		bufs[i] = st->batch.items[i].cbc.aligned;
-		lens[i] = st->batch.items[i].cbc.aligned_len;
-	}
-	if (!ampw_decrypt_batch(st->dec, st->adam_id, st->batch.uri, bufs, lens, st->batch.count,
-							plains, plain_lens, error, error_size)) {
+	ampfairplay_key_t key;
+	if (!source_key(st, st->batch.uri, &key, error, error_size)) {
 		return -1;
 	}
 	for (int i = 0; i < st->batch.count; i++) {
 		const ampfp4_sample_t *s = &st->frag.samples[st->batch.items[i].sample_index];
 		size_t hs = frame_header_size(&st->init);
 		if (st->emit_len + hs + s->size > AMP_EMIT_SIZE) { // unreachable under the batch bound
-			free(plains[i]);
 			snprintf(error, error_size, "amp_emit_overflow");
 			return -1;
 		}
-		ampfp4_reassemble(s, plains[i], plain_lens[i], st->batch.items[i].cbc.tail,
+		const uint8_t *cipher = st->batch.items[i].cbc.aligned;
+		size_t clen = st->batch.items[i].cbc.aligned_len;
+		uint8_t *plain = malloc(clen ? clen : 1);
+		if (!plain) {
+			snprintf(error, error_size, "amp_out_of_memory");
+			return -1;
+		}
+		if (clen) {
+			memcpy(plain, cipher, clen);
+		}
+		ampfairplay_decrypt_sample(&key, plain, clen);
+		ampfp4_reassemble(s, plain, clen, st->batch.items[i].cbc.tail,
 						  st->batch.items[i].cbc.tail_len, st->emit + st->emit_len + hs);
 		write_frame_header(st->emit + st->emit_len, &st->init, s->size);
 		st->emit_len += hs + s->size;
-		free(plains[i]);
+		free(plain);
 	}
 	st->batch.count = 0;
 	st->batch.out_bytes = 0;
@@ -380,7 +371,7 @@ static int process_sample(amp_source_t *st, char *error, size_t error_size) {
 	}
 	ampfp4_cbcs_t cbc;
 	if (!ampfp4_cbcs_split(s, &cbc)) {
-		// Nothing for the wrapper: the bytes are the frame already.
+		// Nothing to decrypt: the bytes are the frame already.
 		memcpy(st->emit + hs, s->data, s->size);
 		write_frame_header(st->emit, &st->init, s->size);
 		st->emit_len = frame;
@@ -610,36 +601,18 @@ static bool amp_source_open(streambridge_source_t *src, char *error, size_t erro
 		snprintf(error, error_size, "amp_out_of_memory");
 		return false;
 	}
-	st->decrypt_port = (int)config_get_int("applemusic", "decrypt_port", 10020);
-	if (!ampguest_enabled()) {
-		// No guest tree on the card: nothing on this device can run the Apple
-		// libraries, so there is no playback dispatch and no decrypt door.
-		snprintf(error, error_size, "amp_not_configured");
+	// The native playback dispatch: Media API tokens -> WebPlayback /
+	// MusicKit enhanced master URL.
+	ampnative_me_t me;
+	if (!ampnative_me(&me, error, error_size)) {
 		return false;
 	}
-
-	// The playback dispatch, then the playlist walk: master, the AAC variant
-	// (HE-AAC only as the fallback), the variant itself, the init segment.
-	char *body = NULL;
-	size_t body_len = 0;
-	if (!amplocal_playback(st->adam_id, &body, &body_len, error, error_size)) {
+	char master_url[640] = "";
+	int dispatched = ampapi_playback(me.dev_token, me.music_user_token, st->adam_id, master_url,
+									 sizeof(master_url), NULL, 0, error, error_size);
+	memset(&me, 0, sizeof(me));
+	if (dispatched != 0 || !master_url[0]) {
 		return false;
-	}
-	char master_url[640];
-	bool got_url = playback_url(body, master_url, sizeof(master_url), error, error_size);
-	free(body);
-	if (!got_url) {
-		return false;
-	}
-	// The dispatch registered the play request; the lease registers the
-	// playing DEVICE (the official clients lease every play and interrupt
-	// other devices). A failure leaves a log line, never the playback.
-	char rerr[192] = "";
-	if (amplocal_lease_begin(st->adam_id, rerr, sizeof(rerr))) {
-		st->leased = true;
-	} else {
-		fprintf(stderr, "ampstream: playback lease for %s not taken (%s)\n",
-				st->adam_id, rerr);
 	}
 	size_t len = 0;
 	if (!fetch_text(src, master_url, st->text, AMP_TEXT_SIZE, &len, error, error_size)) {
@@ -673,10 +646,18 @@ static bool amp_source_open(streambridge_source_t *src, char *error, size_t erro
 	char variant_url[640];
 	if (!amphls_pick_preferred((const char *)st->text, master_url, variant_url,
 							   sizeof(variant_url), pick_budget(), tier_cap, tier_floor)) {
-		snprintf(error, error_size, "amp_no_variant");
-		return false;
+		// A legacy webPlayback asset is already the media playlist (no
+		// EXT-X-STREAM-INF master): use it directly.
+		if (strstr((const char *)st->text, "#EXT-X-KEY") &&
+			strstr((const char *)st->text, "#EXTINF")) {
+			snprintf(variant_url, sizeof(variant_url), "%s", master_url);
+		} else {
+			snprintf(error, error_size, "amp_no_variant");
+			return false;
+		}
 	}
-	if (!fetch_text(src, variant_url, st->text, AMP_TEXT_SIZE, &len, error, error_size)) {
+	if (strcmp(variant_url, master_url) != 0 &&
+		!fetch_text(src, variant_url, st->text, AMP_TEXT_SIZE, &len, error, error_size)) {
 		return false;
 	}
 	char variant_copy[640];
@@ -742,13 +723,8 @@ static bool amp_source_open(streambridge_source_t *src, char *error, size_t erro
 		}
 	}
 
-	// Decrypt always runs on this device: the local listener (amplocal) owns
-	// the decrypt port on loopback and drives the guest daemon.
-	st->dec = ampw_decrypt_open("127.0.0.1", st->decrypt_port, decrypt_stale, src);
-	if (!st->dec) {
-		snprintf(error, error_size, "amp_decrypt_connect");
-		return false;
-	}
+	// Keys are fetched on demand in flush_batch() by the native FairPlay
+	// module (SPC v2 -> FPS CKC -> key/IV); nothing to open here.
 	return true;
 }
 
@@ -771,17 +747,6 @@ static long amp_source_read(streambridge_source_t *src, void *out, size_t bytes,
 			return written ? (long)written : -1;
 		}
 		if (r == 0) {
-			// The track streamed to its end: this is a play. The report is
-			// the user's choice ([applemusic] report_playback) and the
-			// daemon's to deliver; a refusal only leaves a log line.
-			if (!st->reported && config_get_int("applemusic", "report_playback", 1)) {
-				st->reported = true;
-				char rerr[192] = "";
-				if (!amplocal_report_play(st->adam_id, rerr, sizeof(rerr))) {
-					fprintf(stderr, "ampstream: play report for %s not sent (%s)\n",
-							st->adam_id, rerr);
-				}
-			}
 			break; // clean end of stream
 		}
 	}
@@ -796,12 +761,7 @@ static void amp_source_close(streambridge_source_t *src) {
 	// The slot's codec survives this close on purpose: a short stream can
 	// reach EOF while the decoder is still priming, and the decoder asks for
 	// the cookie right after. Reusing the slot (choose_slot) or canceling the
-	// lease clears it, so no other track can inherit it.
-	if (st->leased) {
-		amplocal_lease_end();
-		st->leased = false;
-	}
-	ampw_decrypt_close(st->dec);
+	// slot release clears it, so no other track can inherit it.
 	ampfp4_free_fragment(&st->frag);
 	amphls_free_playlist(&st->list);
 	scratch_release(st);
@@ -983,7 +943,6 @@ static int choose_slot(const char *path, bool prefetch) {
 
 bool ampstream_prepare(char *path, size_t path_size) {
 	(void)path_size; // the stream is written under the name the queue already holds
-	amplocal_init(); // no-op unless [applemusic] translate=1
 	if (!ampstream_owns(path)) {
 		ampstream_cancel();
 		return true;
@@ -1052,7 +1011,7 @@ void ampstream_reset(void) {
 	pthread_mutex_lock(&lock);
 	cancel_locked();
 	// Adam ids only mean something to the account that supplied this page.
-	// No stale playlist may silently reuse them on a new wrapper or account.
+	// No stale playlist may silently reuse them on a new account or track.
 	free(queue);
 	queue = NULL;
 	queue_count = 0;
@@ -1174,19 +1133,23 @@ bool ampstream_lyrics_ttml(const char *path, char **ttml, char *error, size_t er
 		snprintf(error, error_size, "amp_lyrics_no_track");
 		return false;
 	}
-	amplocal_me_t me;
+	ampnative_me_t me;
 	memset(&me, 0, sizeof(me));
-	if (!amplocal_me(&me, error, error_size)) {
+	if (!ampnative_me(&me, error, error_size)) {
+		memset(&me, 0, sizeof(me));
 		return false;
 	}
 	if (!me.authenticated) {
+		memset(&me, 0, sizeof(me));
 		snprintf(error, error_size, "amp_not_authenticated");
 		return false;
 	}
 	// The lyrics endpoint answers in the account's storefront, not the
 	// configured catalog one; ampapi_lyrics resolves it from the tokens.
-	return ampapi_lyrics(me.dev_token, me.music_user_token, NULL, song.id, ttml, error,
-						 error_size) == 0;
+	bool ok = ampapi_lyrics(me.dev_token, me.music_user_token, NULL, song.id, ttml, error,
+							error_size) == 0;
+	memset(&me, 0, sizeof(me));
+	return ok;
 }
 
 bool ampstream_take_error(char *out, size_t size) {

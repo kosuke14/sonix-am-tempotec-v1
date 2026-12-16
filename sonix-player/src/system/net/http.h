@@ -139,6 +139,12 @@ typedef struct {
 	// signs accounts in today speaks 1.1.
 	bool http_11;
 
+	// Optional single response header copy (name/value), used by the
+	// native Store sign-in for X-Set-Apple-Store-Front.
+	const char *collect_header_name;
+	char *collect_header;
+	size_t collect_header_size;
+
 } http_req_t;
 
 // Like http_get_ex(), but with the method and body chosen by the caller.

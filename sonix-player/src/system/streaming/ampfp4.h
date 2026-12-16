@@ -9,7 +9,7 @@
 // enhanced-HLS stream (codec, channels, the AudioSpecificConfig the ADTS
 // headers are built from, the encryption description) and each media segment
 // (moof/trun/senc + mdat) sliced into the individual encrypted samples that
-// the wrapper decrypts. The slicing rules here are the ones gamdl's native
+// the native decryptor consumes. The slicing rules here are the ones gamdl's native
 // ammuxer follows, reduced to what audio streaming needs.
 
 // One parsed init segment.
@@ -33,7 +33,7 @@ typedef struct {
 	int alac_cookie_len;
 	unsigned char alac_cookie[24];
 	// Encryption descriptions, in stsd order. Index 0 is the "prefetch"
-	// description Apple guards with a public key; the rest go to the wrapper.
+	// description Apple guards with a public key; the rest go to the decryptor.
 	struct {
 		int crypt_byte_block, skip_byte_block; // 1:9 patterns; 0 when plain CBC
 		int per_sample_iv_size;				   // 0, 8 or 16
@@ -80,7 +80,7 @@ bool ampfp4_parse_fragment(const uint8_t *seg, size_t seg_len, uint32_t track_id
 						   size_t error_size);
 void ampfp4_free_fragment(ampfp4_fragment_t *frag);
 
-// The wrapper batch's view of a sample: the protected ranges concatenated and
+// The decrypt batch's view of a sample: the protected ranges concatenated and
 // cut to a 16-byte boundary (the part AES-CBC actually covers), with what
 // remains -- the clear ranges and the sub-block tail -- kept for reassembly.
 typedef struct {
@@ -90,7 +90,7 @@ typedef struct {
 	size_t tail_len;
 } ampfp4_cbcs_t;
 
-// False when the sample carries nothing for the wrapper (all clear or too
+// False when the sample carries nothing to decrypt (all clear or too
 // short to hold a block): it goes to the output unchanged. When the sample
 // carries subsamples, `out->aligned` is left NULL -- the protected ranges
 // must first be concatenated with ampfp4_concatenate_protected() into a
@@ -98,7 +98,7 @@ typedef struct {
 bool ampfp4_cbcs_split(const ampfp4_sample_t *s, ampfp4_cbcs_t *out);
 
 // Copies the protected ranges of `s`, in subsample order, into dst (at most
-// dst_size bytes). The result is what the wrapper receives as this sample's
+// dst_size bytes). The result is what the decryptor receives as this sample's
 // ciphertext, and what out->aligned names after the caller assigns it.
 void ampfp4_concatenate_protected(const ampfp4_sample_t *s, uint8_t *dst, size_t dst_size);
 

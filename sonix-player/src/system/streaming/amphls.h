@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// The HLS half of Apple Music playback: the wrapper's dispatch hands over a
+// The HLS half of Apple Music playback: the playback dispatch hands over a
 // master playlist URL, and everything this player needs afterwards is read out
 // of the playlists themselves -- which variant carries the codec the device
 // can play, which FairPlay key URI guards which segment, and where the

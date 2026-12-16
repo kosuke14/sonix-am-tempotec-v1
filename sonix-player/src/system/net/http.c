@@ -1040,6 +1040,11 @@ static bool get_once(const url_t *u, const http_req_t *req, char **out, size_t *
 			}
 		}
 	}
+	if (req->collect_header && req->collect_header_size > 0 && req->collect_header_name &&
+		req->collect_header_name[0]) {
+		header_value(headers, req->collect_header_name, req->collect_header,
+					 req->collect_header_size);
+	}
 	if (req->collect_cookies && req->collect_cookies_size > 0) {
 		const char *line = headers;
 		while (line && *line) {

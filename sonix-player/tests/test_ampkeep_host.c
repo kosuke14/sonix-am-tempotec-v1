@@ -8,7 +8,8 @@
 #include "src/system/streaming/ampstream.h"
 #include "src/system/streaming/ampkeep.h"
 #include "src/system/streaming/ampapi.h"
-#include "src/system/streaming/amplocal.h"
+#include "src/system/streaming/ampnative.h"
+#include "src/system/streaming/anisette.h"
 #include "src/system/device/system.h"
 #include "src/system/core/config.h"
 #include "src/system/decode/decode.h"
@@ -22,22 +23,22 @@
 
 int main(void) {
 	setvbuf(stdout, NULL, _IONBF, 0);
-	int dk = system("pkill -f ampdaemon-auth >/dev/null 2>&1");
-	(void)dk;
-	sleep(1);
-
 	char ini[128];
 	snprintf(ini, sizeof(ini), "/tmp/ampkeep-host.ini");
 	unlink(ini);
 	(void)config_init(ini);
-	config_set_int("applemusic", "translate", 1);
-	config_set("applemusic", "translate_root",
-			   getenv("AMP_HOST_TREE") ? getenv("AMP_HOST_TREE") : "/tmp/guest-host/.ampguest");
-	config_set_int("applemusic", "decrypt_port", 10020);
-	config_set_int("applemusic", "quality", 2);
+	const char *host_root = getenv("AMP_HOST_ROOT");
+	if (!host_root || !host_root[0]) {
+		host_root = storage_sd_root();
+	}
+	ampnative_set_root(host_root);
+	anisette_set_root(host_root);
+	anisette_set_server(config_get("applemusic", "anisette_url", ""));
+	config_set_int("applemusic", "quality",
+				   getenv("AMP_HOST_QUALITY") ? atoi(getenv("AMP_HOST_QUALITY")) : 2);
+	config_set_int("applemusic", "atmos",
+				   getenv("AMP_HOST_ATMOS") ? atoi(getenv("AMP_HOST_ATMOS")) : 0);
 	config_set("applemusic", "storefront", "jp");
-	config_set_int("applemusic", "report_playback", 0);
-	config_set_int("applemusic", "translate_debug", 0);
 
 	ampapi_song_t track = {0};
 	snprintf(track.id, sizeof(track.id), "%s",

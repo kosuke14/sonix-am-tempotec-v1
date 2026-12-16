@@ -1,12 +1,14 @@
-// The real Apple Music chain, played end to end on this machine: the real
-// guest daemon (qemu, warm session, Apple's own servers) signs the dispatch,
-// decrypts every sample over the loopback door, and the player's own
-// producer + buffered ALAC decoder turn it into PCM. No mocks anywhere.
+// The real Apple Music chain, played end to end on this machine: the native
+// session mints the tokens, calls Apple's playback dispatch and FPS, decrypts
+// every sample natively, and the player's own producer + buffered decoder turn
+// it into PCM. No guest tree, no mocks anywhere.
 #include "src/system/streaming/ampstream.h"
 #include "src/system/streaming/ampapi.h"
-#include "src/system/streaming/amplocal.h"
+#include "src/system/streaming/ampnative.h"
+#include "src/system/streaming/anisette.h"
 #include "src/system/decode/decode.h"
 #include "src/system/core/config.h"
+#include "src/system/device/system.h"
 #include "src/system/net/http.h"
 
 #include <assert.h>
@@ -15,35 +17,28 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-#include <sys/wait.h>
 
 int main(void) {
 	setvbuf(stdout, NULL, _IONBF, 0);
-
-	// A previous run's daemon outlives the harness (setsid, no pdeathsig) and
-	// keeps port 10020: clear the field before this one takes it.
-	int dk = system("pkill -f ampdaemon-auth >/dev/null 2>&1");
-	(void)dk;
-	sleep(1);
 
 	char ini[128];
 	snprintf(ini, sizeof(ini), "/tmp/ampplay-host.ini");
 	unlink(ini);
 	(void)config_init(ini);
-	config_set_int("applemusic", "translate", 1);
-	// Overridable: AMP_HOST_TREE (the guest tree on this host),
-	// AMP_HOST_QUALITY (2 = Lossless, 3 = Hi-Res), AMP_HOST_ADAM (the track).
-	config_set("applemusic", "translate_root",
-			   getenv("AMP_HOST_TREE") ? getenv("AMP_HOST_TREE") : "/tmp/guest-host/.ampguest");
-	config_set_int("applemusic", "decrypt_port", 10020);
+	const char *host_root = getenv("AMP_HOST_ROOT");
+	if (!host_root || !host_root[0]) {
+		host_root = storage_sd_root();
+	}
+	ampnative_set_root(host_root);
+	anisette_set_root(host_root);
+	anisette_set_server(config_get("applemusic", "anisette_url", ""));
+	// Overridable: AMP_HOST_QUALITY (2 = Lossless, 3 = Hi-Res),
+	// AMP_HOST_ATMOS, AMP_HOST_ADAM (the track).
 	config_set_int("applemusic", "quality",
 				   getenv("AMP_HOST_QUALITY") ? atoi(getenv("AMP_HOST_QUALITY")) : 2);
+	config_set_int("applemusic", "atmos",
+				   getenv("AMP_HOST_ATMOS") ? atoi(getenv("AMP_HOST_ATMOS")) : 0);
 	config_set("applemusic", "storefront", "jp");
-	// The play report is refused by the feed today and the refusal aborts the
-	// daemon: AMP_HOST_REPORT=0 keeps the daemon alive across track ends.
-	config_set_int("applemusic", "report_playback",
-				   getenv("AMP_HOST_REPORT") ? atoi(getenv("AMP_HOST_REPORT")) : 1);
-	config_set_int("applemusic", "translate_debug", 0); // no -strace: speed
 
 	ampapi_song_t track = {0};
 	snprintf(track.id, sizeof(track.id), "%s",
@@ -115,6 +110,5 @@ int main(void) {
 		   sqrt(sumsq / (frames * 2 + 1)), delta / (frames * 2));
 	decoder_close(dec);
 	ampstream_reset();
-	amplocal_shutdown();
 	return failed ? 1 : 0;
 }

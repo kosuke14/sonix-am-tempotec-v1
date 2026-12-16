@@ -3,9 +3,10 @@
 
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdint.h>
 
-// The native sign-in: the GrandSlam flow and the anisette machine data, run
-// on the player itself. No emulated daemons, nothing translated -- the same
+// The native sign-in: the GrandSlam flow, the anisette machine data and the
+// Store session, run on the player itself. Nothing translated -- the same
 // requests a Mac's AuthKit sends, made with the player's own sockets.
 //
 // What a sign-in leaves behind on the card is the session: the identity
@@ -54,5 +55,14 @@ typedef struct {
 	bool authenticated;
 } ampnative_me_t;
 bool ampnative_me(ampnative_me_t *out, char *error, size_t error_size);
+
+// Fetches the FairPlay CKC for one track: the WebPlayback license endpoint for
+// skd://itunes.apple.com/afs_... keys (the media user token alone), or Apple's
+// /music/fps endpoint for enhanced-HLS skd://itunes.apple.com/p... keys (the
+// Store session cookies from sign-in). `spc` is the binary SPC v2 request; the
+// decoded CKC bytes are malloc'd in `*ckc` and owned by the caller.
+bool ampnative_fps_license(const char *adam_id, const char *key_uri, const uint8_t *spc,
+						   size_t spc_len, uint8_t **ckc, size_t *ckc_len, char *error,
+						   size_t error_size);
 
 #endif // AMPNATIVE_H

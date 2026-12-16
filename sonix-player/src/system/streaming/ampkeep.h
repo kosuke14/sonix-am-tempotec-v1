@@ -13,7 +13,7 @@
 // like Tidal's -- this module assembles one: the playback dispatch for the
 // adam id, the variant playlist, the init segment rewritten to a plain
 // (non-encrypted) audio sample entry, and every media segment fetched,
-// decrypted through the guest daemon and spliced back in place. What lands
+// decrypted natively and spliced back in place. What lands
 // on the card is
 //
 //     <card>/Music/Apple Music/<artist>/<album>/<nn> <title>.m4a
