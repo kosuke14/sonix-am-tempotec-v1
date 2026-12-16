@@ -1165,6 +1165,30 @@ bool ampstream_metadata(const char *path, song_metadata_t *out) {
 	return true;
 }
 
+bool ampstream_lyrics_ttml(const char *path, char **ttml, char *error, size_t error_size) {
+	if (ttml) {
+		*ttml = NULL;
+	}
+	ampapi_song_t song;
+	if (!path || !ttml || !ampstream_song_for(path, &song) || !song.id[0]) {
+		snprintf(error, error_size, "amp_lyrics_no_track");
+		return false;
+	}
+	amplocal_me_t me;
+	memset(&me, 0, sizeof(me));
+	if (!amplocal_me(&me, error, error_size)) {
+		return false;
+	}
+	if (!me.authenticated) {
+		snprintf(error, error_size, "amp_not_authenticated");
+		return false;
+	}
+	// The lyrics endpoint answers in the account's storefront, not the
+	// configured catalog one; ampapi_lyrics resolves it from the tokens.
+	return ampapi_lyrics(me.dev_token, me.music_user_token, NULL, song.id, ttml, error,
+						 error_size) == 0;
+}
+
 bool ampstream_take_error(char *out, size_t size) {
 	pthread_mutex_lock(&lock);
 	if (!last_error[0] && wanted_slot >= 0) {

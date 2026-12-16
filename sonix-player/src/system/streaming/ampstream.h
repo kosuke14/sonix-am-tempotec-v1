@@ -67,6 +67,10 @@ size_t ampstream_pick_budget(void);
 // Display metadata for the queue entry the path names.
 bool ampstream_metadata(const char *path, song_metadata_t *out);
 
+// The Apple Music lyrics of the queued song the path names, as the TTML
+// document the catalog serves. `*ttml` is malloc'd and owned by the caller.
+bool ampstream_lyrics_ttml(const char *path, char **ttml, char *error, size_t error_size);
+
 // The queued catalog song a path names, for the track menu's download action.
 bool ampstream_song_for(const char *path, ampapi_song_t *out);
 

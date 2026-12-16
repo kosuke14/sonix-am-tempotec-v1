@@ -2416,6 +2416,16 @@ LYRICS_UI_SRC = $(ROOT)/tests/ui/test_lyrics_size.c $(ROOT)/src/system/library/l
                 $(ROOT)/src/system/core/config.c $(ROOT)/src/system/core/lang.c $(ROOT)/src/system/core/json.c
 LYRICS_UI_OBJ = $(patsubst $(ROOT)/%.c,$(BUILD)/ui/%.o,$(LYRICS_UI_SRC)) $(UI_LVGL_OBJ)
 
+.PHONY: lyrics-ttml
+lyrics-ttml: $(BUILD)/test_lyrics_ttml
+	$(BUILD)/test_lyrics_ttml
+
+$(BUILD)/test_lyrics_ttml: test_lyrics_ttml.c $(ROOT)/src/system/library/lyrics.c \
+                           $(ROOT)/src/system/library/lyrics.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ test_lyrics_ttml.c $(ROOT)/src/system/library/lyrics.c \
+		$(LDFLAGS) $(LDLIBS)
+
 .PHONY: lyrics-size-ui
 ui: lyrics-size-ui
 lyrics-size-ui: $(BUILD)/test_lyrics_size

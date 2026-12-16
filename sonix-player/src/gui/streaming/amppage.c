@@ -46,8 +46,7 @@ static lv_obj_t *login_row, *signout_row, *test_row, *account_row;
 static lv_obj_t *guest_row, *guest_value, *note_guest;
 static lv_obj_t *report_card, *report_switch;
 static lv_obj_t *singlestep_card, *singlestep_switch;
-static lv_obj_t *quality_card, *lyrics_card, *lyrics_switch, *note_quality, *note_2fa,
-	*note_settings;
+static lv_obj_t *quality_card, *note_quality, *note_2fa, *note_settings;
 static lv_obj_t *quality_pill[5], *quality_pills_parent;
 static lv_obj_t *login_user_field, *login_pass_field, *login_eye_icon, *remember_switch;
 static lv_obj_t *edit_field, *edit_title;
@@ -613,7 +612,7 @@ static void settings_refresh(void) {
 	bool guest_ready = ampguest_present();
 	lv_obj_t *const login_only[] = {login_row, note_2fa};
 	lv_obj_t *const always[] = {quality_card,
-								lyrics_card, test_row, note_settings,
+								test_row, note_settings,
 								note_quality, guest_row, note_guest,
 								report_card, singlestep_card};
 	lv_obj_t *const signed_rows[] = {account_row, signout_row};
@@ -658,14 +657,6 @@ static void settings_refresh(void) {
 			lv_obj_add_state(singlestep_switch, LV_STATE_CHECKED);
 		} else {
 			lv_obj_remove_state(singlestep_switch, LV_STATE_CHECKED);
-		}
-	}
-	// The lyrics toggle follows the card, the switch follows the setting.
-	if (lyrics_switch) {
-		if (config_get_int("applemusic", "lyrics", 1) != 0) {
-			lv_obj_add_state(lyrics_switch, LV_STATE_CHECKED);
-		} else {
-			lv_obj_remove_state(lyrics_switch, LV_STATE_CHECKED);
 		}
 	}
 	if (remember_switch) {
@@ -781,12 +772,6 @@ static void report_playback_cb(lv_event_t *e) {
 static void singlestep_cb(lv_event_t *e) {
 	bool on = lv_obj_has_state(lv_event_get_target_obj(e), LV_STATE_CHECKED);
 	config_set_int("applemusic", "translate_singlestep", on ? 1 : 0);
-}
-
-static void lyrics_cb(lv_event_t *e) {
-	bool on = lv_obj_has_state(lv_event_get_target(e), LV_STATE_CHECKED);
-	config_set_int("applemusic", "lyrics", on ? 1 : 0);
-	config_save();
 }
 
 // ---------------------------------------------------------------------------
@@ -1697,7 +1682,6 @@ void amppage_init(gui_config_t *cfg) {
 	// the daemon fallback in the worker, never as a prerequisite here.
 	settings_screen = screen();
 	lv_obj_t *container = settingsrow_page(settings_screen, config, "amp_wrapper_settings");
-	lyrics_card = NULL; // built below in signed-in order
 	settingsrow_toggle(container, "amp_remember_password", &remember_switch, remember_cb);
 	login_row = settingsrow_action(container, "amp_sign_in", open_login_cb, NULL);
 	settingsrow_add_icon(login_row, &icon_check, THEME_SEMANTIC_GREEN);
@@ -1736,8 +1720,6 @@ void amppage_init(gui_config_t *cfg) {
 	singlestep_card = settingsrow_toggle(container, "amp_guest_singlestep",
 										 &singlestep_switch, singlestep_cb);
 
-	lyrics_card = settingsrow_toggle(container, "amp_lyrics", &lyrics_switch, lyrics_cb);
-	settingsrow_add_icon(lyrics_card, &icon_music_note, THEME_SEMANTIC_PURPLE);
 	signout_row = settingsrow_action(container, "amp_sign_out", logout_cb, NULL);
 	settingsrow_add_icon(signout_row, &icon_close, THEME_SEMANTIC_RED);
 	test_row = settingsrow_action(container, "amp_connect_save", test_cb, NULL);

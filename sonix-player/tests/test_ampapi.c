@@ -97,6 +97,18 @@ static const char *LIBRARY_ARTIST_ALBUMS_JSON =
 	"{\"id\":\"lAlb1\",\"type\":\"library-albums\",\"attributes\":{"
 	"\"name\":\"Owned Album\",\"artistName\":\"Owned Artist\"}}]}";
 
+static const char *LYRICS_JSON =
+	"{\"data\":[{\"id\":\"144001611\",\"type\":\"lyrics\",\"attributes\":{"
+	"\"ttml\":\"<?xml version=\\\"1.0\\\"?><tt><body><div>"
+	"<p begin=\\\"12.500s\\\">Hello &amp; goodbye</p>"
+	"<p begin=\\\"00:15.250\\\">Second line</p>"
+	"</div></body></tt>\"}}]}";
+
+static const char *NO_LYRICS_JSON = "{\"data\":[]}";
+
+static const char *STOREFRONT_JSON =
+	"{\"data\":[{\"id\":\"jp\",\"type\":\"storefronts\"}]}";
+
 static const char *BAD_TEXT = "<html>gateway timeout</html>";
 
 // --- the socket the answers come from --------------------------------------
@@ -197,6 +209,22 @@ static void *http_serve(void *arg) {
 		} else if (strstr(req, "/v1/catalog/") && strstr(req, "/albums/") &&
 				   strstr(req, "/tracks")) {
 			body = ALBUM_TRACKS_JSON;
+		} else if (strstr(req, "/v1/me/storefront")) {
+			body = STOREFRONT_JSON;
+		} else if (strstr(req, "/v1/catalog/us/songs/144001611/lyrics") ||
+				   strstr(req, "/v1/catalog/jp/songs/144001611/lyrics")) {
+			body = LYRICS_JSON;
+		} else if (strstr(req, "/v1/catalog/us/songs/nolyrics/lyrics")) {
+			body = NO_LYRICS_JSON;
+		} else if (strstr(req, "/v1/catalog/us/songs/fail/lyrics") ||
+				   strstr(req, "/v1/catalog/us/songs/fail/syllable-lyrics")) {
+			status = 404;
+			body = BAD_TEXT;
+		} else if (strstr(req, "/v1/catalog/us/songs/syllableonly/lyrics")) {
+			status = 404;
+			body = BAD_TEXT;
+		} else if (strstr(req, "/v1/catalog/us/songs/syllableonly/syllable-lyrics")) {
+			body = LYRICS_JSON;
 		} else if (strstr(req, "/v1/catalog/us/artists/264736060/albums")) {
 			body = ARTIST_ALBUMS_JSON;
 		} else if (strstr(req, "/v1/me/library/albums/lABC/tracks")) {
@@ -369,6 +397,47 @@ int main(void) {
 	last_path(path, sizeof(path));
 	// the library's artist drill-down rode the account, no storefront
 	CHECK(strstr(path, "/v1/me/library/artists/lART/albums?limit=8") != NULL);
+
+	// --- Apple Music lyrics ------------------------------------------------
+	char *ttml = NULL;
+	int lr = ampapi_lyrics(dev, user, "us", "144001611", &ttml, error, sizeof(error));
+	CHECK(lr == 0);
+	CHECK(ttml != NULL);
+	if (ttml) {
+		CHECK(strstr(ttml, "<tt>") != NULL);
+		CHECK(strstr(ttml, "Hello &amp; goodbye") != NULL);
+		CHECK(strstr(ttml, "Second line") != NULL);
+	}
+	last_path(path, sizeof(path));
+	CHECK(strstr(path, "/v1/catalog/us/songs/144001611/lyrics") != NULL);
+	last_req(req, sizeof(req));
+	CHECK(strstr(req, "Authorization: Bearer dev-token-1") != NULL);
+	CHECK(strstr(req, "Cookie: media-user-token=musertok") != NULL);
+	CHECK(strstr(req, "Origin: https://music.apple.com") != NULL);
+	free(ttml);
+	ttml = NULL;
+	CHECK(ampapi_lyrics(dev, user, "us", "nolyrics", &ttml, error, sizeof(error)) == -2);
+	CHECK(ttml == NULL);
+	CHECK(strcmp(error, "ampapi_no_lyrics") == 0);
+	CHECK(ampapi_lyrics(dev, user, "us", "fail", &ttml, error, sizeof(error)) == -2);
+	CHECK(strcmp(error, "ampapi_http_404") == 0);
+	CHECK(ampapi_lyrics(dev, user, "us", "ab/cd", &ttml, error, sizeof(error)) == -1);
+	CHECK(strcmp(error, "ampapi_bad_args") == 0);
+	// No storefront given: the account's own storefront is asked for first.
+	CHECK(ampapi_lyrics(dev, user, NULL, "144001611", &ttml, error, sizeof(error)) == 0);
+	CHECK(ttml != NULL);
+	last_path(path, sizeof(path));
+	CHECK(strstr(path, "/v1/catalog/jp/songs/144001611/lyrics") != NULL);
+	free(ttml);
+	ttml = NULL;
+	// A track whose line-level document is missing falls back to syllables.
+	CHECK(ampapi_lyrics(dev, user, "us", "syllableonly", &ttml, error, sizeof(error)) == 0);
+	CHECK(ttml != NULL);
+	last_path(path, sizeof(path));
+	CHECK(strstr(path, "/syllable-lyrics") != NULL);
+	free(ttml);
+	ttml = NULL;
+
 
 	// the default storefront follows the player's language, whatever the
 	// device's language file set: the code the mapping answers with is the

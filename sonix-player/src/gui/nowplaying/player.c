@@ -2198,8 +2198,8 @@ typedef struct {
 	char title[256];
 	char artist[256];
 	char album[256];
-	int duration; // seconds, for the LRCLIB search of a streaming track
-	bool from_stream; // no file behind the path: LRCLIB answers in memory only
+	int duration; // seconds, for the LRCLIB search of a local file
+	bool from_stream; // no file behind the path: Apple Music answers in memory only
 	lyrics_t lyrics;
 	int offset_ms;
 } lyrics_job_t;
@@ -2226,17 +2226,15 @@ static void lyrics_arrived(void *user) {
 static void *lyrics_worker(void *arg) {
 	lyrics_job_t *job = arg;
 	if (job->from_stream) {
-		// A streaming track has no file to carry an .lrc beside and no tags to
-		// read: LRCLIB answers from the stream's metadata, and the words live
-		// in memory for this play only.
-		lrclib_record_t *records = NULL;
-		int count = 0;
-		lrclib_result_t r = lrclib_search(job->title, job->artist, job->album, job->duration,
-										  &records, &count);
-		if (r == LRCLIB_OK && count > 0 && records[0].text) {
-			lyrics_from_text(records[0].text, &job->lyrics);
+		// An Apple Music stream has no file to carry an .lrc beside and no
+		// tags to read: the catalog's own lyrics answer for the song, and the
+		// words live in memory for this play only.
+		char *ttml = NULL;
+		char error[192] = "";
+		if (ampstream_lyrics_ttml(job->path, &ttml, error, sizeof(error)) && ttml) {
+			lyrics_from_ttml(ttml, &job->lyrics);
+			free(ttml);
 		}
-		lrclib_free(records, count);
 	} else if (lyrics_load(job->path, job->title, &job->lyrics) && job->lyrics.synced) {
 		job->offset_ms = library_lyrics_offset(job->path);
 	}
@@ -2247,15 +2245,14 @@ static void *lyrics_worker(void *arg) {
 	return NULL;
 }
 
-// Apple Music streams can have words too: LRCLIB answers from the stream's
-// metadata, and the setting decides whether that network leg happens at all.
+// Apple Music streams have words too: the catalog's lyrics answer for the
+// song, fetched as soon as it starts playing.
 static bool amp_lyrics_wanted(const device_state_t *state) {
-	return ampstream_owns(state->current_file) &&
-		   config_get_int("applemusic", "lyrics", 1) != 0;
+	return ampstream_owns(state->current_file);
 }
 
-// Only a file on the card has words to show -- or an Apple Music stream,
-// when the setting asks LRCLIB for them.
+// A file on the card has words to show -- and an Apple Music stream has the
+// catalog's own lyrics.
 static bool lyrics_available(void) {
 	device_state_t state;
 	device_state_get(&state);
@@ -2657,7 +2654,8 @@ static void lyrics_commit(bool on) {
 	lyrics_wanted = on;
 	device_state_t state;
 	device_state_get(&state);
-	lyrics_allowed = addons_enabled("lyrics") && on && playing_local_file(&state);
+	lyrics_allowed = addons_enabled("lyrics") && on &&
+					 (playing_local_file(&state) || amp_lyrics_wanted(&state));
 	lyrics_now = lyrics_allowed && lyrics_has_words();
 	if (lyrics_now) {
 		lyrics_slide_to(LYRICS_FULL);
@@ -2956,7 +2954,14 @@ static void lyrics_search_begin(bool ask_download) {
 // The button over the words: other words for the same file, in their place.
 static void lyrics_find_cb(lv_event_t *e) {
 	(void)e;
-	if (!player_sheet_drag_active()) {
+	if (player_sheet_drag_active()) {
+		return;
+	}
+	device_state_t state;
+	device_state_get(&state);
+	if (ampstream_owns(state.current_file)) {
+		player_lyrics_reload(state.current_file); // ask Apple Music again
+	} else {
 		lyrics_search_begin(false);
 	}
 }
@@ -4976,7 +4981,7 @@ static void update_layout(const device_state_t *state) {
 	// is playing: a file, a cached Qobuz or Tidal track, a podcast, a book, a
 	// station.
 	bool local = playing_local_file(state);
-	bool lyrics = lyrics_wanted && local;
+	bool lyrics = lyrics_wanted && (local || amp_lyrics_wanted(state));
 	bool studio = layout_choice == PLAYER_LAYOUT_STUDIO;
 	bool immersive = layout_choice == PLAYER_LAYOUT_IMMERSIVE;
 	bool poster = layout_choice == PLAYER_LAYOUT_POSTER;

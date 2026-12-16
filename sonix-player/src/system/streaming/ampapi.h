@@ -99,4 +99,14 @@ int ampapi_collection(const char *dev_token, const char *music_user_token,
 					  const char *id, ampapi_song_t *out, int max, char *error,
 					  size_t error_size);
 
+// The Apple Music lyrics of one catalog song, as the TTML document the
+// catalog serves. `*ttml` is malloc'd and owned by the caller; the return is
+// 0 on success, -1 on transport failure and -2 on an API error or a song
+// without lyrics. `storefront` NULL or empty asks the account's own storefront
+// first (the lyrics endpoint answers there), falling back to the player's
+// language.
+int ampapi_lyrics(const char *dev_token, const char *music_user_token,
+				  const char *storefront, const char *song_id, char **ttml,
+				  char *error, size_t error_size);
+
 #endif // AMPAPI_H

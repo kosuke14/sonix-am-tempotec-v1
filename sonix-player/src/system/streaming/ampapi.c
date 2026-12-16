@@ -128,7 +128,8 @@ static void auth_headers(const char *dev_token, const char *music_user_token, ch
 						 size_t size) {
 	snprintf(out, size, "Authorization: Bearer %s\r\n"
 						"Cookie: media-user-token=%s\r\n"
-						"Origin: https://music.apple.com\r\n",
+						"Origin: https://music.apple.com\r\n"
+						"Referer: https://music.apple.com/\r\n",
 			 dev_token, music_user_token);
 }
 
@@ -188,7 +189,6 @@ static int fetch_items(const char *url, const char *headers, const char *data_pa
 		snprintf(error, error_size, "ampapi_bad_json");
 		return -2;
 	}
-	free(body);
 	int root = json_root(&doc);
 	int data = json_path(&doc, root, data_path);
 	int count = 0;
@@ -207,6 +207,7 @@ static int fetch_items(const char *url, const char *headers, const char *data_pa
 		}
 	}
 	json_free(&doc);
+	free(body);
 	return count;
 }
 
@@ -385,4 +386,179 @@ int ampapi_album_tracks(const char *dev_token, const char *music_user_token,
 						int max, char *error, size_t error_size) {
 	return ampapi_collection(dev_token, music_user_token, storefront, false,
 							 AMPAPI_COLLECTION_ALBUM, album_id, out, max, error, error_size);
+}
+
+// A JSON string field copied into a fresh allocation: the TTML document is
+// larger than the fixed buffers the metadata rows use, and its length is
+// known from the token span.
+static char *json_obj_dup_str(const json_doc_t *doc, int obj, const char *key) {
+	int tok = json_get(doc, obj, key);
+	if (tok < 0 || doc->toks[tok].type != JSON_STRING) {
+		return NULL;
+	}
+	size_t cap = (size_t)(doc->toks[tok].end - doc->toks[tok].start) + 1;
+	char *buf = malloc(cap);
+	if (!buf) {
+		return NULL;
+	}
+	if (!json_str_exact(doc, tok, buf, cap)) {
+		free(buf);
+		return NULL;
+	}
+	return buf;
+}
+
+// The account's own storefront (e.g. "jp"), which is what the lyrics
+// endpoint answers in: a catalog song in another storefront can be found
+// but its lyrics are a 404.
+static bool ampapi_account_storefront(const char *dev_token, const char *music_user_token,
+									  char *out, size_t out_size, char *error,
+									  size_t error_size) {
+	char headers[2812];
+	auth_headers(dev_token, music_user_token, headers, sizeof(headers));
+	char url[512];
+	snprintf(url, sizeof(url), "%s/v1/me/storefront", api_base);
+	http_req_t req = {.extra_headers = headers,
+					  .want_error_body = true,
+					  .allow_empty_body = true};
+	char *body = NULL;
+	size_t len = 0;
+	int status = 0;
+	if (!http_request(url, &req, &body, &len, AMP_API_LIMIT, AMP_API_TIMEOUT, &status)) {
+		snprintf(error, error_size, "%s",
+				 http_last_error() ? http_last_error() : "ampapi_failed");
+		return false;
+	}
+	if (status != 200) {
+		snprintf(error, error_size, "ampapi_http_%d", status);
+		free(body);
+		return false;
+	}
+	json_doc_t doc;
+	if (!json_parse(body, &doc)) {
+		free(body);
+		snprintf(error, error_size, "ampapi_bad_json");
+		return false;
+	}
+	int root = json_root(&doc);
+	int data = json_get(&doc, root, "data");
+	int first = data >= 0 ? json_at(&doc, data, 0) : -1;
+	int id = first >= 0 ? json_get(&doc, first, "id") : -1;
+	bool ok = id >= 0 && json_str_exact(&doc, id, out, out_size) && safe_id(out);
+	json_free(&doc);
+	free(body);
+	if (!ok) {
+		snprintf(error, error_size, "ampapi_no_storefront");
+	}
+	return ok;
+}
+
+int ampapi_lyrics(const char *dev_token, const char *music_user_token,
+				  const char *storefront, const char *song_id, char **ttml,
+				  char *error, size_t error_size) {
+	if (error && error_size) {
+		error[0] = '\0';
+	}
+	if (ttml) {
+		*ttml = NULL;
+	}
+	if (!dev_token || !dev_token[0] || !music_user_token || !music_user_token[0] ||
+		!ttml || !song_id || !safe_id(song_id)) {
+		snprintf(error, error_size, "ampapi_bad_args");
+		return -1;
+	}
+	char store[32];
+	if (storefront && storefront[0]) {
+		store_code(storefront, store, sizeof(store));
+	} else {
+		char account[32] = "";
+		if (ampapi_account_storefront(dev_token, music_user_token, account, sizeof(account),
+									  error, error_size)) {
+			snprintf(store, sizeof(store), "%s", account);
+		} else {
+			store_code(NULL, store, sizeof(store));
+		}
+	}
+	char headers[2812];
+	auth_headers(dev_token, music_user_token, headers, sizeof(headers));
+	http_req_t req = {.extra_headers = headers,
+					  .want_error_body = true,
+					  .allow_empty_body = true};
+	char url[512];
+	char *body = NULL;
+	size_t len = 0;
+	int status = 0;
+	// The line-level document is the smaller one and all the player draws;
+	// the syllable document is the fallback for tracks that only carry
+	// word-level timing.
+	static const char *const endpoints[] = {
+		"lyrics",
+		"syllable-lyrics?extend=ttmlLocalizations",
+	};
+	for (size_t i = 0; i < sizeof(endpoints) / sizeof(endpoints[0]); i++) {
+		snprintf(url, sizeof(url), "%s/v1/catalog/%s/songs/%s/%s", api_base, store,
+				 song_id, endpoints[i]);
+		if (!http_request(url, &req, &body, &len, AMP_API_LIMIT, AMP_API_TIMEOUT, &status)) {
+			snprintf(error, error_size, "%s",
+					 http_last_error() ? http_last_error() : "ampapi_failed");
+			return -1;
+		}
+		if (status == 200) {
+			break;
+		}
+		free(body);
+		body = NULL;
+		if (status != 404 || i + 1 == sizeof(endpoints) / sizeof(endpoints[0])) {
+			snprintf(error, error_size, "ampapi_http_%d", status);
+			return -2;
+		}
+	}
+	json_doc_t doc;
+	if (!json_parse(body, &doc)) {
+		free(body);
+		snprintf(error, error_size, "ampapi_bad_json");
+		return -2;
+	}
+	int root = json_root(&doc);
+	int data = json_get(&doc, root, "data");
+	int first = data >= 0 ? json_at(&doc, data, 0) : -1;
+	int attrs = first >= 0 ? json_get(&doc, first, "attributes") : -1;
+	char *text = attrs >= 0 ? json_obj_dup_str(&doc, attrs, "ttml") : NULL;
+	if (!text && attrs >= 0) {
+		// Some catalog answers carry the localized documents as an object;
+		// the first string value is the one the player's language asked for.
+		int loc = json_get(&doc, attrs, "ttmlLocalizations");
+		if (loc >= 0 && doc.toks[loc].type == JSON_STRING) {
+			text = json_obj_dup_str(&doc, attrs, "ttmlLocalizations");
+		} else if (loc >= 0 && doc.toks[loc].type == JSON_OBJECT) {
+			// The object's children are its keys; each key's value is the
+			// token whose parent is that key.
+			int end = doc.toks[loc].end;
+			for (int i = loc + 1; i < doc.count && doc.toks[i].start < end && !text; i++) {
+				if (doc.toks[i].parent != loc || doc.toks[i].type != JSON_STRING) {
+					continue;
+				}
+				for (int v = i + 1; v < doc.count && doc.toks[v].start < end; v++) {
+					if (doc.toks[v].parent == i && doc.toks[v].type == JSON_STRING) {
+						size_t cap = (size_t)(doc.toks[v].end - doc.toks[v].start) + 1;
+						text = malloc(cap);
+						if (text && !json_str_exact(&doc, v, text, cap)) {
+							free(text);
+							text = NULL;
+						}
+						break;
+					}
+				}
+			}
+		}
+	}
+	json_free(&doc);
+	free(body);
+	if (!text || !text[0]) {
+		free(text);
+		snprintf(error, error_size, "ampapi_no_lyrics");
+		return -2;
+	}
+	*ttml = text;
+	return 0;
 }
