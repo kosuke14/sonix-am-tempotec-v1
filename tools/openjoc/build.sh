@@ -39,12 +39,28 @@ git -C "$SRC" checkout -q "$COMMIT"
 # Reset the files touched by the fast-DSP patch so re-running this script is
 # idempotent, then apply it.
 git -C "$SRC" checkout -q -- \
+	crates/openjoc-api/src/binaural.rs \
+	crates/openjoc-api/src/flat7_speaker.rs \
+	crates/openjoc-api/src/lib.rs \
+	crates/openjoc-api/src/session.rs \
+	crates/openjoc-api/src/speaker.rs \
+	crates/openjoc-api/src/tests.rs \
+	crates/openjoc-cli/src/joc_render.rs \
+	crates/openjoc-eac3/src/access_unit.rs \
 	crates/openjoc-eac3/src/audio_block.rs \
 	crates/openjoc-eac3/src/lib.rs \
 	crates/openjoc-eac3/src/single_precision_transform.rs \
+	crates/openjoc-ffmpeg/src/lib.rs \
 	crates/openjoc-joc/src/decoder.rs \
 	crates/openjoc-joc/src/lib.rs \
+	crates/openjoc-qmf/src/radix_four.rs \
+	crates/openjoc-render/src/final_linked_gain.rs \
+	crates/openjoc-render/src/flat7_point_renderer.rs \
+	crates/openjoc-render/src/lib.rs \
+	crates/openjoc-scene/src/assembly.rs \
+	crates/openjoc-scene/src/bridge_control.rs \
 	crates/openjoc-scene/src/payload_decoder.rs
+rm -f "$SRC/crates/openjoc-joc/src/stereo_qmf.rs"
 git -C "$SRC" apply "$HERE/patches/openjoc-fast-dsp.patch"
 
 # The HDF5 stub crate replaces hdf5-pure through Cargo's [patch.crates-io].
@@ -57,6 +73,11 @@ if ! grep -q '^\[patch.crates-io\]' "$SRC/Cargo.toml"; then
 	} >> "$SRC/Cargo.toml"
 fi
 
+# Only the static library is linked into the player; the cdylib would reject
+# the non-PIC static relocation model used to keep MIPS code compact.
+sed -i 's/^crate-type = .*/crate-type = ["staticlib"]/' \
+	"$SRC/crates/openjoc-capi/Cargo.toml"
+
 # OpenJOC's source copy is also the record of the Apache-2.0 provenance.
 mkdir -p "$OUT"
 cp "$SRC/crates/openjoc-capi/include/openjoc.h" "$ROOT/sonix-player/src/system/decode/openjoc.h"
@@ -66,6 +87,7 @@ TARGET_SPEC="$HERE/mipsel-sonix.json"
 	cd "$SRC"
 	CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/.openjoc-build}" \
 	CARGO_TARGET_MIPSEL_SONIX_LINKER="$CC" \
+	RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C relocation-model=static" \
 		cargo +nightly build -p openjoc-capi --release --no-default-features \
 		-Z build-std=std,panic_abort -Zjson-target-spec --target "$TARGET_SPEC"
 )

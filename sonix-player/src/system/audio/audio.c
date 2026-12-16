@@ -46,6 +46,12 @@ static long log_ms(void) {
 	return ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
+static int64_t mono_us(void) {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (int64_t)ts.tv_sec * 1000000LL + ts.tv_nsec / 1000;
+}
+
 
 // The host build has no sound card: ALSA falls back to a null device that
 // swallows a whole track in a few milliseconds, so playback there is over
@@ -4574,6 +4580,7 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 		uint64_t input_frames;
 		double pos_now = (double)bytes_played / bytes_per_sec;
 		health_mark(&health);
+		int64_t work_start_us = mono_us();
 		if (out_bits == 32) {
 			frames_read = decoder_read_pcm_frames_s32(dec, chunk_frames, (int32_t *)buffer);
 			input_frames = frames_read;
@@ -4634,6 +4641,22 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 				// the level: the balance is about what reaches each ear.
 				mono_process((short *)buffer, (int)frames_read, channels);
 				balance_process((short *)buffer, (int)frames_read, channels);
+			}
+		}
+		// A decoder slower than realtime never blocks on the card, so the
+		// playback thread stays runnable at SCHED_RR priority and can starve
+		// the interface on this single core. Give a tenth of that work back
+		// as a sleep: the UI keeps running even if the kernel's RT throttle
+		// is unavailable or the decode is only just missing realtime.
+		int64_t work_us = mono_us() - work_start_us;
+		int64_t chunk_us = sample_rate > 0 ? (int64_t)chunk_frames * 1000000LL / sample_rate : 0;
+		if (chunk_us > 0 && work_us > chunk_us) {
+			int64_t nap_us = work_us / 10;
+			if (nap_us > 10000) {
+				nap_us = 10000;
+			}
+			if (nap_us > 0) {
+				usleep((useconds_t)nap_us);
 			}
 		}
 

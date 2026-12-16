@@ -26,7 +26,7 @@ long getrandom(void *buf, size_t len, unsigned int flags) {
 #define JOC_MAX_CHANNELS 64
 
 struct jocdec {
-	openjoc_stream_decoder *dec;
+	openjoc_decoder *dec;
 	unsigned channels;
 	int rate;
 	float wl[JOC_MAX_CHANNELS];
@@ -36,6 +36,7 @@ struct jocdec {
 	size_t cap;
 	bool failed;
 	bool drained;
+	bool folded;
 };
 
 bool jocdec_available(void) { return true; }
@@ -107,6 +108,9 @@ jocdec_t *jocdec_open(void) {
 	// reference to f32 precision. Enable them before the first session is
 	// created (each crate caches the setting in a OnceLock).
 	setenv("OPENJOC_FAST_DSP", "1", 1);
+	// Fold the 15 reconstruction rows into the device's two output channels in
+	// the QMF domain, so only two QMF synthesis passes run per access unit.
+	setenv("OPENJOC_STEREO_FOLD", "1", 1);
 	openjoc_decoder_config cfg;
 	if (openjoc_decoder_config_init_v1_7(&cfg) != OPENJOC_STATUS_OK) {
 		return NULL;
@@ -118,27 +122,28 @@ jocdec_t *jocdec_open(void) {
 	cfg.downmix = OPENJOC_DOWNMIX_AUTO;
 	cfg.validation_profile = OPENJOC_VALIDATION_AUTO;
 
-	openjoc_stream_decoder *sd = NULL;
-	if (openjoc_stream_decoder_create(&cfg, &sd) != OPENJOC_STATUS_OK || !sd) {
+	openjoc_decoder *sd = NULL;
+	if (openjoc_decoder_create(&cfg, &sd) != OPENJOC_STATUS_OK || !sd) {
 		return NULL;
 	}
 	openjoc_output_info info;
 	if (openjoc_output_info_init(&info) != OPENJOC_STATUS_OK ||
-		openjoc_stream_decoder_get_output_info(sd, &info) != OPENJOC_STATUS_OK ||
+		openjoc_decoder_get_output_info(sd, &info) != OPENJOC_STATUS_OK ||
 		info.channel_count == 0 || info.channel_count > JOC_MAX_CHANNELS) {
-		openjoc_stream_decoder_destroy(sd);
+		openjoc_decoder_destroy(sd);
 		return NULL;
 	}
 	jocdec_t *d = calloc(1, sizeof(*d));
 	if (!d) {
-		openjoc_stream_decoder_destroy(sd);
+		openjoc_decoder_destroy(sd);
 		return NULL;
 	}
 	d->dec = sd;
 	d->channels = info.channel_count;
 	d->rate = (int)info.sample_rate;
+	d->folded = info.channel_count == 2;
 	for (unsigned c = 0; c < d->channels; c++) {
-		joc_channel_weights(openjoc_stream_decoder_get_channel_label(sd, c), &d->wl[c], &d->wr[c]);
+		joc_channel_weights(openjoc_decoder_get_channel_label(sd, c), &d->wl[c], &d->wr[c]);
 	}
 	return d;
 }
@@ -148,7 +153,7 @@ void jocdec_close(jocdec_t *d) {
 		return;
 	}
 	if (d->dec) {
-		openjoc_stream_decoder_destroy(d->dec);
+		openjoc_decoder_destroy(d->dec);
 	}
 	free(d->queue);
 	free(d);
@@ -179,10 +184,13 @@ static void jocdec_pump(jocdec_t *d) {
 		return;
 	}
 	openjoc_status st;
-	while ((st = openjoc_stream_decoder_receive_frame(d->dec, &frame)) ==
+	while ((st = openjoc_decoder_receive_frame(d->dec, &frame)) ==
 		   OPENJOC_STATUS_FRAME_AVAILABLE) {
 		if (frame.sample_count == 0 || frame.channel_count == 0 || !frame.data) {
 			continue;
+		}
+		if (d->rate <= 0 && frame.sample_rate > 0) {
+			d->rate = (int)frame.sample_rate;
 		}
 		if (!jocdec_ensure(d, d->frames + frame.sample_count)) {
 			d->failed = true;
@@ -193,13 +201,20 @@ static void jocdec_pump(jocdec_t *d) {
 		for (size_t i = 0; i < frame.sample_count; i++) {
 			float l = 0.0f, r = 0.0f;
 			const float *p = frame.data + i * frame.channel_count;
-			for (unsigned c = 0; c < ch; c++) {
-				l += p[c] * d->wl[c];
-				r += p[c] * d->wr[c];
+			if (d->folded && frame.channel_count == 2) {
+				// OpenJOC already folded the field to stereo with the
+				// headroom applied.
+				l = p[0];
+				r = p[1];
+			} else {
+				for (unsigned c = 0; c < ch; c++) {
+					l += p[c] * d->wl[c];
+					r += p[c] * d->wr[c];
+				}
+				// Half gain leaves headroom for the summed channels.
+				l *= 0.5f;
+				r *= 0.5f;
 			}
-			// Half gain leaves headroom for the summed channels.
-			l *= 0.5f;
-			r *= 0.5f;
 			if (l > 1.0f) {
 				l = 1.0f;
 			} else if (l < -1.0f) {
@@ -225,7 +240,7 @@ bool jocdec_send(jocdec_t *d, const uint8_t *data, size_t len) {
 	if (!d || d->failed || !data || len == 0) {
 		return false;
 	}
-	openjoc_status st = openjoc_stream_decoder_send_chunk(d->dec, data, len, OPENJOC_NO_PTS, 0);
+	openjoc_status st = openjoc_decoder_send_packet(d->dec, data, len, OPENJOC_NO_PTS, 0);
 	if (st != OPENJOC_STATUS_OK && st != OPENJOC_STATUS_FRAME_AVAILABLE &&
 		st != OPENJOC_STATUS_NEED_MORE_INPUT) {
 		d->failed = true;
@@ -240,7 +255,7 @@ void jocdec_drain(jocdec_t *d) {
 		return;
 	}
 	d->drained = true;
-	openjoc_status st = openjoc_stream_decoder_drain(d->dec);
+	openjoc_status st = openjoc_decoder_drain(d->dec);
 	if (st != OPENJOC_STATUS_OK && st != OPENJOC_STATUS_FRAME_AVAILABLE &&
 		st != OPENJOC_STATUS_END_OF_STREAM && st != OPENJOC_STATUS_NEED_MORE_INPUT) {
 		d->failed = true;
