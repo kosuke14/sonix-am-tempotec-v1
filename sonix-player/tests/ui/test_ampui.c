@@ -171,6 +171,12 @@ bool playlist_peek_auto(char *out, size_t size) {
 void streamturn_register_abandon(void (*abandon)(void)) { (void)abandon; }
 void streamturn_abandon_all(void) {}
 void device_state_add_prepare_cb(bool (*prepare)(char *path, size_t path_size)) { (void)prepare; }
+void device_state_queue_changed(void) {}
+int playlist_count(void) { return 0; }
+int playlist_current_index(void) { return -1; }
+bool playlist_insert_at(const char *path, int slot) { (void)path; (void)slot; return true; }
+bool playlist_path_at(int index, char *out, size_t size) { (void)index; (void)out; (void)size; return false; }
+bool playlist_remove_at(int index) { (void)index; return false; }
 void device_state_play_list(const char *const *list, int count, int start_index) {
 	(void)list; (void)count; (void)start_index;
 }
@@ -189,6 +195,14 @@ bool ampstream_prepare(char *path, size_t path_size) {
 	(void)path; (void)path_size;
 	return false;
 }
+bool ampstream_append(const ampapi_song_t *tracks, int count, char paths[][AMP_PATH_MAX],
+					  const char **pointers, int *queued, char *error, size_t size) {
+	(void)tracks; (void)count; (void)paths; (void)pointers; (void)queued;
+	if (error && size) { error[0] = '\0'; }
+	return false;
+}
+bool ampstream_forget(const char *path) { (void)path; return false; }
+unsigned ampstream_generation(void) { return 1; }
 void ampstream_prefetch(const char *path) { (void)path; }
 void ampstream_cancel(void) {}
 bool ampstream_take_error(char *out, size_t size) {
@@ -238,13 +252,45 @@ int ampapi_search_songs(const char *dev_token, const char *music_user_token,
 	if (error && error_size) { snprintf(error, error_size, "%s", "amp_ui_test"); }
 	return -1;
 }
+static char last_search_kind[32];
+static char last_search_term[128];
+static int search_calls;
 int ampapi_search_kind(const char *dev_token, const char *music_user_token,
 					   const char *storefront, const char *kind, const char *term,
 					   ampapi_song_t *out, int max, char *error, size_t error_size) {
-	(void)dev_token; (void)music_user_token; (void)storefront; (void)kind; (void)term;
-	(void)out; (void)max;
-	if (error && error_size) { snprintf(error, error_size, "%s", "amp_ui_test"); }
-	return -1;
+	(void)dev_token; (void)music_user_token; (void)storefront;
+	if (!kind || !kind[0] || !term || !term[0]) {
+		if (error && error_size) { snprintf(error, error_size, "%s", "ampapi_bad_args"); }
+		return -1;
+	}
+	snprintf(last_search_kind, sizeof(last_search_kind), "%s", kind);
+	snprintf(last_search_term, sizeof(last_search_term), "%s", term);
+	search_calls++;
+	if (out && max > 0) {
+		memset(out, 0, sizeof(*out));
+		if (strcmp(kind, AMPAPI_ALBUMS) == 0) {
+			snprintf(out->id, sizeof(out->id), "%s", "777");
+			snprintf(out->title, sizeof(out->title), "%s", "Album Row");
+			snprintf(out->artist, sizeof(out->artist), "%s", "Test Artist");
+		} else if (strcmp(kind, AMPAPI_ARTISTS) == 0) {
+			snprintf(out->id, sizeof(out->id), "%s", "125");
+			snprintf(out->title, sizeof(out->title), "%s", "Test Artist");
+			snprintf(out->artist, sizeof(out->artist), "%s", "Test Artist");
+		} else if (strcmp(kind, AMPAPI_PLAYLISTS) == 0) {
+			snprintf(out->id, sizeof(out->id), "%s", "pl.test");
+			snprintf(out->title, sizeof(out->title), "%s", "Playlist Row");
+			snprintf(out->artist, sizeof(out->artist), "%s", "Curator");
+		} else {
+			snprintf(out->id, sizeof(out->id), "%s", "12345");
+			snprintf(out->play_id, sizeof(out->play_id), "%s", "12345");
+			snprintf(out->album_id, sizeof(out->album_id), "%s", "555");
+			snprintf(out->title, sizeof(out->title), "%s", "Song Row");
+			snprintf(out->artist, sizeof(out->artist), "%s", "Test Artist");
+			snprintf(out->album, sizeof(out->album), "%s", "Test Album");
+		}
+		return 1;
+	}
+	return 0;
 }
 int ampapi_library_kind(const char *dev_token, const char *music_user_token, const char *kind,
 						ampapi_song_t *out, int max, char *error, size_t error_size) {
@@ -273,6 +319,23 @@ int ampapi_library_kind_page(const char *dev_token, const char *music_user_token
 	(void)offset;
 	if (has_more) { *has_more = false; }
 	return ampapi_library_kind(dev_token, music_user_token, kind, out, max, error, error_size);
+}
+int ampapi_artist_top_songs(const char *dev_token, const char *music_user_token,
+							const char *storefront, const char *artist_id, ampapi_song_t *out,
+							int max, char *error, size_t error_size) {
+	(void)dev_token; (void)music_user_token; (void)storefront; (void)artist_id;
+	(void)error; (void)error_size;
+	if (out && max > 0) {
+		memset(out, 0, sizeof(*out));
+		snprintf(out->id, sizeof(out->id), "%s", "12345");
+		snprintf(out->play_id, sizeof(out->play_id), "%s", "12345");
+		snprintf(out->album_id, sizeof(out->album_id), "%s", "777");
+		snprintf(out->title, sizeof(out->title), "%s", "Top Song Row");
+		snprintf(out->artist, sizeof(out->artist), "%s", "Test Artist");
+		snprintf(out->album, sizeof(out->album), "%s", "Album Row");
+		return 1;
+	}
+	return 0;
 }
 int ampapi_collection_page(const char *dev_token, const char *music_user_token,
 						   const char *storefront, bool library, ampapi_collection_t what,
@@ -341,10 +404,26 @@ int ampapi_album_tracks(const char *dev_token, const char *music_user_token,
 int ampapi_collection(const char *dev_token, const char *music_user_token, const char *storefront,
 					  bool library, ampapi_collection_t what, const char *collection_id,
 					  ampapi_song_t *out, int max, char *error, size_t error_size) {
-	(void)dev_token; (void)music_user_token; (void)storefront; (void)library; (void)what;
-	(void)collection_id; (void)out; (void)max;
-	if (error && error_size) { snprintf(error, error_size, "%s", "amp_ui_test"); }
-	return -1;
+	(void)dev_token; (void)music_user_token; (void)storefront; (void)library;
+	(void)error; (void)error_size;
+	if (out && max > 0) {
+		memset(out, 0, sizeof(*out));
+		if (what == AMPAPI_COLLECTION_ARTIST) {
+			snprintf(out->id, sizeof(out->id), "%s", "777");
+			snprintf(out->title, sizeof(out->title), "%s", "Album Row");
+			snprintf(out->artist, sizeof(out->artist), "%s", "Test Artist");
+		} else {
+			snprintf(out->id, sizeof(out->id), "%s", "12345");
+			snprintf(out->play_id, sizeof(out->play_id), "%s", "12345");
+			snprintf(out->album_id, sizeof(out->album_id), "%s", "777");
+			snprintf(out->title, sizeof(out->title), "%s", "Track Row");
+			snprintf(out->artist, sizeof(out->artist), "%s", "Test Artist");
+			snprintf(out->album, sizeof(out->album), "%s", "Album Row");
+			(void)collection_id;
+		}
+		return 1;
+	}
+	return 0;
 }
 static int push_test_shelf(ampapi_shelf_t *out, int max_shelves, int max_items, const char *title,
 						   const char *kind, const char *type, const char *id,
@@ -507,6 +586,14 @@ static void press(lv_obj_t *btn) {
 	lv_timer_handler();
 }
 
+// List rows listen for SHORT_CLICKED and rebuilding a list deletes the row
+// during that handler, so no second event may follow on the same object.
+static void press_short(lv_obj_t *btn) {
+	lv_obj_send_event(btn, LV_EVENT_SHORT_CLICKED, NULL);
+	lv_timer_handler();
+	lv_timer_handler();
+}
+
 /* Every visible, sized control sits inside the panel. */
 static void assert_inside_panel(lv_obj_t *screen) {
 	lv_area_t panel;
@@ -527,11 +614,20 @@ static void assert_inside_panel(lv_obj_t *screen) {
 /* ---- the tests ------------------------------------------------------------ */
 
 static lv_obj_t *button_with_label(lv_obj_t *root, const char *text) {
-	lv_obj_t *label = find_label_with_text(root, text);
-	while (label && !lv_obj_check_type(label, &lv_button_class)) {
-		label = lv_obj_get_parent(label);
+	if (!root) {
+		return NULL;
 	}
-	return label;
+	if (lv_obj_check_type(root, &lv_button_class) && find_label_with_text(root, text)) {
+		return root;
+	}
+	uint32_t n = lv_obj_get_child_count(root);
+	for (uint32_t i = 0; i < n; i++) {
+		lv_obj_t *hit = button_with_label(lv_obj_get_child(root, i), text);
+		if (hit) {
+			return hit;
+		}
+	}
+	return NULL;
 }
 
 static lv_obj_t *find_image_with_src(lv_obj_t *root, const void *src) {
@@ -714,6 +810,118 @@ static void test_signed_in_tabs(void) {
 	printf("PASS Home/New/Radio live shelves, Library kinds, Search categories, profile settings\n");
 }
 
+static lv_obj_t *current_textarea(void) {
+	uint32_t n = lv_obj_get_child_count(lv_screen_active());
+	for (uint32_t i = 0; i < n; i++) {
+		lv_obj_t *c = lv_obj_get_child(lv_screen_active(), i);
+		if (lv_obj_check_type(c, &lv_textarea_class)) {
+			return c;
+		}
+	}
+	return NULL;
+}
+
+static void test_search_pills_menus_and_artist_pages(void) {
+	test_signed_in = true;
+	search_calls = 0;
+	last_search_kind[0] = '\0';
+	last_search_term[0] = '\0';
+	load_main_again();
+	// Browse Categories -> Songs opens the keyboard; submitting must search.
+	lv_obj_t *search_tab = button_with_label(lv_screen_active(), tr("amp_tab_search"));
+	assert(search_tab);
+	press(search_tab);
+	lv_obj_t *songs_cat = button_with_label(lv_screen_active(), tr("amp_kind_songs"));
+	assert(songs_cat);
+	press_short(songs_cat);
+	lv_obj_t *field = current_textarea();
+	assert(field);
+	lv_textarea_set_text(field, "Yorushika");
+	lv_obj_t *ok = button_with_label(lv_screen_active(), tr("ok"));
+	assert(ok);
+	press(ok);
+	assert(wait_for_text("Song Row"));
+	assert(search_calls >= 1);
+	assert(strcmp(last_search_kind, AMPAPI_SONGS) == 0);
+	assert(strcmp(last_search_term, "Yorushika") == 0);
+
+	// Track row menu carries both "Go to artist" and "Go to album".
+	lv_obj_t *song_row = button_with_label(lv_screen_active(), "Song Row");
+	assert(song_row);
+	lv_obj_t *song_menu = button_with_icon(song_row, &icon_ellipsis_vertical);
+	assert(song_menu);
+	press(song_menu);
+	assert(popover_visible());
+	assert(find_label_with_text(lv_layer_top(), tr("amp_go_artist")));
+	assert(find_label_with_text(lv_layer_top(), tr("amp_go_album")));
+	popover_close();
+
+	// Switching the Browse pill re-runs the same term (was cleared by an
+	// overlapping snprintf and surfaced ampapi_bad_args).
+	lv_obj_t *albums_pill = button_with_label(lv_screen_active(), tr("amp_kind_albums"));
+	assert(albums_pill);
+	press(albums_pill);
+	assert(wait_for_text("Album Row"));
+	assert(strcmp(last_search_kind, AMPAPI_ALBUMS) == 0);
+	assert(strcmp(last_search_term, "Yorushika") == 0);
+
+	// Album row menu has "Go to artist" and resolves the artist search.
+	lv_obj_t *album_row = button_with_label(lv_screen_active(), "Album Row");
+	assert(album_row);
+	lv_obj_t *album_menu = button_with_icon(album_row, &icon_ellipsis_vertical);
+	assert(album_menu);
+	press(album_menu);
+	assert(popover_visible());
+	assert(find_label_with_text(lv_layer_top(), tr("amp_go_artist")));
+	lv_obj_t *go_artist = button_with_label(lv_layer_top(), tr("amp_go_artist"));
+	assert(go_artist);
+	press(go_artist);
+	assert(wait_for_text("Test Artist"));
+	assert(strcmp(last_search_kind, AMPAPI_ARTISTS) == 0);
+	assert(strcmp(last_search_term, "Test Artist") == 0);
+
+	// Artist page: Top Songs action + albums; tapping an album opens tracks
+	// instead of trying to play the album id as a song.
+	lv_obj_t *artist_row = button_with_label(lv_screen_active(), "Test Artist");
+	assert(artist_row);
+	press_short(artist_row);
+	assert(wait_for_text("Album Row"));
+	assert(find_label_with_text(lv_screen_active(), tr("amp_artist_top_songs")));
+	lv_obj_t *artist_album = button_with_label(lv_screen_active(), "Album Row");
+	assert(artist_album);
+	press_short(artist_album);
+	assert(wait_for_text("Track Row"));
+
+	// Back to the artist page, then the Top Songs view.
+	lv_obj_t *back = button_with_label(lv_screen_active(), tr("amp_back"));
+	assert(back);
+	press(back);
+	assert(wait_for_text("Album Row"));
+	lv_obj_t *top_row = button_with_label(lv_screen_active(), tr("amp_artist_top_songs"));
+	assert(top_row);
+	press(top_row);
+	assert(wait_for_text("Top Song Row"));
+
+	// Recent search re-runs the stored term without empty-arg failure.
+	load_main_again();
+	search_tab = button_with_label(lv_screen_active(), tr("amp_tab_search"));
+	assert(search_tab);
+	press(search_tab);
+	lv_obj_t *recent = button_with_label(lv_screen_active(), "Test Artist");
+	assert(recent);
+	int before_calls = search_calls;
+	press_short(recent);
+	for (int i = 0; i < 40 && search_calls <= before_calls; i++) {
+		usleep(20000);
+		lv_tick_inc(100);
+		lv_timer_handler();
+	}
+	assert(search_calls > before_calls);
+	assert(strcmp(last_search_term, "Test Artist") == 0);
+	assert(strcmp(last_search_kind, AMPAPI_ARTISTS) == 0);
+	printf("PASS search category pills/recent, row Go-to-artist/album, artist Top Songs/album tracks\n");
+}
+
 int main(int argc, char **argv) {
 	assert(argc == 2);
 	char card[] = "/tmp/sonix-ampui-XXXXXX";
@@ -738,6 +946,7 @@ int main(int argc, char **argv) {
 
 	test_signed_out_welcome();
 	test_signed_in_tabs();
+	test_search_pills_menus_and_artist_pages();
 
 	printf("ampui tests passed\n");
 	return 0;

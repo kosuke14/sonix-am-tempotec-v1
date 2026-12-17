@@ -91,6 +91,7 @@ typedef enum {
 	VIEW_ALBUM_TRACKS,
 	VIEW_PLAYLIST_TRACKS,
 	VIEW_ARTIST_ALBUMS,
+	VIEW_ARTIST_TRACKS,
 	VIEW_STATION_TRACKS,
 	VIEW_COUNT,
 } list_view_t;
@@ -103,7 +104,7 @@ static bool view_is_library(list_view_t v) {
 }
 static bool view_is_track_list(list_view_t v) {
 	return v == VIEW_SEARCH_SONGS || v == VIEW_LIBRARY_SONGS || v == VIEW_ALBUM_TRACKS ||
-		   v == VIEW_PLAYLIST_TRACKS || v == VIEW_STATION_TRACKS;
+		   v == VIEW_PLAYLIST_TRACKS || v == VIEW_ARTIST_TRACKS || v == VIEW_STATION_TRACKS;
 }
 // The kind a search or library view lists, the string the API takes.
 static const char *view_kind_api(list_view_t v) {
@@ -124,8 +125,8 @@ static const char *view_kind_key(list_view_t v) {
 // own their memory until the GUI takes them, and a late worker can never
 // overwrite a list the GUI is reading.
 typedef enum { JOB_SEARCH, JOB_ALBUM, JOB_PREVIEW, JOB_ME, JOB_LOGIN, JOB_2FA, JOB_LOGOUT,
-			   JOB_DRILL, JOB_HOME, JOB_NEW, JOB_RADIO, JOB_STATION, JOB_PLAY_COLLECTION,
-			   JOB_CREDITS }
+			   JOB_DRILL, JOB_HOME, JOB_NEW, JOB_RADIO, JOB_STATION, JOB_ARTIST_TOP,
+			   JOB_PLAY_COLLECTION, JOB_CREDITS }
 	job_kind_t;
 typedef struct {
 	unsigned serial;
@@ -205,6 +206,29 @@ static lv_obj_t *list_more_row;
 static lv_obj_t *tab_btn[AMP_TAB_COUNT], *tab_icon[AMP_TAB_COUNT], *tab_label[AMP_TAB_COUNT];
 static bool session_signed_in;  // the account row, refreshed from /me
 static char session_apple_id[128];
+// A station queue is only the first ten tracks; the refill thread appends
+// the next batch before those run out (Apple's next-tracks endpoint caps at
+// ten). The generation pins the batch to the queue it was requested for.
+static char station_play_id[128];
+static unsigned station_play_gen;
+static bool station_refill_running;
+static unsigned station_refill_serial;
+static time_t station_refill_failed_at;
+static time_t station_refill_started_at;
+
+static void station_playback_begin(bool station) {
+	if (station && list_source_id[0]) {
+		snprintf(station_play_id, sizeof(station_play_id), "%s", list_source_id);
+		station_play_gen = ampstream_generation();
+	} else {
+		station_play_id[0] = '\0';
+		station_play_gen = 0;
+	}
+	station_refill_running = false;
+	station_refill_failed_at = 0;
+	station_refill_started_at = 0;
+	station_refill_serial++;
+}
 
 // Per-tab live shelf caches (Home/New/Radio).
 static ampapi_shelf_t *tab_shelves[AMP_TAB_RADIO + 1];
@@ -372,6 +396,13 @@ if (job.kind == JOB_SEARCH) {
 						result->shelf_count = result->count;
 					}
 				}
+			} else if (job.kind == JOB_ARTIST_TOP) {
+				result->songs = calloc(AMP_PAGE, sizeof(*result->songs));
+				result->count = result->songs
+					? ampapi_artist_top_songs(me.dev_token, me.music_user_token, NULL,
+											  job.album_id, result->songs, AMP_PAGE,
+											  result->error, sizeof(result->error))
+					: -1;
 			} else if (job.kind == JOB_STATION) {
 				result->songs = calloc(10, sizeof(*result->songs));
 				result->offset = job.offset;
@@ -526,7 +557,7 @@ static bool submit(job_t *job) {
 	pthread_mutex_unlock(&job_lock);
 	busy = true;
 	if (job->kind == JOB_SEARCH || job->kind == JOB_ALBUM || job->kind == JOB_DRILL ||
-		job->kind == JOB_STATION || job->kind == JOB_PREVIEW ||
+		job->kind == JOB_STATION || job->kind == JOB_ARTIST_TOP || job->kind == JOB_PREVIEW ||
 		job->kind == JOB_PLAY_COLLECTION || job->kind == JOB_CREDITS) {
 		job_owner = list_screen;
 	} else if (job->kind == JOB_HOME || job->kind == JOB_NEW || job->kind == JOB_RADIO ||
@@ -1001,6 +1032,7 @@ static void logout_cb(lv_event_t *e) {
 
 // The 2FA hop: digits only, six of them, and nothing kept after the job.
 static void open_2fa_box(void) {
+	searching = false;
 	entering_2fa = true;
 	lv_label_set_text(edit_title, tr("amp_2fa_title"));
 	lv_textarea_set_text(edit_field, "");
@@ -1311,6 +1343,7 @@ static void drill_save_parent(void) {
 	parent_shown = shown;
 	parent_count = shown_count;
 	parent_valid = shown != NULL;
+	parent_view = view_kind;
 	parent_library_source = view_library_source;
 	shown = NULL;
 	shown_count = 0;
@@ -1340,15 +1373,26 @@ static void drill_open(job_kind_t kind, list_view_t next, bool library, const ch
 }
 
 static void run_search(const char *term) {
-	snprintf(search_term, sizeof(search_term), "%s", term);
+	if (!term || !term[0]) {
+		return;
+	}
+	// Callers pass `search_term` itself (the category pills and the recent
+	// search row), so copy through a local first: snprintf with overlapping
+	// source and destination is undefined and glibc clears the buffer.
+	char wanted[sizeof(search_term)];
+	snprintf(wanted, sizeof(wanted), "%s", term);
+	if (!wanted[0]) {
+		return;
+	}
+	snprintf(search_term, sizeof(search_term), "%s", wanted);
 	list_reset(VIEW_SEARCH_SONGS + search_kind_idx);
 	view_library_source = false;
 	list_source_kind = JOB_SEARCH;
 	list_source_library = false;
 	list_source_id[0] = '\0';
-	snprintf(list_source_term, sizeof(list_source_term), "%s", term);
+	snprintf(list_source_term, sizeof(list_source_term), "%s", wanted);
 	job_t job = {.kind = JOB_SEARCH, .view = view_kind};
-	snprintf(job.term, sizeof(job.term), "%s", term);
+	snprintf(job.term, sizeof(job.term), "%s", wanted);
 	submit(&job);
 }
 
@@ -1390,8 +1434,12 @@ static void open_search_edit(int kind_idx) {
 	search_kind_idx = kind_idx;
 	// Search works with or without an account. Signed in, the MusicKit
 	// catalog; not, the token-free iTunes one whose rows play their previews.
+	entering_2fa = false;
 	searching = true; // the shared keyboard field is the search term here
 	lv_label_set_text(edit_title, tr("applemusic_search"));
+	lv_textarea_set_accepted_chars(edit_field, NULL);
+	lv_textarea_set_max_length(edit_field, 0);
+	lv_textarea_set_password_mode(edit_field, false);
 	lv_textarea_set_text(edit_field, "");
 	lv_textarea_set_placeholder_text(edit_field, tr("amp_search_hint"));
 	keyboard_reset(keyboard);
@@ -1448,6 +1496,14 @@ static void row_cb(lv_event_t *e) {
 	// The collections drill down: an album or a playlist opens its tracks,
 	// an artist opens the albums. The songs themselves play.
 	bool lib = view_is_library(view_kind);
+	if (view_kind == VIEW_ARTIST_ALBUMS) {
+		// An album row inside an artist page is still an album, not a song.
+		// Playing it as if the album id were an Adam id is what surfaced
+		// ampapi_no_song when drilling artist -> album.
+		drill_open(view_library_source ? JOB_DRILL : JOB_ALBUM, VIEW_ALBUM_TRACKS,
+				   view_library_source, row->id, row->title);
+		return;
+	}
 	if (view_kind == VIEW_SEARCH_ALBUMS || view_kind == VIEW_LIBRARY_ALBUMS) {
 		drill_open(lib ? JOB_DRILL : JOB_ALBUM, VIEW_ALBUM_TRACKS, lib, row->id, row->title);
 		return;
@@ -1472,6 +1528,7 @@ static void row_cb(lv_event_t *e) {
 				  ampstream_queue(shown, shown_count, index, paths, pointers, &queued,
 								  &selected, error, sizeof(error));
 		if (ok) {
+			station_playback_begin(view_kind == VIEW_STATION_TRACKS);
 			streamturn_abandon_all();
 			device_state_play_list(pointers, queued, selected);
 			player_refresh_now_playing();
@@ -1518,6 +1575,22 @@ static void kind_pill_cb(lv_event_t *e) {
 	} else {
 		view_kind = VIEW_SEARCH_SONGS + idx;
 	}
+}
+
+// The artist page's Top Songs section: the Android artist screen leads with
+// the artist's songs before the album shelves.
+static void artist_top_songs_cb(lv_event_t *e) {
+	(void)e;
+	if (busy || switcher_back_drag_active() || view_kind != VIEW_ARTIST_ALBUMS ||
+		view_library_source || !list_source_id[0]) {
+		return;
+	}
+	char artist[128];
+	snprintf(artist, sizeof(artist), "%s", list_source_term[0] ? list_source_term
+															   : lv_label_get_text(list_title));
+	char title[192];
+	snprintf(title, sizeof(title), "%s - %s", artist, tr("amp_artist_top_songs"));
+	drill_open(JOB_ARTIST_TOP, VIEW_ARTIST_TRACKS, false, list_source_id, title);
 }
 
 // The back row of a list that went down a level: the parent list comes back
@@ -1997,7 +2070,8 @@ bool amppage_open_artist(const char *name) {
 	return true;
 }
 
-static void play_song_array(const ampapi_song_t *songs, int count, int start, bool shuffle) {
+static void play_song_array(const ampapi_song_t *songs, int count, int start, bool shuffle,
+							bool station) {
 	if (!songs || count <= 0) {
 		return;
 	}
@@ -2017,6 +2091,7 @@ static void play_song_array(const ampapi_song_t *songs, int count, int start, bo
 							  sizeof(error));
 	if (ok) {
 		playlist_set_mode(shuffle ? PLAYBACK_MODE_SHUFFLE : PLAYBACK_MODE_NORMAL);
+		station_playback_begin(station);
 		streamturn_abandon_all();
 		device_state_play_list(pointers, queued, selected);
 		player_refresh_now_playing();
@@ -2043,10 +2118,13 @@ static void start_play_collection(int index, bool shuffle) {
 	list_view_t next = VIEW_ALBUM_TRACKS;
 	if (view_kind == VIEW_SEARCH_PLAYLISTS || view_kind == VIEW_LIBRARY_PLAYLISTS) {
 		next = VIEW_PLAYLIST_TRACKS;
-	} else if (view_kind != VIEW_SEARCH_ALBUMS && view_kind != VIEW_LIBRARY_ALBUMS) {
+	} else if (view_kind != VIEW_SEARCH_ALBUMS && view_kind != VIEW_LIBRARY_ALBUMS &&
+			   view_kind != VIEW_ARTIST_ALBUMS) {
 		return;
 	}
-	job_t job = {.kind = JOB_PLAY_COLLECTION, .view = next, .library = view_is_library(view_kind),
+	bool lib_collection = view_is_library(view_kind) ||
+						  (view_kind == VIEW_ARTIST_ALBUMS && view_library_source);
+	job_t job = {.kind = JOB_PLAY_COLLECTION, .view = next, .library = lib_collection,
 				 .shuffle = shuffle};
 	snprintf(job.album_id, sizeof(job.album_id), "%s", row->id);
 	snprintf(job.term, sizeof(job.term), "%.127s", row->title);
@@ -2151,7 +2229,7 @@ static void row_play_order_cb(void *user) {
 			submit(&job);
 			return;
 		}
-		play_song_array(shown, shown_count, menu_index, false);
+		play_song_array(shown, shown_count, menu_index, false, view_kind == VIEW_STATION_TRACKS);
 	} else {
 		start_play_collection(menu_index, false);
 	}
@@ -2164,7 +2242,7 @@ static void row_shuffle_cb(void *user) {
 	}
 	if (view_is_track_list(view_kind)) {
 		int start = shown_count > 1 ? (int)lv_rand(0, (uint32_t)(shown_count - 1)) : 0;
-		play_song_array(shown, shown_count, start, true);
+		play_song_array(shown, shown_count, start, true, view_kind == VIEW_STATION_TRACKS);
 	} else {
 		start_play_collection(menu_index, true);
 	}
@@ -2251,7 +2329,7 @@ static void list_play_all_cb(lv_event_t *e) {
 		toast_error("amp_not_authenticated");
 		return;
 	}
-	play_song_array(shown, shown_count, 0, false);
+	play_song_array(shown, shown_count, 0, false, view_kind == VIEW_STATION_TRACKS);
 }
 
 static void list_shuffle_all_cb(lv_event_t *e) {
@@ -2264,7 +2342,7 @@ static void list_shuffle_all_cb(lv_event_t *e) {
 		return;
 	}
 	int start = shown_count > 1 ? (int)lv_rand(0, (uint32_t)(shown_count - 1)) : 0;
-	play_song_array(shown, shown_count, start, true);
+	play_song_array(shown, shown_count, start, true, view_kind == VIEW_STATION_TRACKS);
 }
 
 static void list_play_all_action(void *user) {
@@ -2276,7 +2354,7 @@ static void list_play_all_action(void *user) {
 		toast_error("amp_not_authenticated");
 		return;
 	}
-	play_song_array(shown, shown_count, 0, false);
+	play_song_array(shown, shown_count, 0, false, view_kind == VIEW_STATION_TRACKS);
 }
 
 static void list_shuffle_all_action(void *user) {
@@ -2289,7 +2367,7 @@ static void list_shuffle_all_action(void *user) {
 		return;
 	}
 	int start = shown_count > 1 ? (int)lv_rand(0, (uint32_t)(shown_count - 1)) : 0;
-	play_song_array(shown, shown_count, start, true);
+	play_song_array(shown, shown_count, start, true, view_kind == VIEW_STATION_TRACKS);
 }
 
 static void list_close_selection_cb(lv_event_t *e) {
@@ -2299,7 +2377,7 @@ static void list_close_selection_cb(lv_event_t *e) {
 
 static void list_more_cb(lv_event_t *e) {
 	lv_obj_t *anchor = lv_event_get_current_target(e);
-	popover_item_t items[8] = {0};
+	popover_item_t items[12] = {0};
 	int n = 0;
 	bool selecting = list_selecting;
 	list_bulk_all = !selecting;
@@ -2333,6 +2411,92 @@ static void list_more_cb(lv_event_t *e) {
 	}
 }
 
+static bool artist_is_various(const char *artist) {
+	if (!artist || !artist[0]) {
+		return true;
+	}
+	static const char *const names[] = {
+		"Various Artists", "Various Artist", "Varios Artistas", "Vários Artistas",
+		"Verschiedene Interpreten", "Artistes divers", "Artisti vari",
+		"Diverse artiesten", "Różni wykonawcy", "Разные исполнители",
+		"Різні виконавці", "オムニバス", "群星",
+	};
+	for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+		const char *a = artist, *b = names[i];
+		while (*a && *b) {
+			unsigned char ca = (unsigned char)*a++, cb = (unsigned char)*b++;
+			if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca - 'A' + 'a');
+			if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb - 'A' + 'a');
+			if (ca != cb) break;
+		}
+		if (!*a && !*b) {
+			return true;
+		}
+	}
+	return false;
+}
+
+static void row_go_artist_cb(void *user) {
+	(void)user;
+	if (menu_index < 0 || menu_index >= shown_count) {
+		return;
+	}
+	ampapi_song_t *row = &shown[menu_index];
+	if (artist_is_various(row->artist)) {
+		toast_error("trackmenu_no_artist");
+		return;
+	}
+	if (!amppage_open_artist(row->artist)) {
+		toast_error("amp_album_failed");
+	}
+}
+
+// Fallback when a song row carries no album id: search the album by name the
+// way "Go to artist" resolves an artist by name.
+static bool open_album_by_name(const char *name) {
+	if (!name || !name[0] || busy) {
+		return false;
+	}
+	if (!ampnative_signed_in()) {
+		toast_error("amp_not_authenticated");
+		return false;
+	}
+	switcher_set_player_return(list_screen);
+	list_reset(VIEW_SEARCH_ALBUMS);
+	view_library_source = false;
+	list_source_kind = JOB_SEARCH;
+	list_source_library = false;
+	list_source_id[0] = '\0';
+	snprintf(list_source_term, sizeof(list_source_term), "%.127s", name);
+	snprintf(search_term, sizeof(search_term), "%.63s", name);
+	search_kind_idx = 1; // albums
+	job_t job = {.kind = JOB_SEARCH, .view = VIEW_SEARCH_ALBUMS};
+	snprintf(job.term, sizeof(job.term), "%.127s", name);
+	submit(&job);
+	return true;
+}
+
+static void row_go_album_cb(void *user) {
+	(void)user;
+	if (menu_index < 0 || menu_index >= shown_count) {
+		return;
+	}
+	ampapi_song_t *row = &shown[menu_index];
+	if (row->album_id[0]) {
+		if (!amppage_open_album(row->album_id, row->album)) {
+			toast_error("amp_album_failed");
+		}
+		return;
+	}
+	if (row->album[0]) {
+		if (!open_album_by_name(row->album)) {
+			toast_error("amp_album_failed");
+		}
+		return;
+	}
+	toast_error("trackmenu_no_album");
+}
+
 static void row_menu_cb(lv_event_t *e) {
 	lv_event_stop_bubbling(e);
 	if (busy || switcher_back_drag_active() || player_sheet_drag_active() || list_selecting) {
@@ -2350,11 +2514,26 @@ static void row_menu_cb(lv_event_t *e) {
 	memset(list_sel, 0, sizeof(list_sel));
 	list_sel_count = 0;
 	list_selecting = false;
-	popover_item_t items[8] = {0};
+	popover_item_t items[12] = {0};
 	int n = 0;
+	bool album_rows = view_kind == VIEW_SEARCH_ALBUMS || view_kind == VIEW_LIBRARY_ALBUMS ||
+					  view_kind == VIEW_ARTIST_ALBUMS;
 	if (!artist_rows) {
 		items[n++] = (popover_item_t){"amp_play_in_order", row_play_order_cb, NULL, false, false};
 		items[n++] = (popover_item_t){"amp_shuffle_play", row_shuffle_cb, NULL, false, false};
+	}
+	if (!artist_rows && index >= 0 && index < shown_count) {
+		ampapi_song_t *row = &shown[index];
+		if (album_rows && !artist_is_various(row->artist)) {
+			items[n++] = (popover_item_t){"amp_go_artist", row_go_artist_cb, NULL, false, false};
+		} else if (tracks) {
+			if (!artist_is_various(row->artist)) {
+				items[n++] = (popover_item_t){"amp_go_artist", row_go_artist_cb, NULL, false, false};
+			}
+			if (row->album_id[0] || row->album[0]) {
+				items[n++] = (popover_item_t){"amp_go_album", row_go_album_cb, NULL, false, false};
+			}
+		}
 	}
 	if (!artist_rows && !account_lib) {
 		items[n++] = (popover_item_t){"amp_add_to_library", row_add_library_cb, NULL, false, false};
@@ -2363,7 +2542,6 @@ static void row_menu_cb(lv_event_t *e) {
 		items[n++] = (popover_item_t){"trackmenu_keep_on_card", row_download_cb, NULL, false, false};
 	}
 	items[n++] = (popover_item_t){"amp_credits", row_credits_cb, NULL, false, false};
-	(void)tracks;
 	popover_show(lv_event_get_current_target(e), items, n);
 }
 
@@ -2538,7 +2716,7 @@ static bool list_look(int *look, const lv_image_dsc_t **icon, theme_semantic_t *
 	kind_row_look(*look, icon, tone);
 	*chevron = view_kind != VIEW_SEARCH_SONGS && view_kind != VIEW_LIBRARY_SONGS &&
 			   view_kind != VIEW_ALBUM_TRACKS && view_kind != VIEW_PLAYLIST_TRACKS &&
-			   view_kind != VIEW_STATION_TRACKS;
+			   view_kind != VIEW_ARTIST_TRACKS && view_kind != VIEW_STATION_TRACKS;
 	return true;
 }
 
@@ -2634,6 +2812,17 @@ static void rebuild_list(void) {
 	} else {
 		lv_obj_t *back_row = settingsrow_action(list_container, "amp_back", back_cb, NULL);
 		settingsrow_add_icon(back_row, &icon_chevron_left, THEME_SEMANTIC_CYAN);
+		if (view_kind == VIEW_ARTIST_ALBUMS && !view_library_source) {
+			lv_obj_t *top_row = settingsrow_action(list_container, "amp_artist_top_songs",
+												   artist_top_songs_cb, NULL);
+			settingsrow_add_icon(top_row, &icon_circle_play, THEME_SEMANTIC_CYAN);
+		}
+		if (view_kind == VIEW_ARTIST_ALBUMS) {
+			lv_obj_t *section = lv_label_create(list_container);
+			lv_label_set_text(section, tr("amp_artist_albums"));
+			lv_obj_set_style_text_font(section, &font_ui_16, 0);
+			lv_obj_add_style(section, &theme_style_text_dim, 0);
+		}
 	}
 	if (!shown_count) {
 		lv_obj_t *empty = lv_label_create(list_container);
@@ -2900,6 +3089,7 @@ static void play_shelf_songs(ampapi_shelf_t *shelf, int selected) {
 			  ampstream_queue(songs, n, start, paths, pointers, &queued, &chosen, error,
 							  sizeof(error));
 	if (ok) {
+		station_playback_begin(false);
 		streamturn_abandon_all();
 		device_state_play_list(pointers, queued, chosen);
 		player_refresh_now_playing();
@@ -3593,6 +3783,153 @@ void amppage_init(gui_config_t *cfg) {
 	lv_timer_create(poll_cb, 500, NULL);
 }
 
+typedef struct {
+	char station_id[128];
+	unsigned generation;
+	unsigned serial;
+	ampapi_song_t *songs;
+	int count;
+	char error[192];
+} station_refill_t;
+
+static void radio_refill_done(void *user) {
+	station_refill_t *r = user;
+	if (!r) {
+		return;
+	}
+	if (r->serial != station_refill_serial || !station_play_id[0] ||
+		strcmp(r->station_id, station_play_id) != 0 || r->generation != station_play_gen ||
+		r->generation != ampstream_generation()) {
+		free(r->songs);
+		free(r);
+		return;
+	}
+	station_refill_running = false;
+	station_refill_started_at = 0;
+	if (r->count <= 0) {
+		station_refill_failed_at = time(NULL);
+		free(r->songs);
+		free(r);
+		return;
+	}
+	char (*paths)[AMP_PATH_MAX] = calloc((size_t)r->count, sizeof(*paths));
+	const char **pointers = calloc((size_t)r->count, sizeof(*pointers));
+	int queued = 0;
+	char err[192] = "";
+	bool ok = paths && pointers &&
+			  ampstream_append(r->songs, r->count, paths, pointers, &queued, err, sizeof(err));
+	if (ok) {
+		for (int i = 0; i < queued; i++) {
+			playlist_insert_at(pointers[i], 1 << 30);
+		}
+		// Keep the queue bounded without disturbing the current track: once
+		// enough has played, drop the head entries from the id table and the
+		// playlist together (ids stay stable for every remaining path).
+		int guard = 0;
+		while (playlist_current_index() > 20 && playlist_count() > 50 && guard++ < 100) {
+			char victim[AMP_PATH_MAX];
+			if (!playlist_path_at(0, victim, sizeof(victim))) {
+				break;
+			}
+			if (!ampstream_forget(victim)) {
+				break;
+			}
+			if (!playlist_remove_at(0)) {
+				break;
+			}
+		}
+		device_state_queue_changed();
+	} else {
+		station_refill_failed_at = time(NULL);
+	}
+	free(pointers);
+	free(paths);
+	free(r->songs);
+	free(r);
+}
+
+static void *radio_refill_thread(void *arg) {
+	station_refill_t *r = arg;
+	thread_be_low_priority("Apple Music radio");
+	ampnative_me_t me;
+	memset(&me, 0, sizeof(me));
+	char error[192] = "";
+	bool have_me = ampnative_me(&me, error, sizeof(error));
+	if (!have_me || !me.authenticated) {
+		r->count = -1;
+		snprintf(r->error, sizeof(r->error), "%s",
+				 error[0] ? error : "amp_not_authenticated");
+	} else {
+		r->songs = calloc(10, sizeof(*r->songs));
+		r->count = r->songs ? ampapi_station_tracks(me.dev_token, me.music_user_token,
+													r->station_id, r->songs, 10, r->error,
+													sizeof(r->error))
+							: -1;
+		if (!r->songs) {
+			snprintf(r->error, sizeof(r->error), "amp_out_of_memory");
+		}
+	}
+	memset(&me, 0, sizeof(me));
+	if (!gui_post(radio_refill_done, r)) {
+		free(r->songs);
+		free(r);
+	}
+	return NULL;
+}
+
+static void radio_refill_tick(void) {
+	time_t now = time(NULL);
+	if (station_play_id[0] && station_refill_running && station_refill_started_at &&
+		now - station_refill_started_at > 20) {
+		// A worker whose completion never arrived must not stop future refills.
+		station_refill_running = false;
+		station_refill_failed_at = now;
+	}
+	if (!station_play_id[0] || station_refill_running) {
+		return;
+	}
+	if (station_refill_failed_at && now - station_refill_failed_at < 3) {
+		return;
+	}
+	if (audio_get_status() != AUDIO_STATUS_PLAYING) {
+		return;
+	}
+	char current[512];
+	audio_get_current_file(current, sizeof(current));
+	if (!ampstream_owns(current) || ampstream_generation() != station_play_gen) {
+		return;
+	}
+	int total = playlist_count();
+	int index = playlist_current_index();
+	if (total <= 0 || index < 0 || total - index > 4) {
+		return;
+	}
+	station_refill_t *r = calloc(1, sizeof(*r));
+	if (!r) {
+		return;
+	}
+	snprintf(r->station_id, sizeof(r->station_id), "%s", station_play_id);
+	r->generation = station_play_gen;
+	r->serial = ++station_refill_serial;
+	station_refill_running = true;
+	station_refill_started_at = now;
+	pthread_t thread;
+	pthread_attr_t attr;
+	bool started = false;
+	if (pthread_attr_init(&attr) == 0) {
+		if (pthread_attr_setstacksize(&attr, 256 * 1024) == 0 &&
+			pthread_create(&thread, &attr, radio_refill_thread, r) == 0) {
+			pthread_detach(thread);
+			started = true;
+		}
+		pthread_attr_destroy(&attr);
+	}
+	if (!started) {
+		station_refill_running = false;
+		free(r);
+	}
+}
+
 static void poll_cb(lv_timer_t *timer) {
 	(void)timer;
 	pthread_mutex_lock(&job_lock);
@@ -3635,7 +3972,8 @@ static void poll_cb(lv_timer_t *timer) {
 					open_2fa_box(); // a rejected code asks to be typed again
 				}
 			} else if (result->job.kind == JOB_SEARCH || result->job.kind == JOB_ALBUM ||
-					   result->job.kind == JOB_DRILL || result->job.kind == JOB_STATION) {
+					   result->job.kind == JOB_DRILL || result->job.kind == JOB_STATION ||
+					   result->job.kind == JOB_ARTIST_TOP) {
 				bool append = result->job.append && shown && result->job.view == (int)view_kind;
 				int old_count = append ? shown_count : 0;
 				if (append) {
@@ -3691,7 +4029,7 @@ static void poll_cb(lv_timer_t *timer) {
 									? (int)lv_rand(0, (uint32_t)(result->count - 1))
 									: 0;
 					play_song_array(result->songs, result->count, start,
-									result->job.shuffle);
+									result->job.shuffle, false);
 				}
 			} else if (result->job.kind == JOB_CREDITS) {
 				show_credits_result(result);
@@ -3716,6 +4054,7 @@ static void poll_cb(lv_timer_t *timer) {
 					// next track to advance to, and stopping beats picking
 					// something at random from the user's library.
 					const char *one[1] = {result->file};
+					station_playback_begin(false);
 					streamturn_abandon_all();
 					device_state_play_list(one, 1, 0);
 					player_refresh_now_playing();
@@ -3758,6 +4097,7 @@ static void poll_cb(lv_timer_t *timer) {
 				select_tab(active_tab);
 			} else if (logout_ok) {
 				clear_tab_caches();
+				station_playback_begin(false);
 				active_tab = AMP_TAB_HOME;
 				search_term[0] = '\0';
 				if (lv_screen_active() != amp_screen) {
@@ -3777,18 +4117,13 @@ static void poll_cb(lv_timer_t *timer) {
 	}
 
 	if (audio_get_status() == AUDIO_STATUS_PLAYING) {
-		char current[512], next[512];
+		char current[512];
 		audio_get_current_file(current, sizeof(current));
 		if (ampstream_owns(current)) {
-			double position = 0, duration = 0;
-			audio_get_progress(&position, &duration);
-			if (duration > 0 && position >= duration * 0.90) {
-				if (playlist_peek_auto(next, sizeof(next)) && ampstream_owns(next)) {
-					ampstream_prefetch(next);
-				} else {
-					ampstream_prefetch(NULL);
-				}
-			}
+			// No second source prefetch: the next track starts on demand,
+			// keeping peak memory to one stream context.
+			ampstream_prefetch(NULL);
 		}
 	}
+	radio_refill_tick();
 }

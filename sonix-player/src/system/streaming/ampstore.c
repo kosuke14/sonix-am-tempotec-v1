@@ -15,6 +15,7 @@
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <pthread.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -1858,12 +1859,14 @@ static bool finish_store_prov_session(const store_prov_session_t *sess, const ui
 // persistence and HTTP helpers
 // ---------------------------------------------------------------------------
 
+static void ampstore_cache_reset(void);
 static char g_store_root[512];
 static bool g_store_root_ready;
 
 void ampstore_set_root(const char *sd_root) {
 	snprintf(g_store_root, sizeof(g_store_root), "%s", sd_root && sd_root[0] ? sd_root : "");
 	g_store_root_ready = g_store_root[0] != '\0';
+	ampstore_cache_reset();
 }
 
 static void store_device_path(char *out, size_t size) {
@@ -2259,8 +2262,43 @@ static void json_str_or(const json_doc_t *doc, int obj, const char *key, char *o
 	}
 }
 
+// The URL bag and the SAP handshake are host-level constants for a given
+// storefront/device.  Fetching and handshaking them again for every track's
+// first FairPlay key cost four HTTPS round trips per track on the X1600 and
+// made every second track wait seconds before its first second of audio.
+// Keep one validated copy in RAM (amcore's StoreClient does the same).
+static pthread_mutex_t amp_cache_lock = PTHREAD_MUTEX_INITIALIZER;
+static store_bag_t g_bag_cache;
+static bool g_bag_cache_valid;
+static char g_bag_cache_sf[128];
+static char g_bag_cache_ua[192];
+static sap_session_t g_sap_cache;
+static bool g_sap_cache_valid;
+static char g_sap_cache_guid[112];
+static char g_sap_cache_sf[128];
+static char g_sap_cache_cookies[1024];
+static pthread_mutex_t amp_sap_open_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void ampstore_cache_reset(void) {
+	pthread_mutex_lock(&amp_cache_lock);
+	g_bag_cache_valid = false;
+	g_sap_cache_valid = false;
+	g_sap_cache_cookies[0] = '\0';
+	pthread_mutex_unlock(&amp_cache_lock);
+}
+
 static bool bag_fetch(const adi_device_t *dev, store_bag_t *bag, char *error, size_t error_size) {
 	bag_defaults(bag);
+	pthread_mutex_lock(&amp_cache_lock);
+	bool hit = g_bag_cache_valid && strcmp(g_bag_cache_sf, dev->storefront) == 0 &&
+			   strcmp(g_bag_cache_ua, dev->user_agent) == 0;
+	if (hit) {
+		*bag = g_bag_cache;
+	}
+	pthread_mutex_unlock(&amp_cache_lock);
+	if (hit) {
+		return true;
+	}
 	char url[512];
 	snprintf(url, sizeof(url), "https://init.itunes.apple.com/bag.xml?ix=6&format=json&locale=%s",
 			 locale_for_storefront(dev->storefront));
@@ -2319,6 +2357,12 @@ static bool bag_fetch(const adi_device_t *dev, store_bag_t *bag, char *error, si
 	}
 	json_free(&doc);
 	store_reply_free(&r);
+	pthread_mutex_lock(&amp_cache_lock);
+	g_bag_cache = *bag;
+	g_bag_cache_valid = true;
+	snprintf(g_bag_cache_sf, sizeof(g_bag_cache_sf), "%s", dev->storefront);
+	snprintf(g_bag_cache_ua, sizeof(g_bag_cache_ua), "%s", dev->user_agent);
+	pthread_mutex_unlock(&amp_cache_lock);
 	return true;
 }
 
@@ -2352,9 +2396,9 @@ static bool extract_bytes_node(const plist_t *p, int node, uint8_t *out, size_t 
 	return false;
 }
 
-static bool open_sap_session(const adi_device_t *dev, const store_bag_t *bag, sap_session_t *sap,
-							 int64_t now, char *cookies, size_t cookies_size, char *error,
-							 size_t error_size) {
+static bool open_sap_session_uncached(const adi_device_t *dev, const store_bag_t *bag,
+									  sap_session_t *sap, int64_t now, char *cookies,
+									  size_t cookies_size, char *error, size_t error_size) {
 	(void)now;
 	// Best-effort registration probe the Android Music client sends first.
 	{
@@ -2464,6 +2508,59 @@ static bool open_sap_session(const adi_device_t *dev, const store_bag_t *bag, sa
 		return false;
 	}
 	return true;
+}
+
+static bool open_sap_session(const adi_device_t *dev, const store_bag_t *bag, sap_session_t *sap,
+							 int64_t now, char *cookies, size_t cookies_size, char *error,
+							 size_t error_size) {
+	pthread_mutex_lock(&amp_cache_lock);
+	bool hit = g_sap_cache_valid && strcmp(g_sap_cache_guid, dev->guid) == 0 &&
+			   strcmp(g_sap_cache_sf, dev->storefront) == 0;
+	if (hit) {
+		*sap = g_sap_cache;
+		if (cookies && cookies_size && g_sap_cache_cookies[0]) {
+			cookie_jar_merge(cookies, cookies_size, g_sap_cache_cookies);
+		}
+	}
+	pthread_mutex_unlock(&amp_cache_lock);
+	if (hit) {
+		return true;
+	}
+	pthread_mutex_lock(&amp_sap_open_lock);
+	// Another thread may have finished the handshake while we waited.
+	pthread_mutex_lock(&amp_cache_lock);
+	hit = g_sap_cache_valid && strcmp(g_sap_cache_guid, dev->guid) == 0 &&
+		  strcmp(g_sap_cache_sf, dev->storefront) == 0;
+	if (hit) {
+		*sap = g_sap_cache;
+		if (cookies && cookies_size && g_sap_cache_cookies[0]) {
+			cookie_jar_merge(cookies, cookies_size, g_sap_cache_cookies);
+		}
+	}
+	pthread_mutex_unlock(&amp_cache_lock);
+	if (hit) {
+		pthread_mutex_unlock(&amp_sap_open_lock);
+		return true;
+	}
+	char jar[1024] = "";
+	bool ok = open_sap_session_uncached(dev, bag, sap, now, jar, sizeof(jar), error,
+										error_size);
+	if (ok) {
+		pthread_mutex_lock(&amp_cache_lock);
+		g_sap_cache = *sap;
+		g_sap_cache_valid = true;
+		snprintf(g_sap_cache_guid, sizeof(g_sap_cache_guid), "%s", dev->guid);
+		snprintf(g_sap_cache_sf, sizeof(g_sap_cache_sf), "%s", dev->storefront);
+		snprintf(g_sap_cache_cookies, sizeof(g_sap_cache_cookies), "%s", jar);
+		pthread_mutex_unlock(&amp_cache_lock);
+		if (cookies && cookies_size && jar[0]) {
+			cookie_jar_merge(cookies, cookies_size, jar);
+		}
+	} else if (cookies && cookies_size && jar[0]) {
+		cookie_jar_merge(cookies, cookies_size, jar);
+	}
+	pthread_mutex_unlock(&amp_sap_open_lock);
+	return ok;
 }
 
 static bool extract_prov_form_bytes(const plist_t *p, const char *key, uint8_t *out,
@@ -3221,7 +3318,7 @@ bool ampstore_sign_data(const char *data, size_t len, char *sig_b64, size_t sig_
 	if (!bag_fetch(&dev, &bag, error, error_size)) {
 		return false;
 	}
-	char jar[256] = "";
+	char jar[1024] = "";
 	sap_session_t sap;
 	if (!open_sap_session(&dev, &bag, &sap, (int64_t)time(NULL), jar, sizeof(jar), error,
 						  error_size)) {

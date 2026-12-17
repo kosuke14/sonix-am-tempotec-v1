@@ -27,6 +27,15 @@ bool ampstream_owns(const char *path);
 bool ampstream_queue(const ampapi_song_t *tracks, int count, int start, char paths[][AMP_PATH_MAX],
 					 const char **pointers, int *queued, int *selected, char *error, size_t size);
 
+// Appends more tracks to the queue the paths of `generation` name (radio
+// stations). Existing paths stay valid: the queue ids are stable, so the
+// currently playing lease and every queued path keep naming the same songs.
+bool ampstream_append(const ampapi_song_t *tracks, int count, char paths[][AMP_PATH_MAX],
+					  const char **pointers, int *queued, char *error, size_t size);
+// Drops a played entry from the id table (its bridge lease, if any, stays).
+bool ampstream_forget(const char *path);
+unsigned ampstream_generation(void);
+
 // The device_state prepare callback: pins the playing track's slot. Always
 // true: the decoder is allowed to wait for LOCAL bytes at open, and failure
 // surfaces through the stream error state or the GUI error timer, not here.

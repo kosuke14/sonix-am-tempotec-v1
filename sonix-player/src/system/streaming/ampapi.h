@@ -110,6 +110,13 @@ int ampapi_collection(const char *dev_token, const char *music_user_token,
 					  const char *storefront, bool library, ampapi_collection_t what,
 					  const char *id, ampapi_song_t *out, int max, char *error,
 					  size_t error_size);
+// An artist's top songs (the catalog's artist/top-songs view), the section the
+// Android artist page opens with. Catalog artists only; library artists have
+// no catalog id to expand here.
+int ampapi_artist_top_songs(const char *dev_token, const char *music_user_token,
+							const char *storefront, const char *artist_id, ampapi_song_t *out,
+							int max, char *error, size_t error_size);
+
 
 int ampapi_collection_page(const char *dev_token, const char *music_user_token,
 						   const char *storefront, bool library, ampapi_collection_t what,

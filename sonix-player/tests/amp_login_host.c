@@ -197,6 +197,23 @@ int main(int argc, char **argv) {
 		memset(&me, 0, sizeof(me));
 		return n < 0 ? 1 : 0;
 	}
-	fprintf(stderr, "usage: %s signin|2fa <code>|check|logout|home|new|radio|search <kind> <term>|library <kind>|station <id>\n", argv[0]);
+	if (strcmp(mode, "artisttop") == 0 && argc > 2) {
+		ampnative_me_t me;
+		if (!ampnative_me(&me, error, sizeof(error))) {
+			return 1;
+		}
+		ampapi_song_t songs[10];
+		memset(songs, 0, sizeof(songs));
+		int n = ampapi_artist_top_songs(me.dev_token, me.music_user_token, NULL, argv[2], songs,
+										10, error, sizeof(error));
+		printf("artisttop: n=%d error=%.120s\n", n, error);
+		if (n > 0) {
+			printf("  first id=%s play_id=%s album_id=%s title=%.60s\n", songs[0].id,
+				   songs[0].play_id, songs[0].album_id, songs[0].title);
+		}
+		memset(&me, 0, sizeof(me));
+		return n < 0 ? 1 : 0;
+	}
+	fprintf(stderr, "usage: %s signin|2fa <code>|check|logout|home|new|radio|search <kind> <term>|library <kind>|station <id>|artisttop <artist_id>\n", argv[0]);
 	return 1;
 }

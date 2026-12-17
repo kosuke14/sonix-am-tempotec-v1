@@ -462,6 +462,30 @@ int ampapi_collection(const char *dev_token, const char *music_user_token,
 	return ampapi_collection_page(dev_token, music_user_token, storefront, library, what, id, 0,
 								  max, NULL, out, error, error_size);
 }
+int ampapi_artist_top_songs(const char *dev_token, const char *music_user_token,
+							const char *storefront, const char *artist_id, ampapi_song_t *out,
+							int max, char *error, size_t error_size) {
+	if (error && error_size) {
+		error[0] = '\0';
+	}
+	if (!dev_token || !dev_token[0] || !music_user_token || !music_user_token[0] || !out ||
+		max <= 0 || !safe_id(artist_id)) {
+		snprintf(error, error_size, "ampapi_bad_args");
+		return -1;
+	}
+	char store[32];
+	resolve_storefront(dev_token, music_user_token, storefront, store, sizeof(store), error,
+					   error_size);
+	char headers[2812];
+	auth_headers(dev_token, music_user_token, headers, sizeof(headers));
+	int limit = max > 50 ? 50 : max;
+	char url[768];
+	snprintf(url, sizeof(url),
+			 "%s/v1/catalog/%.20s/artists/%.100s/view/top-songs?limit=%d"
+			 "&include%%5Bsongs%%5D=albums&extend%%5Bsongs%%5D=extendedAssetUrls",
+			 api_base, store, artist_id, limit);
+	return fetch_items_ex(url, headers, "data", "next", NULL, out, max, error, error_size);
+}
 
 // MusicKit's song resources carry the enhanced HLS master URL under
 // attributes.extendedAssetUrls.enhancedHls. That master is the one with ALAC

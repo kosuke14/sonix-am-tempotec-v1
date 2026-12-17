@@ -621,6 +621,45 @@ int main(void) {
 	assert(streambridge_prime(s1));
 	ampstream_release(s1);
 
+	// ---- appending keeps ids stable and old played entries can be dropped ----
+	load_page();
+	unsigned gen = ampstream_generation();
+	assert(gen != 0);
+	char appended_paths[2][AMP_PATH_MAX];
+	const char *appended_ptrs[2] = {0};
+	int appended = 0;
+	ampapi_song_t extra[2];
+	memset(extra, 0, sizeof(extra));
+	snprintf(extra[0].id, sizeof(extra[0].id), "9900000001");
+	snprintf(extra[0].title, sizeof(extra[0].title), "Radio One");
+	extra[0].duration_ms = 5000;
+	snprintf(extra[1].id, sizeof(extra[1].id), "9900000002");
+	snprintf(extra[1].title, sizeof(extra[1].title), "Radio Two");
+	extra[1].duration_ms = 5000;
+	char append_error[192] = "";
+	assert(ampstream_append(extra, 2, appended_paths, appended_ptrs, &appended,
+							append_error, sizeof(append_error)));
+	assert(appended == 2 && ampstream_generation() == gen);
+	assert(ampstream_owns(appended_paths[0]));
+	assert(strcmp(appended_paths[0], g_paths[0]) != 0);
+	song_metadata_t rad_md;
+	assert(ampstream_metadata(appended_paths[0], &rad_md));
+	assert(strcmp(rad_md.title, "Radio One") == 0);
+	// The original path still names the original track after the append.
+	assert(ampstream_metadata(g_paths[0], &rad_md));
+	assert(strcmp(rad_md.title, "Test Song") == 0);
+	// A played entry can be forgotten without disturbing the appended one.
+	assert(ampstream_forget(g_paths[0]));
+	assert(ampstream_metadata(g_paths[0], &rad_md));
+	assert(!rad_md.title[0]);
+	assert(ampstream_metadata(appended_paths[1], &rad_md));
+	assert(strcmp(rad_md.title, "Radio Two") == 0);
+	// And the appended one is playable on its own lease.
+	assert(ampstream_prepare(appended_paths[0], sizeof(appended_paths[0])));
+	streambridge_t *sb = ampstream_acquire(appended_paths[0], &duration, &bitrate);
+	assert(sb && streambridge_prime(sb));
+	ampstream_release(sb);
+
 	// ---- the queue: a second page invalidates the old names ----
 	load_page(); // a new generation
 	char stale[AMP_PATH_MAX];

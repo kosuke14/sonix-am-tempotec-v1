@@ -16,6 +16,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <errno.h>
+#include <time.h>
 
 // Provided by the device layer in the full firmware; weak so small host suites
 // that compile ampstream.c without system.c still link.
@@ -30,7 +31,7 @@ __attribute__((weak)) const char *storage_sd_root(void);
 
 // Playlists and the init segment are text: a master is a few kilobytes, a
 // variant's one line per fifteen-second fragment.
-#define AMP_TEXT_SIZE (512 * 1024)
+#define AMP_TEXT_SIZE (256 * 1024)
 // One media segment is a few seconds of AAC -- a few hundred kilobytes -- or
 // fifteen seconds of 24-bit ALAC: 5.8 MB at 96 kHz, 11 to 12.5 at 192 (the
 // masters declare 6.0 to 6.6 Mbps peak). The segment buffer grows to exactly
@@ -51,7 +52,7 @@ __attribute__((weak)) const char *storage_sd_root(void);
 // batch never starts unless its whole ADTS output fits. This also bounds the
 // protected-range storage: the ciphertext handed to native decryption is never
 // larger than the frames it will come back as.
-#define AMP_EMIT_SIZE (256 * 1024)
+#define AMP_EMIT_SIZE (64 * 1024)
 // The per-batch sample ceiling (the decrypt scratch frame budget).
 #define AMP_BATCH_MAX 128
 // The ADTS frame length field is thirteen bits; a larger sample cannot be
@@ -74,11 +75,12 @@ static bool slot_info_ready[2];
 // the source state: everything one start of one track owns
 // ---------------------------------------------------------------------------
 
-#define AMP_KEY_CACHE 4
+#define AMP_KEY_CACHE 8
 
 typedef struct {
 	char adam_id[32];
 	int slot_index;
+	streambridge_source_t *src;
 
 	amphls_playlist_t list;
 	ampfp4_init_t init;
@@ -462,13 +464,31 @@ static bool scratch_grow(amp_source_t *st, size_t bytes, char *error, size_t err
 	}
 	pthread_mutex_lock(&scratch_lock);
 	while (scratch_in_use - st->scratch_held + bytes > AMP_SCRATCH_BUDGET) {
-		pthread_cond_wait(&scratch_cond, &scratch_lock);
+		if (st->src && st->src->stale && st->src->stale(st->src)) {
+			pthread_mutex_unlock(&scratch_lock);
+			snprintf(error, error_size, "canceled");
+			return false;
+		}
+		struct timespec until;
+		clock_gettime(CLOCK_REALTIME, &until);
+		until.tv_nsec += 100 * 1000000L;
+		if (until.tv_nsec >= 1000000000L) {
+			until.tv_sec++;
+			until.tv_nsec -= 1000000000L;
+		}
+		pthread_cond_timedwait(&scratch_cond, &scratch_lock, &until);
 	}
-	long avail = bytes > AMP_SCRATCH_BUDGET / 2 ? mem_available_kb() : -1;
-	if (avail >= 0 && avail * 1024 < (long)(bytes + AMP_FRAGMENT_MARGIN)) {
-		pthread_mutex_unlock(&scratch_lock);
-		snprintf(error, error_size, "amp_fragment_no_room");
-		return false;
+	// One fragment lives in RAM at a time now. Keep a real reserve for the
+	// decoder, UI and page cache: a 24/96 slice on a card with only a few
+	// megabytes free is OOM/thrash, not streaming.
+	long avail = mem_available_kb();
+	if (avail >= 0) {
+		long reserve = bytes > 1024 * 1024 ? AMP_FRAGMENT_MARGIN / 2 : (1024 * 1024);
+		if (avail * 1024 < (long)bytes + reserve) {
+			pthread_mutex_unlock(&scratch_lock);
+			snprintf(error, error_size, "amp_fragment_no_room");
+			return false;
+		}
 	}
 	uint8_t *grown = realloc(st->scratch, bytes);
 	if (!grown) {
@@ -586,6 +606,7 @@ static int produce_step(amp_source_t *st, streambridge_source_t *src, char *erro
 
 static bool amp_source_open(streambridge_source_t *src, char *error, size_t error_size) {
 	amp_source_t *st = src->user;
+	st->src = src;
 	st->text = malloc(AMP_TEXT_SIZE);
 	st->concat = malloc(AMP_EMIT_SIZE);
 	st->emit = malloc(AMP_EMIT_SIZE);
@@ -696,6 +717,11 @@ static bool amp_source_open(streambridge_source_t *src, char *error, size_t erro
 		}
 	}
 
+	// The playlists and init segment have been parsed; their text buffer is
+	// dead weight while the track plays, especially with two slot sources.
+	free(st->text);
+	st->text = NULL;
+
 	// Keys are fetched on demand in flush_batch() by the native FairPlay
 	// module (SPC v2 -> FPS CKC -> key/IV); nothing to open here.
 	return true;
@@ -760,9 +786,14 @@ typedef struct {
 	bool error_reported;
 } slot_t;
 static slot_t slots[2];
-static ampapi_song_t *queue;
+typedef struct {
+	ampapi_song_t song;
+	unsigned id;
+} amp_queue_entry_t;
+static amp_queue_entry_t *queue;
 static int queue_count;
 static unsigned queue_generation;
+static unsigned queue_next_id;
 static int wanted_slot = -1;
 static char last_error[192];
 
@@ -773,15 +804,24 @@ static const char *song_play_id(const ampapi_song_t *song) {
 }
 
 static int index_of(const char *path) {
-	unsigned generation;
-	int index, end = 0;
-	if (!ampstream_owns(path) || sscanf(path, "amp://%u/%d.%*s%n", &generation, &index, &end) != 2 ||
-		!end || path[end] || generation != queue_generation || index < 0 || index >= queue_count) {
+	unsigned generation, id;
+	int end = 0;
+	if (!ampstream_owns(path) ||
+		sscanf(path, "amp://%u/%u.%*s%n", &generation, &id, &end) != 2 || !end || path[end] ||
+		generation != queue_generation || !queue) {
 		return -1;
 	}
 	char expected[AMP_PATH_MAX];
-	snprintf(expected, sizeof(expected), "amp://%u/%d.aac", generation, index);
-	return strcmp(path, expected) == 0 ? index : -1;
+	snprintf(expected, sizeof(expected), "amp://%u/%u.aac", generation, id);
+	if (strcmp(path, expected) != 0) {
+		return -1;
+	}
+	for (int i = 0; i < queue_count; i++) {
+		if (queue[i].id == id) {
+			return i;
+		}
+	}
+	return -1;
 }
 
 static bool allocate_slots(void) {
@@ -811,7 +851,7 @@ bool ampstream_queue(const ampapi_song_t *tracks, int count, int start, char pat
 		}
 		return false;
 	}
-	ampapi_song_t *copy = calloc((size_t)count, sizeof(*copy));
+	amp_queue_entry_t *copy = calloc((size_t)count, sizeof(*copy));
 	if (!copy) {
 		if (error && size) {
 			snprintf(error, size, "amp_out_of_memory");
@@ -826,7 +866,8 @@ bool ampstream_queue(const ampapi_song_t *tracks, int count, int start, char pat
 		if (i == start) {
 			chosen = n;
 		}
-		copy[n++] = tracks[i];
+		copy[n].song = tracks[i];
+		n++;
 	}
 	pthread_mutex_lock(&lock);
 	if (!allocate_slots()) {
@@ -850,16 +891,115 @@ bool ampstream_queue(const ampapi_song_t *tracks, int count, int start, char pat
 	if (!queue_generation) {
 		queue_generation++; // no ambiguity with a never-loaded queue
 	}
+	queue_next_id = 0;
+	for (int i = 0; i < n; i++) {
+		queue[i].id = queue_next_id++;
+	}
 	wanted_slot = -1;
 	last_error[0] = '\0';
 	for (int i = 0; i < n; i++) {
-		snprintf(paths[i], AMP_PATH_MAX, "amp://%u/%d.aac", queue_generation, i);
+		snprintf(paths[i], AMP_PATH_MAX, "amp://%u/%u.aac", queue_generation, queue[i].id);
 		pointers[i] = paths[i];
 	}
 	*queued = n;
 	*selected = chosen;
 	pthread_mutex_unlock(&lock);
 	return n > 0;
+}
+
+bool ampstream_append(const ampapi_song_t *tracks, int count, char paths[][AMP_PATH_MAX],
+					  const char **pointers, int *queued, char *error, size_t size) {
+	if (error && size) {
+		error[0] = '\0';
+	}
+	if (queued) {
+		*queued = 0;
+	}
+	if (!tracks || !paths || !pointers || !queued || count <= 0) {
+		if (error && size) {
+			snprintf(error, size, "ampapi_bad_args");
+		}
+		return false;
+	}
+	pthread_mutex_lock(&lock);
+	if (!queue || !queue_count || !queue_generation) {
+		pthread_mutex_unlock(&lock);
+		if (error && size) {
+			snprintf(error, size, "amp_no_queue");
+		}
+		return false;
+	}
+	int add = 0;
+	for (int i = 0; i < count; i++) {
+		if (song_play_id(&tracks[i])[0]) {
+			add++;
+		}
+	}
+	if (add <= 0 || queue_count + add > AMP_QUEUE_MAX) {
+		pthread_mutex_unlock(&lock);
+		if (error && size) {
+			snprintf(error, size, add <= 0 ? "ampapi_bad_args" : "amp_queue_full");
+		}
+		return false;
+	}
+	amp_queue_entry_t *grown =
+		realloc(queue, (size_t)(queue_count + add) * sizeof(*grown));
+	if (!grown) {
+		pthread_mutex_unlock(&lock);
+		if (error && size) {
+			snprintf(error, size, "amp_out_of_memory");
+		}
+		return false;
+	}
+	queue = grown;
+	int out = 0;
+	for (int i = 0; i < count; i++) {
+		if (!song_play_id(&tracks[i])[0]) {
+			continue;
+		}
+		amp_queue_entry_t *e = &queue[queue_count++];
+		e->song = tracks[i];
+		e->id = queue_next_id++;
+		snprintf(paths[out], AMP_PATH_MAX, "amp://%u/%u.aac", queue_generation, e->id);
+		pointers[out] = paths[out];
+		out++;
+	}
+	*queued = out;
+	pthread_mutex_unlock(&lock);
+	return out > 0;
+}
+
+bool ampstream_forget(const char *path) {
+	if (!path || !path[0]) {
+		return false;
+	}
+	pthread_mutex_lock(&lock);
+	int index = index_of(path);
+	if (index < 0) {
+		pthread_mutex_unlock(&lock);
+		return false;
+	}
+	// Never pull an entry out from under a live bridge slot.
+	for (int i = 0; i < 2; i++) {
+		if (slots[i].path[0] && strcmp(slots[i].path, path) == 0) {
+			pthread_mutex_unlock(&lock);
+			return false;
+		}
+	}
+	if (index + 1 < queue_count) {
+		memmove(&queue[index], &queue[index + 1],
+				(size_t)(queue_count - index - 1) * sizeof(*queue));
+	}
+	queue_count--;
+	pthread_mutex_unlock(&lock);
+	return true;
+}
+
+unsigned ampstream_generation(void) {
+	pthread_mutex_lock(&lock);
+	unsigned generation = queue_generation;
+	pthread_mutex_unlock(&lock);
+	return generation;
 }
 
 static int choose_slot(const char *path, bool prefetch) {
@@ -907,7 +1047,7 @@ static int choose_slot(const char *path, bool prefetch) {
 	slot_info_ready[free_slot] = false;
 	memset(&slot_info[free_slot], 0, sizeof(slot_info[free_slot]));
 	pthread_mutex_unlock(&info_lock);
-	snprintf(st->adam_id, sizeof(st->adam_id), "%.31s", song_play_id(&queue[index]));
+	snprintf(st->adam_id, sizeof(st->adam_id), "%.31s", song_play_id(&queue[index].song));
 	if (!streambridge_start_source(slots[free_slot].bridge, &amp_source_ops, st, 0, prefetch)) {
 		free(st);
 		snprintf(last_error, sizeof(last_error), "amp_stream_failed");
@@ -925,16 +1065,17 @@ bool ampstream_prepare(char *path, size_t path_size) {
 		return true;
 	}
 	pthread_mutex_lock(&lock);
-	wanted_slot = choose_slot(path, false);
-	if (wanted_slot < 0 && !last_error[0]) {
-		snprintf(last_error, sizeof(last_error), "amp_stream_failed");
-	}
-	// Any unused, stale pre-cache gives way. There is never a third stream.
+	// Any unused, stale pre-cache gives way before the new source is built so
+	// the old producer's ring/scratch is returned to the memory budget first.
 	for (int i = 0; i < 2; i++) {
-		if (i != wanted_slot && !slots[i].leased) {
+		if (!slots[i].leased && slots[i].path[0] && strcmp(slots[i].path, path) != 0) {
 			streambridge_cancel(slots[i].bridge);
 			slots[i].path[0] = '\0';
 		}
+	}
+	wanted_slot = choose_slot(path, false);
+	if (wanted_slot < 0 && !last_error[0]) {
+		snprintf(last_error, sizeof(last_error), "amp_stream_failed");
 	}
 	pthread_mutex_unlock(&lock);
 	// The audio thread is allowed to wait for LOCAL bytes at open; it must not
@@ -943,28 +1084,27 @@ bool ampstream_prepare(char *path, size_t path_size) {
 }
 
 void ampstream_prefetch(const char *path) {
+	// A second producer used to keep the next track 512 KiB ready, but on the
+	// V1600's memory budget two source contexts (two rings, two fragment
+	// buffers, two FairPlay/store sessions) could occupy more RAM than the
+	// device has free and starved the decoder/UI. The next track now starts
+	// when the current lease ends; the bag/SAP cache keeps that start quick.
+	// Still release any dead spare slot, so nothing stale lingers.
 	pthread_mutex_lock(&lock);
-	if (!ampstream_owns(path)) {
-		for (int i = 0; i < 2; i++) {
-			if (i != wanted_slot && !slots[i].leased) {
-				streambridge_cancel(slots[i].bridge);
-				slots[i].path[0] = '\0';
-			}
-		}
-		pthread_mutex_unlock(&lock);
-		return;
-	}
 	if (wanted_slot >= 0) {
-		streambridge_state_t current;
-		streambridge_state(slots[wanted_slot].bridge, &current);
-		// Current music always wins bandwidth. Retry on the next GUI tick if
-		// its reserve is low; don't start a second fetch during a starvation.
-		if (!current.failed && !current.canceled &&
-			(current.eof || current.buffered >= STREAMBRIDGE_PRECACHE)) {
-			choose_slot(path, true);
+		for (int i = 0; i < 2; i++) {
+			if (i != wanted_slot && !slots[i].leased && slots[i].path[0]) {
+				streambridge_state_t state;
+				streambridge_state(slots[i].bridge, &state);
+				if (state.canceled || state.failed || state.eof) {
+					streambridge_cancel(slots[i].bridge);
+					slots[i].path[0] = '\0';
+				}
+			}
 		}
 	}
 	pthread_mutex_unlock(&lock);
+	(void)path;
 }
 
 static void cancel_locked(void) {
@@ -1035,7 +1175,7 @@ streambridge_t *ampstream_acquire(const char *path, int *duration, int *bitrate)
 		slots[slot].leased = true;
 		bridge = slots[slot].bridge;
 		if (duration) {
-			*duration = queue[index].duration_ms / 1000;
+			*duration = queue[index].song.duration_ms / 1000;
 		}
 		if (bitrate) {
 			*bitrate = 0; // the variant is chosen by the producer, not here
@@ -1102,7 +1242,7 @@ bool ampstream_song_for(const char *path, ampapi_song_t *out) {
 	int index = index_of(path);
 	bool ok = index >= 0 && queue != NULL;
 	if (ok) {
-		*out = queue[index];
+		*out = queue[index].song;
 	}
 	pthread_mutex_unlock(&lock);
 	return ok;
@@ -1116,7 +1256,7 @@ bool ampstream_metadata(const char *path, song_metadata_t *out) {
 	pthread_mutex_lock(&lock);
 	int index = index_of(path);
 	if (index >= 0) {
-		const ampapi_song_t *track = &queue[index];
+		const ampapi_song_t *track = &queue[index].song;
 		snprintf(out->title, sizeof(out->title), "%s", track->title);
 		snprintf(out->artist, sizeof(out->artist), "%s", track->artist);
 		snprintf(out->album, sizeof(out->album), "%s", track->album);

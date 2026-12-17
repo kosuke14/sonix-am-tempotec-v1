@@ -1138,13 +1138,16 @@ static void gapless_release(void) {
 		return;
 	}
 	fprintf(stderr, "audio[%ld]: gapless: closing the held PCM\n", log_ms());
-	if (from_skip) {
-		// A skip already dropped the old track's queue: there is no tail to hear.
-		// Silence the codec first and wait out its ramp, or the drop is a click.
+	snd_pcm_state_t state = snd_pcm_state(pcm);
+	if (from_skip || (!pcm_is_bluetooth(pcm) && state != SND_PCM_STATE_RUNNING &&
+					  state != SND_PCM_STATE_PREPARED)) {
+		// A skip already dropped the old track's queue, and a streamed PCM that
+		// underran while the next track was still opening has nothing left worth
+		// draining. A drain on that stale handle can wedge this driver.
 		alsa_track_mute();
 		snd_pcm_drop(pcm);
 	} else {
-		if (snd_pcm_state(pcm) == SND_PCM_STATE_PREPARED) {
+		if (state == SND_PCM_STATE_PREPARED) {
 			snd_pcm_start(pcm);
 		}
 		// Drain rather than drop: what is in there is the real tail of the track
@@ -1297,6 +1300,18 @@ static snd_pcm_t *gapless_take(int channels, int rate, int bits, snd_pcm_uframes
 		pthread_mutex_unlock(&held_lock);
 		gapless_release();
 		return NULL;
+	}
+	if (!pcm_is_bluetooth(pcm)) {
+		snd_pcm_state_t state = snd_pcm_state(pcm);
+		if (state != SND_PCM_STATE_RUNNING && state != SND_PCM_STATE_PREPARED) {
+			fprintf(stderr, "audio[%ld]: gapless: the held PCM underran (%s), reopening\n", log_ms(),
+					snd_pcm_state_name(state));
+			pthread_mutex_lock(&held_lock);
+			held_pcm = pcm;
+			pthread_mutex_unlock(&held_lock);
+			gapless_release();
+			return NULL;
+		}
 	}
 	if (period_out) {
 		*period_out = held_period;
@@ -3969,11 +3984,21 @@ static void play_wav_file(const char *filepath) {
 			// threshold: the stream is still PREPARED with the whole track
 			// queued. Start it by hand, or the drain has nothing to flush and
 			// those last moments are never heard.
-			if (snd_pcm_state(pcm_handle) == SND_PCM_STATE_PREPARED) {
+			snd_pcm_state_t end_state = snd_pcm_state(pcm_handle);
+			if (end_state == SND_PCM_STATE_PREPARED) {
 				snd_pcm_start(pcm_handle);
+				end_state = SND_PCM_STATE_RUNNING;
 			}
-			pcm_drain_bounded(pcm_handle);
-			alsa_track_mute(); // the tail is out; close from silence
+			if (!pcm_is_bluetooth(pcm_handle) && end_state != SND_PCM_STATE_RUNNING &&
+				end_state != SND_PCM_STATE_DRAINING) {
+				// Already underran/dropped: draining a stale handle can wait
+				// on this driver's clock forever.
+				alsa_track_mute();
+				snd_pcm_drop(pcm_handle);
+			} else {
+				pcm_drain_bounded(pcm_handle);
+				alsa_track_mute(); // the tail is out; close from silence
+			}
 		} else {
 			alsa_track_mute(); // silence a running stream before the drop
 			snd_pcm_drop(pcm_handle);
@@ -4210,6 +4235,16 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 				sample_rate, decim_factor, out_rate);
 	}
 
+	// RAM-streamed tracks (Apple Music / Subsonic) can wait seconds for their
+	// next source to prime. Keeping the previous PCM open across that wait
+	// lets it underrun in the Ingenic driver; reusing or draining that stale
+	// handle was the deterministic second-track freeze. Streamed tracks always
+	// open a fresh PCM and never keep one open behind them.
+	bool streamed_track = subsonicstream_owns(filepath) || ampstream_owns(filepath);
+	if (streamed_track && gapless_holding()) {
+		gapless_release();
+	}
+
 	pthread_mutex_lock(&audio_mutex);
 	progress_total_secs = (double)total_frames / sample_rate;
 	progress_current_secs = from_xfade ? ((double)initial_frames / sample_rate) : opening_position();
@@ -4248,7 +4283,9 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 	// The previous track's PCM, if it stayed open and suits this one too: that
 	// is the whole of gapless. Never for DoP -- see the comment above
 	// gapless_release().
-	snd_pcm_t *pcm_handle = passthrough ? NULL : gapless_take(channels, out_rate, out_bits, &period_size);
+	snd_pcm_t *pcm_handle =
+		(passthrough || streamed_track) ? NULL
+										: gapless_take(channels, out_rate, out_bits, &period_size);
 	if (pcm_handle) {
 		pcm_device_open = true;
 	} else {
@@ -4737,6 +4774,7 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 		bool nap_from_credit = false;
 		int64_t nap_us =
 			compute_turn_nap_us(ec3_turn, work_us, chunk_us, produced_us, &ec3_credit_us, &nap_from_credit);
+		(void)nap_from_credit;
 
 		// Has the decoder reached the edge of the download? Two signals:
 		//
@@ -4883,7 +4921,11 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 		health_lap(&health, STAGE_WRITE);
 		if (nap_us > 0 && written > 0) {
 			bool allow_nap = true;
-			if (nap_from_credit && pcm_handle && out_rate > 0) {
+			// Never hand CPU time back to the interface when the card is
+			// already running dry: that turns a near-realtime E-AC-3/JOC
+			// decode or a slow decoder into audible gaps. Only nap while a
+			// healthy queue is still buffered.
+			if (pcm_handle && out_rate > 0) {
 				snd_pcm_sframes_t queued = 0;
 				snd_pcm_sframes_t low_water =
 					(snd_pcm_sframes_t)((long)out_rate * EC3_CREDIT_LOW_WATER_MS / 1000);
@@ -4960,7 +5002,7 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 	// its queue inside and the next track appends to it.
 	//
 	// Over Bluetooth only while the handle is live: see bt_hold_usable().
-	bool keep_open = pcm_handle && (gapless_enabled || handed_off_xfade) && played_to_the_end && !is_paused && !passthrough &&
+	bool keep_open = pcm_handle && !streamed_track && (gapless_enabled || handed_off_xfade) && played_to_the_end && !is_paused && !passthrough &&
 					 (!pcm_is_bluetooth(pcm_handle) || bt_hold_usable(pcm_handle));
 	if (keep_open) {
 		gapless_hold(pcm_handle, channels, out_rate, out_bits, period_size);
@@ -4970,7 +5012,7 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 	// A manual skip keeps the card open too, with its queue dropped (see
 	// gapless_hold_after_skip). Not over Bluetooth, not paused, not DSD: those
 	// exits keep their own rules.
-	if (!keep_open && replacing && !played_to_the_end && pcm_handle && gapless_enabled && !is_paused && !passthrough &&
+	if (!keep_open && !streamed_track && replacing && !played_to_the_end && pcm_handle && gapless_enabled && !is_paused && !passthrough &&
 		!pcm_is_bluetooth(pcm_handle) &&
 		gapless_hold_after_skip(pcm_handle, channels, out_rate, out_bits, period_size)) {
 		pcm_handle = NULL;
@@ -5058,7 +5100,8 @@ static void play_file(const char *filepath) {
 	// previous track, its queue still playing. If the route changed (headphones
 	// plugged in between the two tracks) that PCM must be closed before the
 	// codec is reprogrammed, not after.
-	if (gapless_holding() && alsa_output_key() != held_route) {
+	bool streamed_input = subsonicstream_owns(filepath) || ampstream_owns(filepath);
+	if (gapless_holding() && (streamed_input || alsa_output_key() != held_route)) {
 		gapless_release();
 	}
 	// Before the route is written, not only before the PCM is opened: writing

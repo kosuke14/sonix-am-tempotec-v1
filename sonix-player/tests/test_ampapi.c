@@ -62,6 +62,13 @@ static const char *LIBRARY_SONGS_JSON =
 	"\"name\":\"Thin Song\",\"artistName\":\"X\",\"albumName\":\"Y\"}}],"
 	"\"next\":\"/v1/me/library/songs?offset=2\"}";
 
+static const char *ARTIST_TOP_SONGS_JSON =
+	"{\"data\":[{\"id\":\"1648876333\",\"type\":\"songs\",\"attributes\":{"
+	"\"name\":\"Tada Kimi ni Hare\",\"artistName\":\"Yorushika\",\"albumName\":\"Hitchcock\","
+	"\"durationInMillis\":198971,\"playParams\":{\"id\":\"1648876333\",\"kind\":\"song\"}},"
+	"\"relationships\":{\"albums\":{\"data\":[{\"id\":\"1648875799\",\"type\":\"albums\"}]}}}],"
+	"\"next\":\"/v1/catalog/us/artists/125/view/top-songs?offset=1\"}";
+
 static const char *ALBUM_TRACKS_JSON =
 	"{\"data\":["
 	"{\"id\":\"555\",\"type\":\"songs\",\"attributes\":{"
@@ -243,6 +250,9 @@ static void *http_serve(void *arg) {
 			body = SEARCH_ARTISTS_JSON;
 		} else if (strstr(req, "/search?") && strstr(req, "types=playlists")) {
 			body = SEARCH_PLAYLISTS_JSON;
+		} else if (strstr(req, "/v1/catalog/") && strstr(req, "/artists/") &&
+				   strstr(req, "/view/top-songs?")) {
+			body = ARTIST_TOP_SONGS_JSON;
 		} else if (strstr(req, "GET /v1/catalog/jp/songs/144001611?extend=extendedAssetUrls")) {
 			body = ENHANCED_SONG_JSON;
 		} else if (strstr(req, "GET /v1/catalog/jp/songs/144001611?include=albums,artists,composers")) {
@@ -453,6 +463,21 @@ int main(void) {
 		CHECK(strcmp(items[0].title, "Album A") == 0);
 		CHECK(strcmp(items[1].title, "Album B") == 0);
 	}
+
+	// The artist page's Top Songs view.
+	memset(items, 0, sizeof(items));
+	count = ampapi_artist_top_songs(dev, user, "us", "125", items, 8, error, sizeof(error));
+	CHECK(count == 1);
+	if (count == 1) {
+		CHECK(strcmp(items[0].id, "1648876333") == 0);
+		CHECK(strcmp(items[0].play_id, "1648876333") == 0);
+		CHECK(strcmp(items[0].album_id, "1648875799") == 0);
+		CHECK(strcmp(items[0].title, "Tada Kimi ni Hare") == 0);
+	}
+	last_path(path, sizeof(path));
+	CHECK(strstr(path, "/v1/catalog/us/artists/125/view/top-songs?") != NULL);
+	CHECK(ampapi_artist_top_songs(dev, user, "us", "bad/id", items, 8, error, sizeof(error)) == -1);
+	CHECK(strcmp(error, "ampapi_bad_args") == 0);
 
 	// The album-tracks entry point of the old shape rides the same core.
 	memset(items, 0, sizeof(items));

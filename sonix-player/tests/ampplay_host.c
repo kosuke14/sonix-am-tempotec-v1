@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <time.h>
 
 int main(void) {
 	setvbuf(stdout, NULL, _IONBF, 0);
@@ -40,75 +41,95 @@ int main(void) {
 				   getenv("AMP_HOST_ATMOS") ? atoi(getenv("AMP_HOST_ATMOS")) : 0);
 	config_set("applemusic", "storefront", "jp");
 
-	ampapi_song_t track = {0};
-	snprintf(track.id, sizeof(track.id), "%s",
-			 getenv("AMP_HOST_ADAM") ? getenv("AMP_HOST_ADAM") : "1624611021"); // 24/96
-	snprintf(track.title, sizeof(track.title), "Wasureji no Kotonoha");
-	snprintf(track.artist, sizeof(track.artist), "Test");
-	snprintf(track.album, sizeof(track.album), "Test Album");
-	track.duration_ms = 235918;
-
-	char paths[1][AMP_PATH_MAX], error[512] = "";
-	const char *pointers[1];
+	// One or more comma-separated Adam ids (the 90% prefetch is gone now, so
+	// this also exercises the natural second-track transition the UI takes).
+	ampapi_song_t tracks[4];
+	memset(tracks, 0, sizeof(tracks));
+	int track_count = 0;
+	const char *adam_list = getenv("AMP_HOST_ADAM") ? getenv("AMP_HOST_ADAM") : "1624611021";
+	char list_copy[256];
+	snprintf(list_copy, sizeof(list_copy), "%s", adam_list);
+	for (char *tok = strtok(list_copy, ","); tok && track_count < 4; tok = strtok(NULL, ",")) {
+		snprintf(tracks[track_count].id, sizeof(tracks[track_count].id), "%s", tok);
+		snprintf(tracks[track_count].title, sizeof(tracks[track_count].title), "Track %d",
+				 track_count + 1);
+		snprintf(tracks[track_count].artist, sizeof(tracks[track_count].artist), "Test");
+		snprintf(tracks[track_count].album, sizeof(tracks[track_count].album), "Test Album");
+		tracks[track_count].duration_ms = 600000;
+		track_count++;
+	}
+	if (track_count == 0) {
+		return 1;
+	}
+	char paths[4][AMP_PATH_MAX], error[512] = "";
+	const char *pointers[4];
 	int queued = 0, selected = 0;
-	if (!ampstream_queue(&track, 1, 0, paths, pointers, &queued, &selected, error,
+	if (!ampstream_queue(tracks, track_count, 0, paths, pointers, &queued, &selected, error,
 						sizeof(error))) {
 		fprintf(stderr, "queue failed: %s\n", error);
 		return 1;
 	}
-	printf("queued: %s\n", paths[0]);
-
-	ampstream_prepare(paths[0], sizeof(paths[0]));
-	decoder_t *dec = decoder_open(paths[0], decode_detect_format(paths[0]));
-	if (!dec) {
+	printf("queued: %d paths, first=%s\n", queued, paths[0]);
+	long max_secs = getenv("AMP_HOST_MAX_SECS") ? atol(getenv("AMP_HOST_MAX_SECS")) : 0;
+	bool any_failed = false;
+	for (int ti = 0; ti < queued; ti++) {
+		struct timespec t0, t1;
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		ampstream_prepare(paths[ti], sizeof(paths[ti]));
+		decoder_t *dec = decoder_open(paths[ti], decode_detect_format(paths[ti]));
+		if (!dec) {
+			char why[192];
+			ampstream_take_error(why, sizeof(why));
+			fprintf(stderr, "decoder_open failed (track %d): %s\n", ti,
+					why[0] ? why : "(no error)");
+			any_failed = true;
+			break;
+		}
+		clock_gettime(CLOCK_MONOTONIC, &t1);
+		double open_ms = (t1.tv_sec - t0.tv_sec) * 1000.0 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
+		printf("track %d codec=%s rate=%d ch=%d bits=%d open_ms=%.0f\n", ti,
+			   decoder_codec_name(dec), decoder_sample_rate(dec), decoder_channels(dec),
+			   decoder_source_bits(dec), open_ms);
+		char pcm_name[64];
+		snprintf(pcm_name, sizeof(pcm_name), "/tmp/ampplay-host-%d.pcm", ti);
+		FILE *out = fopen(pcm_name, "wb");
+		assert(out);
+		short pcm[4096 * 2];
+		unsigned long long frames = 0, last = 0;
+		int rate = decoder_sample_rate(dec) > 0 ? decoder_sample_rate(dec) : 48000;
+		clock_gettime(CLOCK_MONOTONIC, &t0);
+		for (;;) {
+			if (!decoder_wait_buffered(dec, NULL)) {
+				break;
+			}
+			uint64_t got = decoder_read_pcm_frames_s16(dec, 4096, pcm);
+			if (!got) {
+				break;
+			}
+			fwrite(pcm, sizeof(short), (size_t)got * 2, out);
+			frames += got;
+			if (max_secs > 0 && (double)frames / rate >= (double)max_secs) {
+				printf("  ... stopped at host max %.1f s\n", (double)frames / rate);
+				break;
+			}
+			if (frames - last >= (unsigned long long)rate * 10) {
+				printf("  ... %llu frames (%.1f s)\n", frames, (double)frames / rate);
+				last = frames;
+			}
+		}
+		fclose(out);
+		clock_gettime(CLOCK_MONOTONIC, &t1);
+		double wall_s = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) / 1e9;
 		char why[192];
+		bool failed = decoder_buffered_failed(dec);
 		ampstream_take_error(why, sizeof(why));
-		fprintf(stderr, "decoder_open failed: %s\n", why[0] ? why : "(no error)");
-		return 1;
-	}
-	printf("codec=%s rate=%d ch=%d bits=%d\n", decoder_codec_name(dec),
-		   decoder_sample_rate(dec), decoder_channels(dec), decoder_source_bits(dec));
-
-	FILE *out = fopen("/tmp/ampplay-host.pcm", "wb");
-	assert(out);
-	short pcm[4096 * 2];
-	unsigned long long frames = 0, last = 0;
-	double sumsq = 0, delta = 0;
-	long long prev = 0, prev_prev = 0;
-	for (;;) {
-		if (!decoder_wait_buffered(dec, NULL)) {
-			break;
-		}
-		uint64_t got = decoder_read_pcm_frames_s16(dec, 4096, pcm);
-		if (!got) {
-			break;
-		}
-		fwrite(pcm, sizeof(short), (size_t)got * 2, out);
-		for (uint64_t i = 0; i < got * 2; i++) {
-			sumsq += (double)pcm[i] * pcm[i];
-			if (frames + i / 2 > 0) {
-				delta += fabs((double)pcm[i] - (i % 2 ? prev : prev_prev));
-			}
-			if (i % 2) {
-				prev_prev = prev;
-			}
-			prev = pcm[i];
-		}
-		frames += got;
-		if (frames - last >= 96000ULL * 10) {
-			printf("  ... %llu frames (%.1f s)\n", frames, frames / 96000.0);
-			last = frames;
+		printf("track %d done: %llu frames = %.3f s in %.2f s wall, failed=%d err=%s\n", ti,
+			   frames, (double)frames / rate, wall_s, failed, why);
+		decoder_close(dec);
+		if (failed) {
+			any_failed = true;
 		}
 	}
-	fclose(out);
-	char why[192];
-	bool failed = decoder_buffered_failed(dec);
-	ampstream_take_error(why, sizeof(why));
-	printf("done: %llu frames = %.3f s, failed=%d err=%s\n", frames, frames / 96000.0,
-		   failed, why);
-	printf("audio: rms=%.0f (full scale 32767), mean |delta|=%.1f\n",
-		   sqrt(sumsq / (frames * 2 + 1)), delta / (frames * 2));
-	decoder_close(dec);
 	ampstream_reset();
-	return failed ? 1 : 0;
+	return any_failed ? 1 : 0;
 }
