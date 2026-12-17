@@ -29,11 +29,12 @@ static int failures;
 // --- the canned answers, one per endpoint shape ----------------------------
 
 static const char *SEARCH_SONGS_JSON =
-	"{\"results\": {\"songs\": {\"data\": [{\"id\": \"144001611\", \"type\": \"songs\", \"attributes\": {\"name\": \"Tada Ki"
-	"mi ni Hare\", \"artistName\": \"Yorushika\", \"albumName\": \"Hitchcock\", \"durationInMillis\": 198971, \"artwo"
-	"rk\": {\"url\": \"https://is1.example/100x100bb.jpg\"}, \"previews\": [{\"url\": \"http://127.0.0.1:PORT/prev/"
-	"144001611.m4a\"}]}, \"relationships\": {\"albums\": {\"data\": [{\"id\": \"1648875799\", \"type\": \"albums\"}]}}}]"
-	"}}}";
+	"{\"results\": {\"songs\": {\"data\": [{\"id\": \"144001611\", \"type\": \"songs\", \"attributes\": {"
+	"\"name\": \"Tada Kimi ni Hare\", \"artistName\": \"Yorushika\", \"albumName\": \"Hitchcock\", "
+	"\"durationInMillis\": 198971, \"artwork\": {\"url\": \"https://is1.example/100x100bb.jpg\"}, "
+	"\"previews\": [{\"url\": \"http://127.0.0.1:PORT/prev/144001611.m4a\"}]}, "
+	"\"relationships\": {\"albums\": {\"data\": [{\"id\": \"1648875799\", \"type\": \"albums\"}]}}}]"
+	", \"next\": \"/v1/catalog/us/search?offset=1\"}}}";
 
 static const char *SEARCH_ALBUMS_JSON =
 	"{\"results\": {\"albums\": {\"data\": [{\"id\": \"1648875799\", \"type\": \"albums\", \"attributes\": {\"name\": \"Hitc"
@@ -58,7 +59,8 @@ static const char *LIBRARY_SONGS_JSON =
 	"\"albumName\":\"Owned Album\",\"durationInMillis\":200000,"
 	"\"playParams\":{\"id\":\"l5abc\",\"catalogId\":\"555555\",\"kind\":\"song\",\"isLibrary\":true}}},"
 	"{\"id\":\"l6def\",\"type\":\"library-songs\",\"attributes\":{"
-	"\"name\":\"Thin Song\",\"artistName\":\"X\",\"albumName\":\"Y\"}}]}";
+	"\"name\":\"Thin Song\",\"artistName\":\"X\",\"albumName\":\"Y\"}}],"
+	"\"next\":\"/v1/me/library/songs?offset=2\"}";
 
 static const char *ALBUM_TRACKS_JSON =
 	"{\"data\":["
@@ -135,6 +137,17 @@ static const char *STATION_TRACKS_JSON =
 	"{\"data\":[{\"id\":\"777\",\"type\":\"songs\",\"attributes\":"
 	"{\"name\":\"Station Song\",\"artistName\":\"Station Artist\",\"playParams\":{\"id\":\"777\",\"kind\":\"song\"}}}]}";
 
+static const char *ENHANCED_SONG_JSON =
+	"{\"data\":[{\"id\":\"144001611\",\"type\":\"songs\",\"attributes\":{"
+	"\"name\":\"Tada Kimi ni Hare\",\"artistName\":\"Yorushika\","
+	"\"extendedAssetUrls\":{\"enhancedHls\":\"http://127.0.0.1:PORT/enhanced/master.m3u8\"}}}]}";
+
+static const char *CREDITS_JSON =
+	"{\"data\":[{\"id\":\"144001611\",\"type\":\"songs\",\"attributes\":{"
+	"\"name\":\"Tada Kimi ni Hare\",\"artistName\":\"Yorushika\",\"albumName\":\"Hitchcock\","
+	"\"composerName\":\"n-buna\"},\"relationships\":{\"composers\":{\"data\":["
+	"{\"id\":\"c1\",\"type\":\"composers\",\"attributes\":{\"name\":\"n-buna\"}}]}}}]}";
+
 static const char *LIBRARY_SONG_RESOLVED_JSON =
 	"{\"data\":{\"id\":\"i.lib1\",\"type\":\"library-songs\",\"attributes\":"
 	"{\"name\":\"Owned Song\",\"playParams\":{\"catalogId\":\"555555\",\"id\":\"i.lib1\"}}}}";
@@ -195,7 +208,15 @@ static void *http_serve(void *arg) {
 			got += (size_t)r;
 			req[got] = '\0';
 			if (strstr(req, "\r\n\r\n")) {
-				whole = true;
+				size_t head = (size_t)(strstr(req, "\r\n\r\n") - req) + 4;
+				size_t clen = 0;
+				const char *cl = strstr(req, "Content-Length:");
+				if (cl && cl < req + head) {
+					clen = (size_t)strtoul(cl + 15, NULL, 10);
+				}
+				if (got >= head + clen) {
+					whole = true;
+				}
 			}
 		}
 		pthread_mutex_lock(&last_lock);
@@ -214,14 +235,32 @@ static void *http_serve(void *arg) {
 
 		const char *body = NULL;
 		int status = 200;
-		if (strstr(req, "/v1/catalog/us/search?") && strstr(req, "types=songs")) {
+		if (strstr(req, "/search?") && strstr(req, "types=songs")) {
 			body = SEARCH_SONGS_JSON;
-		} else if (strstr(req, "/v1/catalog/us/search?") && strstr(req, "types=albums")) {
+		} else if (strstr(req, "/search?") && strstr(req, "types=albums")) {
 			body = SEARCH_ALBUMS_JSON;
-		} else if (strstr(req, "/v1/catalog/us/search?") && strstr(req, "types=artists")) {
+		} else if (strstr(req, "/search?") && strstr(req, "types=artists")) {
 			body = SEARCH_ARTISTS_JSON;
-		} else if (strstr(req, "/v1/catalog/us/search?") && strstr(req, "types=playlists")) {
+		} else if (strstr(req, "/search?") && strstr(req, "types=playlists")) {
 			body = SEARCH_PLAYLISTS_JSON;
+		} else if (strstr(req, "GET /v1/catalog/jp/songs/144001611?extend=extendedAssetUrls")) {
+			body = ENHANCED_SONG_JSON;
+		} else if (strstr(req, "GET /v1/catalog/jp/songs/144001611?include=albums,artists,composers")) {
+			body = CREDITS_JSON;
+		} else if (strstr(req, "POST /v1/me/library?")) {
+			status = 202;
+			body = "{\"meta\":{\"operation\":{\"songs\":{\"144001611\":[{\"id\":\"i.new\"}]}}}}";
+		} else if (strstr(req, "DELETE /v1/me/library/songs/i.lib1")) {
+			status = 204;
+			body = "";
+		} else if (strstr(req, "/v1/me/favorites?") &&
+				   (strstr(req, "POST /v1/me/favorites") || strstr(req, "DELETE /v1/me/favorites"))) {
+			status = 204;
+			body = "";
+		} else if (strstr(req, "/v1/me/ratings/songs/144001611") &&
+				   (strstr(req, "PUT /v1/me/ratings") || strstr(req, "DELETE /v1/me/ratings"))) {
+			status = 204;
+			body = "";
 		} else if (strstr(req, "/v1/me/library/songs?")) {
 			body = LIBRARY_SONGS_JSON;
 		} else if (strstr(req, "/v1/catalog/jp/playlists/") && strstr(req, "/tracks")) {
@@ -247,7 +286,12 @@ static void *http_serve(void *arg) {
 		} else if (strstr(req, "/v1/me/recent/radio-stations")) {
 			body = RECENT_STATIONS_JSON;
 		} else if (strstr(req, "/v1/me/stations/next-tracks/ra.test")) {
-			body = STATION_TRACKS_JSON;
+			if (strstr(req, "limit=20")) {
+				status = 400;
+				body = BAD_TEXT;
+			} else {
+				body = STATION_TRACKS_JSON;
+			}
 		} else if (strstr(req, "/v1/me/library/songs/i.lib1") && !strstr(req, "/tracks")) {
 			body = LIBRARY_SONG_RESOLVED_JSON;
 		} else if (strstr(req, "/v1/me/library/songs/i.lib1/tracks")) {
@@ -308,6 +352,7 @@ int main(void) {
 	ampapi_song_t items[8];
 	char error[192] = "";
 	char path[300], req[2048];
+	bool more = false;
 
 	// --- the search, songs: the known shape ------------------------------
 	int count = ampapi_search_songs(dev, user, "us", "hitchcock", items, 8, error,
@@ -539,6 +584,86 @@ int main(void) {
 							 sizeof(error)) == -1);
 	CHECK(ampapi_library_kind(dev, user, AMPAPI_SONGS, items, 0, error, sizeof(error)) == -1);
 
+
+	// --- storefront validation: language codes fall back to the account ----
+	memset(items, 0, sizeof(items));
+	count = ampapi_search_songs(dev, user, "ja", "hitchcock", items, 8, error, sizeof(error));
+	CHECK(count == 1);
+	last_path(path, sizeof(path));
+	CHECK(strstr(path, "/v1/catalog/jp/search?") != NULL);
+	memset(items, 0, sizeof(items));
+	count = ampapi_search_songs(dev, user, "en", "hitchcock", items, 8, error, sizeof(error));
+	CHECK(count == 1);
+	last_path(path, sizeof(path));
+	CHECK(strstr(path, "/v1/catalog/jp/search?") != NULL);
+
+	// --- pagination: offset on the wire and next cursor in has_more --------
+	CHECK(ampapi_search_kind_page(dev, user, "us", AMPAPI_SONGS, "hitchcock", 30, 8, &more,
+								  items, error, sizeof(error)) == 1);
+	CHECK(more);
+	last_path(path, sizeof(path));
+	CHECK(strstr(path, "/v1/catalog/us/search?") != NULL);
+	CHECK(strstr(path, "offset=30") != NULL);
+	CHECK(ampapi_library_kind_page(dev, user, AMPAPI_SONGS, 2, 8, &more, items, error,
+								   sizeof(error)) == 2);
+	CHECK(more);
+	last_path(path, sizeof(path));
+	CHECK(strstr(path, "/v1/me/library/songs?") != NULL);
+	CHECK(strstr(path, "offset=2") != NULL);
+	CHECK(!ampapi_library_kind_page(dev, user, "radio", 0, 8, &more, items, error,
+									sizeof(error)) == 0);
+
+	// --- mutation endpoints match Android AMP requests ----------------------
+	last_req(req, sizeof(req));
+	CHECK(ampapi_library_add(dev, user, "songs", "144001611", error, sizeof(error)) == 0);
+	last_req(req, sizeof(req));
+	CHECK(strstr(req, "POST /v1/me/library?") != NULL);
+	CHECK(strstr(req, "ids%5Bsongs%5D=144001611") != NULL);
+	CHECK(strstr(req, "representation=ids") != NULL);
+	CHECK(ampapi_library_add(dev, user, "songs", "bad/id", error, sizeof(error)) == -1);
+	CHECK(ampapi_library_remove(dev, user, "songs", "i.lib1", error, sizeof(error)) == 0);
+	last_req(req, sizeof(req));
+	CHECK(strstr(req, "DELETE /v1/me/library/songs/i.lib1") != NULL);
+	CHECK(ampapi_favorite_set(dev, user, "songs", "144001611", true, error, sizeof(error)) == 0);
+	last_req(req, sizeof(req));
+	CHECK(strstr(req, "POST /v1/me/favorites?") != NULL);
+	CHECK(strstr(req, "ids%5Bsongs%5D=144001611") != NULL);
+	CHECK(ampapi_favorite_set(dev, user, NULL, "l.500", false, error, sizeof(error)) == 0);
+	last_req(req, sizeof(req));
+	CHECK(strstr(req, "DELETE /v1/me/favorites?") != NULL);
+	CHECK(strstr(req, "ids%5Blibrary-albums%5D=l.500") != NULL);
+	CHECK(ampapi_rating_set(dev, user, "144001611", 1, false, error, sizeof(error)) == 0);
+	last_req(req, sizeof(req));
+	CHECK(strstr(req, "PUT /v1/me/ratings/songs/144001611") != NULL);
+	CHECK(strstr(req, "\"value\":1") != NULL);
+	CHECK(strstr(req, "POST /v1/me/library?") == NULL);
+	CHECK(ampapi_rating_set(dev, user, "144001611", 1, true, error, sizeof(error)) == 0);
+	last_req(req, sizeof(req));
+	CHECK(strstr(req, "POST /v1/me/library?") != NULL);
+	CHECK(ampapi_rating_set(dev, user, "144001611", 0, false, error, sizeof(error)) == 0);
+	last_req(req, sizeof(req));
+	CHECK(strstr(req, "DELETE /v1/me/ratings/songs/144001611") != NULL);
+
+	// --- credits and enhancedHls-first playback ----------------------------
+	char composer[128] = "";
+	ampapi_song_t credit_song;
+	memset(&credit_song, 0, sizeof(credit_song));
+	CHECK(ampapi_song_credits(dev, user, NULL, "144001611", &credit_song, composer,
+							  sizeof(composer), error, sizeof(error)) == 0);
+	CHECK(strcmp(composer, "n-buna") == 0);
+	CHECK(strcmp(credit_song.title, "Tada Kimi ni Hare") == 0);
+	char play_url[640] = "";
+	CHECK(ampapi_playback(dev, user, "144001611", play_url, sizeof(play_url), NULL, 0, error,
+						  sizeof(error)) == 0);
+	CHECK(strstr(play_url, "/enhanced/master.m3u8") != NULL);
+
+	// Station next-tracks reject limit > 10 on Apple: the client clamps.
+	ampapi_song_t many[20];
+	memset(many, 0, sizeof(many));
+	count = ampapi_station_tracks(dev, user, "ra.test", many, 20, error, sizeof(error));
+	CHECK(count == 1);
+	last_path(path, sizeof(path));
+	CHECK(strstr(path, "/v1/me/stations/next-tracks/ra.test?limit=10") != NULL);
 
 	// --- library play_id and Android app tabs -----------------------------
 	// Library resources carry playParams.catalogId for webPlayback.

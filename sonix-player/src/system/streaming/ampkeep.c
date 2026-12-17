@@ -30,13 +30,6 @@
 // -> splice back -> append. See ampkeep.h for the destination layout.
 
 #define AMPKEEP_PART_SUFFIX ".part"
-// One batch of ciphertext runs; 128 samples is the WV2D frame budget, and a
-// segment's worth of protected ranges stays far under this.
-#define AMPKEEP_BATCH_MAX 128
-// The batch's protected-range scratch: a lossless ALAC frame is ~16 KB, so
-// 2 MB still fills a whole 128-sample batch while keeping the download's
-// working set inside the device's scratch budget.
-#define AMPKEEP_CONCAT_SIZE (2 * 1024 * 1024)
 // A media segment is a few seconds of AAC -- a few hundred kilobytes -- or
 // fifteen seconds of 24-bit ALAC: 5.8 MB at 96 kHz. Downloads run one
 // segment at a time, so a generous ceiling keeps every fetch bounded.
@@ -60,6 +53,14 @@ static void remember_error(const char *message) {
 bool ampkeep_busy(void) {
 	pthread_mutex_lock(&lock);
 	bool busy = running;
+	pthread_mutex_unlock(&lock);
+	return busy;
+}
+
+static bool g_album_running;
+bool ampkeep_album_busy(void) {
+	pthread_mutex_lock(&lock);
+	bool busy = g_album_running;
 	pthread_mutex_unlock(&lock);
 	return busy;
 }
@@ -120,21 +121,6 @@ static bool destination_path(const ampapi_song_t *song, char *out, size_t size) 
 	snprintf(out, size, "%s/Music/Apple Music/%s/%s/%s.m4a", sd, name_artist, name_album,
 			 name_title);
 	return out[0] != '\0';
-}
-
-// The dispatch points at P<adam>_lossy.m3u8, whose variant list has no ALAC
-// or Atmos rendition; the same directory's P<adam>_default.m3u8 carries them.
-// Rewrites only the basename, leaving scheme, host and directory untouched.
-static bool default_master_url(const char *master, char *out, size_t size) {
-	const char *slash = strrchr(master, '/');
-	const char *base = slash ? slash + 1 : master;
-	const char *under = strchr(base, '_');
-	if (!under || base[0] != 'P') {
-		return false;
-	}
-	size_t stem = (size_t)(under - master); // everything before the underscore
-	int n = snprintf(out, size, "%.*s_default.m3u8", (int)stem, master);
-	return n > 0 && (size_t)n < size;
 }
 
 // One bounded HTTP fetch into a malloc'd buffer.
@@ -503,92 +489,54 @@ static bool decrypt_segment(const char *adam_id, const char *key_uri, uint8_t *r
 		key_cache->valid = true;
 	}
 
-	// Collect the batch: every protected sample the segment carries.
-	size_t lens[AMPKEEP_BATCH_MAX];
-	ampfp4_cbcs_t cbcs[AMPKEEP_BATCH_MAX];
-	ampfp4_sample_t *batch_samples[AMPKEEP_BATCH_MAX];
-	uint8_t *concat = malloc(AMPKEEP_CONCAT_SIZE);
-	if (!concat) {
-		snprintf(error, error_size, "amp_out_of_memory");
-		ampfp4_free_fragment(&frag);
-		return false;
-	}
-	size_t concat_used = 0;
-	int batch = 0;
+	// Process one sample at a time: the protected range of a FairPlay CBCS
+	// sample is self-contained, so there is no need to hold a 2 MB batch
+	// scratch while a hi-res segment is already in memory. A sample whose
+	// encrypted spans are split by clear sub-samples gets a small per-sample
+	// concatenation buffer, allocated only for that sample.
 	bool ok = true;
-	for (int i = 0; ok && i <= frag.count; i++) {
-		bool flush_now = false;
-		if (i < frag.count && batch > 0 && batch < AMPKEEP_BATCH_MAX) {
-			ampfp4_sample_t *s = &frag.samples[i];
-			size_t want = s->sub_count == 0 ? (s->size & ~(size_t)0xf) : 0;
-			for (int j = 0; j < s->sub_count; j++) {
-				want += (size_t)s->sub[j].enc;
-			}
-			if (want > AMPKEEP_CONCAT_SIZE - concat_used) {
-				flush_now = true;
-			}
-		}
-		if (i == frag.count || batch == AMPKEEP_BATCH_MAX || flush_now) {
-			if (batch == 0) {
-				if (i == frag.count) {
-					break;
-				}
-				continue;
-			}
-			for (int j = 0; j < batch; j++) {
-				size_t n = lens[j];
-				uint8_t *plain = malloc(n ? n : 1);
-				if (!plain) {
-					snprintf(error, error_size, "amp_out_of_memory");
-					ok = false;
-					break;
-				}
-				if (n) {
-					memcpy(plain, cbcs[j].aligned, n);
-				}
-				ampfairplay_decrypt_sample(&key_cache->key, plain, n);
-				ampfp4_reassemble(batch_samples[j], plain, n, cbcs[j].tail,
-								  cbcs[j].tail_len, (uint8_t *)batch_samples[j]->data);
-				free(plain);
-			}
-			concat_used = 0;
-			batch = 0;
-			if (!ok || i == frag.count) {
-				break;
-			}
-		}
+	for (int i = 0; ok && i < frag.count; i++) {
 		ampfp4_sample_t *s = &frag.samples[i];
 		ampfp4_cbcs_t cbc;
 		if (!ampfp4_cbcs_split(s, &cbc)) {
 			continue; // plain bytes already
 		}
-		if (batch >= AMPKEEP_BATCH_MAX) {
-			snprintf(error, error_size, "amp_batch_overflow");
-			ok = false;
-			break;
-		}
+		uint8_t *scratch = NULL;
 		if (!cbc.aligned) {
 			size_t total = 0;
 			for (int j = 0; j < s->sub_count; j++) {
 				total += (size_t)s->sub[j].enc;
 			}
-			if (concat_used + total > AMPKEEP_CONCAT_SIZE) {
-				snprintf(error, error_size, "amp_batch_overflow");
+			if (total == 0) {
+				continue;
+			}
+			scratch = malloc(total);
+			if (!scratch) {
+				snprintf(error, error_size, "amp_out_of_memory");
 				ok = false;
 				break;
 			}
-			ampfp4_concatenate_protected(s, concat + concat_used, total);
-			cbc.aligned = concat + concat_used;
-			cbc.tail = concat + concat_used + cbc.aligned_len;
-			concat_used += total;
+			ampfp4_concatenate_protected(s, scratch, total);
+			cbc.aligned = scratch;
+			cbc.tail = scratch + cbc.aligned_len;
 		}
-		cbcs[batch] = cbc;
-		batch_samples[batch] = s;
-		lens[batch] = cbc.aligned_len;
-		batch++;
+		size_t n = cbc.aligned_len;
+		uint8_t *plain = malloc(n ? n : 1);
+		if (!plain) {
+			free(scratch);
+			snprintf(error, error_size, "amp_out_of_memory");
+			ok = false;
+			break;
+		}
+		if (n) {
+			memcpy(plain, cbc.aligned, n);
+		}
+		ampfairplay_decrypt_sample(&key_cache->key, plain, n);
+		ampfp4_reassemble(s, plain, n, cbc.tail, cbc.tail_len, (uint8_t *)s->data);
+		free(plain);
+		free(scratch);
 	}
 
-	free(concat);
 	if (tables_out && ok) {
 		*tables_out = frag; // the caller owns (and frees) it now
 	} else {
@@ -705,55 +653,29 @@ static void *keep_worker(void *arg) {
 					   sizeof(error));
 	}
 	char variant_url[640];
-	// The fragment ceiling: the download holds a slice and a straddling
-	// pair at once, so the budget loses the batch scratch and one more
-	// buffer before splitting in two. A card short on room steps a kept
-	// track down the same ladder playback walks; AMPKEEP_SEG_MAX stays the
-	// absolute ceiling for the fetch gate below.
+	// The fragment ceiling: one fetched slice is written out while the
+	// decrypt scratch is only the size of one sample, and a complete segment
+	// buffer is adopted as the carry buffer whenever the carry is empty
+	// instead of being copied. Leave a small reserve for the output file's
+	// buffers and step down only when the card is truly short on room.
 	size_t fragment_cap = AMPKEEP_SEG_MAX;
 	{
 		size_t budget = ampstream_pick_budget();
-		size_t own = (budget - AMPKEEP_CONCAT_SIZE - (size_t)1024 * 1024) / 2;
+		size_t reserve = 256 * 1024;
+		size_t own = budget > reserve ? budget - reserve : budget / 2;
+		if (own < 512 * 1024) {
+			own = 512 * 1024;
+		}
 		if (own < fragment_cap) {
 			fragment_cap = own;
-		}
-		if (fragment_cap < 256 * 1024) {
-			fragment_cap = 256 * 1024; // AAC slices still fit
 		}
 	}
 	if (ok) {
 		int tier_cap = 0, tier_floor = 0;
 		amphls_alac_tier(&tier_cap, &tier_floor);
-		amphls_codec_t preferred = amphls_preferred_codec();
-		// Lossless and Dolby Atmos live in the sibling _default master.
-		// Probe it when the dispatch master does not carry the preferred
-		// rendition, then pick again from the full master (falling back to
-		// the selected quality if the preferred one is still absent).
-		if (preferred == AMPHLS_CODEC_ALAC || preferred == AMPHLS_CODEC_EC3) {
-			char probe[640];
-			int probe_cap = preferred == AMPHLS_CODEC_ALAC ? tier_cap : 0;
-			int probe_floor = preferred == AMPHLS_CODEC_ALAC ? tier_floor : 0;
-			if (!amphls_pick_variant((const char *)body, master_url, preferred, probe,
-									 sizeof(probe), fragment_cap, probe_cap,
-									 probe_floor)) {
-				char alt[640];
-				if (default_master_url(master_url, alt, sizeof(alt))) {
-					uint8_t *alt_body = NULL;
-					size_t alt_len = 0;
-					char alt_err[192] = "";
-					if (fetch_url(alt, NULL, AMPKEEP_SEG_MAX, &alt_body, &alt_len, alt_err,
-								  sizeof(alt_err)) &&
-						alt_body) {
-						free(body);
-						body = alt_body;
-						body_len = alt_len;
-						snprintf(master_url, sizeof(master_url), "%s", alt);
-					} else {
-						free(alt_body);
-					}
-				}
-			}
-		}
+		// ampapi_playback now hands back the enhancedHls master, which
+		// already carries the complete AAC/ALAC/E-AC-3 ladder. Pick the
+		// selected rendition directly from it.
 		if (!amphls_pick_preferred((const char *)body, master_url, variant_url,
 								   sizeof(variant_url), fragment_cap, tier_cap,
 								   tier_floor)) {
@@ -1067,25 +989,36 @@ static void *keep_worker(void *arg) {
 			snprintf(error, sizeof(error), "amp_fetch_http_%d", fstatus);
 			break;
 		}
-		if (carry_len + body_len > carry_cap) {
-			size_t want = carry_cap ? carry_cap : 256 * 1024;
-			while (want < carry_len + body_len) {
-				want *= 2;
+		if (carry_len == 0) {
+			// Nothing left over: adopt the fetched segment buffer as the
+			// carry rather than copying it, halving the peak memory for a
+			// hi-res slice.
+			free(carry);
+			carry = body;
+			carry_cap = body_len;
+			carry_len = body_len;
+			body = NULL;
+		} else {
+			if (carry_len + body_len > carry_cap) {
+				size_t want = carry_cap ? carry_cap : 256 * 1024;
+				while (want < carry_len + body_len) {
+					want *= 2;
+				}
+				uint8_t *grown = realloc(carry, want);
+				if (!grown) {
+					free(body);
+					snprintf(error, sizeof(error), "amp_out_of_memory");
+					ok = false;
+					break;
+				}
+				carry = grown;
+				carry_cap = want;
 			}
-			uint8_t *grown = realloc(carry, want);
-			if (!grown) {
-				free(body);
-				snprintf(error, sizeof(error), "amp_out_of_memory");
-				ok = false;
-				break;
-			}
-			carry = grown;
-			carry_cap = want;
+			memcpy(carry + carry_len, body, body_len);
+			carry_len += body_len;
+			free(body);
+			body = NULL;
 		}
-		memcpy(carry + carry_len, body, body_len);
-		carry_len += body_len;
-		free(body);
-		body = NULL;
 
 		// process every complete moof+mdat pair in the carry
 		size_t scan = 0;
@@ -1425,7 +1358,6 @@ typedef struct {
 
 static ampkeep_album_t g_album;
 static pthread_t g_album_thread;
-static bool g_album_running;
 
 bool ampkeep_album(const ampapi_song_t *songs, int count) {
 	if (!songs || count <= 0) {
@@ -1479,7 +1411,6 @@ static void *album_worker(void *arg) {
 		} else {
 			failed++;
 		}
-		gui_notify_popup(failed ? "amp_keep_failed" : "amp_keep_done");
 	}
 	gui_notify_popup(failed ? "amp_album_done_failed" : "amp_album_done");
 	fprintf(stderr, "ampkeep: album batch finished (%d ok, %d failed)\n", done, failed);

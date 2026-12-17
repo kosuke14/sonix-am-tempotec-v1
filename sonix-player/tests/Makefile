@@ -864,6 +864,7 @@ $(BUILD)/test_tags: $(TAGS_SRC) $(TAGS_DECODE_SRC) \
 # APEv2 embedded covers, 1000-row JPEG player_covers cache and id_worker.
 COVERS_SRC = test_covers.c \
              $(ROOT)/src/system/tagmanager/tagwrite.c \
+             $(ROOT)/src/system/core/config.c $(ROOT)/src/system/core/lang.c \
              $(ROOT)/src/system/library/albumart.c \
              $(ROOT)/src/system/library/oggtags.c \
              $(ROOT)/src/system/library/cue.c \

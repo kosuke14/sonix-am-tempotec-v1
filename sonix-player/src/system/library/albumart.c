@@ -19,6 +19,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+// Apple Music streams are resolved through ampstream when it is linked in.
+// Weak references keep standalone album-art host tests linkable without the
+// streaming stack.
+__attribute__((weak)) bool ampstream_owns(const char *path);
+__attribute__((weak)) bool ampstream_ensure_cover(const char *path, char *out, size_t out_size);
+
 // APIC / FLAC PICTURE picture type for "front cover". When a file carries
 // several pictures (front, back, artist, ...) this is the one to keep.
 #define PIC_TYPE_FRONT_COVER 3
@@ -1170,6 +1176,19 @@ bool albumart_load_candidate(const char *filepath, int index, albumart_t *out) {
 
 	if (index < 0 || index >= ALBUMART_CANDIDATES)
 		return false;
+
+	// Apple Music streams carry an artwork URL template rather than a local
+	// file. Fetch/cache it once under .local/applemusic-cache, then read the
+	// picture like any other image file. The cover loader runs this on its
+	// worker thread, so the network wait never touches the UI.
+	if (ampstream_owns && ampstream_owns(filepath)) {
+		if (index != 0 || !ampstream_ensure_cover) {
+			return false;
+		}
+		char cover_path[800];
+		return ampstream_ensure_cover(filepath, cover_path, sizeof(cover_path)) &&
+			   read_whole_file(cover_path, out);
+	}
 
 	// A track of a CUE sheet has no artwork of its own: the picture belongs to
 	// the file the sheet cuts up, or sits in the folder beside it.

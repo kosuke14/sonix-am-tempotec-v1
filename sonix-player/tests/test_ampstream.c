@@ -589,7 +589,37 @@ int main(void) {
 	assert(strcmp(g_key_calls_log[0].adam, "4401234567") == 0);
 	assert(strcmp(g_key_calls_log[1].adam, "4401234567") == 0);
 
+	// ---- a second track in the same queue, with prefetch ----
 	ampstream_release(bridge);
+	load_page();
+	assert(ampstream_prepare(g_paths[0], sizeof(g_paths[0])));
+	streambridge_t *b0 = ampstream_acquire(g_paths[0], &duration, &bitrate);
+	assert(b0 && streambridge_prime(b0));
+	uint8_t part[4096];
+	assert(streambridge_read(b0, part, sizeof(part)) > 0);
+	ampstream_prefetch(g_paths[1]);
+	assert(ampstream_prepare(g_paths[1], sizeof(g_paths[1])));
+	ampstream_release(b0);
+	streambridge_t *b1 = ampstream_acquire(g_paths[1], &duration, &bitrate);
+	assert(b1);
+	assert(streambridge_prime(b1));
+	ampstream_release(b1);
+	fprintf(stderr, "sequential second track ok\n");
+
+	// The other transition order: the old lease closes before the next
+	// prepare runs (the natural-end path). The prefetched slot must still be
+	// adopted instead of leaving the player waiting on a dead slot.
+	load_page();
+	assert(ampstream_prepare(g_paths[0], sizeof(g_paths[0])));
+	streambridge_t *s0 = ampstream_acquire(g_paths[0], &duration, &bitrate);
+	assert(s0 && streambridge_prime(s0));
+	ampstream_prefetch(g_paths[1]);
+	ampstream_release(s0);
+	assert(ampstream_prepare(g_paths[1], sizeof(g_paths[1])));
+	streambridge_t *s1 = ampstream_acquire(g_paths[1], &duration, &bitrate);
+	assert(s1);
+	assert(streambridge_prime(s1));
+	ampstream_release(s1);
 
 	// ---- the queue: a second page invalidates the old names ----
 	load_page(); // a new generation

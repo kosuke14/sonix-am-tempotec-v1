@@ -20,6 +20,9 @@
 #include <string.h>
 #include <sys/stat.h>
 
+// Weak so metadata-only host tests need not link the streaming stack.
+__attribute__((weak)) bool ampstream_metadata(const char *path, song_metadata_t *out);
+
 // Standard ID3v1 genre list, used to resolve numeric genre references from
 // both ID3v1 tags and ID3v2 TCON frames written in the old "(N)" style. Past
 // "Hard Rock" are Winamp's additions, which every tagger since has written.
@@ -2486,6 +2489,9 @@ static void clean_fields(song_metadata_t *out) {
 
 void metadata_read(const char *filepath, song_metadata_t *out) {
 	if (subsonicstream_metadata(filepath, out)) {
+		return;
+	}
+	if (ampstream_metadata && ampstream_metadata(filepath, out)) {
 		return;
 	}
 	memset(out, 0, sizeof(*out));

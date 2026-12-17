@@ -962,7 +962,8 @@ static void details_fill(const char *file, const song_metadata_t *tags, int bits
 	// duration, which is how dense the file is. Lossy files already carry it in
 	// the row above, and for a streamed track the cache file may be half
 	// downloaded, making the number meaningless.
-	if (!lossy && !qobuzcache_owns(file) && !tidalcache_owns(file) && !jellyfincache_owns(file) && duration_secs > 0.5) {
+	if (!lossy && !qobuzcache_owns(file) && !tidalcache_owns(file) && !jellyfincache_owns(file) &&
+		!ampstream_owns(file) && duration_secs > 0.5) {
 		struct stat st_kbps;
 		if (stat(file, &st_kbps) == 0 && st_kbps.st_size > 0) {
 			int avg = (int)((double)st_kbps.st_size * 8.0 / duration_secs / 1000.0 + 0.5);
@@ -1002,7 +1003,8 @@ static void details_fill(const char *file, const song_metadata_t *tags, int bits
 	// which may still be downloading -- a number that grows on screen by itself
 	// and describes the download, not the track.
 	struct stat st;
-	if (!qobuzcache_owns(file) && !tidalcache_owns(file) && !jellyfincache_owns(file) && stat(file, &st) == 0) {
+	if (!qobuzcache_owns(file) && !tidalcache_owns(file) && !jellyfincache_owns(file) &&
+		!ampstream_owns(file) && stat(file, &st) == 0) {
 		snprintf(buffer, sizeof(buffer), "%.1f MB", st.st_size / (1024.0 * 1024.0));
 		details_add_row("trackmenu_size", buffer);
 	}
@@ -1010,7 +1012,9 @@ static void details_fill(const char *file, const song_metadata_t *tags, int bits
 	// The path, except for a streamed track: that lives in a cache directory
 	// nobody chose, under a numeric name, and showing it implies a file of the
 	// user's own that does not exist. The source service is shown instead.
-	if (qobuzcache_owns(file)) {
+	if (ampstream_owns(file)) {
+		details_add_row("trackmenu_source", "applemusic");
+	} else if (qobuzcache_owns(file)) {
 		details_add_row("trackmenu_source", "qobuz");
 	} else if (tidalcache_owns(file)) {
 		details_add_row("trackmenu_source", "tidal");
@@ -1020,8 +1024,9 @@ static void details_fill(const char *file, const song_metadata_t *tags, int bits
 		details_add_row("trackmenu_file", file);
 	}
 
-	// A local music file can be the seed of a Smart Mix; episodes cannot.
-	if (file[0] && !podcastcache_is_episode(file)) {
+	// A local music file can be the seed of a Smart Mix; episodes and
+	// Apple Music streams cannot.
+	if (file[0] && !podcastcache_is_episode(file) && !ampstream_owns(file)) {
 		lv_obj_t *row = lv_btn_create(details_card);
 		lv_obj_set_size(row, lv_pct(100), LV_SIZE_CONTENT);
 		lv_obj_set_style_bg_opa(row, 0, 0);
@@ -1107,7 +1112,8 @@ static void details_rebuild(void) {
 	// average, but only for a local file -- a streamed one may still be half
 	// downloaded and the number would climb by itself.
 	if (lossy && kbps <= 0 && !qobuzcache_owns(state.current_file) && !tidalcache_owns(state.current_file) &&
-		!jellyfincache_owns(state.current_file) && state.progress_total_secs > 0.5) {
+		!jellyfincache_owns(state.current_file) && !ampstream_owns(state.current_file) &&
+		state.progress_total_secs > 0.5) {
 		struct stat st_lossy;
 		if (stat(state.current_file, &st_lossy) == 0 && st_lossy.st_size > 0) {
 			kbps = (int)((double)st_lossy.st_size * 8.0 / state.progress_total_secs / 1000.0 + 0.5);
@@ -1547,6 +1553,52 @@ static void amp_keep_cb(void *user) {
 	}
 }
 
+static bool amp_current_song(ampapi_song_t *song) {
+	device_state_t state;
+	device_state_get(&state);
+	return state.current_file[0] && ampstream_owns(state.current_file) &&
+		   ampstream_song_for(state.current_file, song);
+}
+
+static void amp_add_library_cb(void *user) {
+	(void)user;
+	ampapi_song_t song;
+	if (!amp_current_song(&song)) {
+		gui_notify_popup("amp_invalid_id");
+		return;
+	}
+	if (!amppage_add_song_to_library(&song)) {
+		gui_notify_popup("amp_add_failed");
+	}
+}
+
+static void amp_credits_cb(void *user) {
+	(void)user;
+	ampapi_song_t song;
+	if (!amp_current_song(&song)) {
+		gui_notify_popup("amp_invalid_id");
+		return;
+	}
+	if (!amppage_fetch_credits(&song)) {
+		gui_notify_popup("amp_credits_failed");
+	}
+}
+
+static void amp_show_artist_cb(void *user) {
+	(void)user;
+	ampapi_song_t song;
+	device_state_t state;
+	device_state_get(&state);
+	if (!amp_current_song(&song) || !song.artist[0]) {
+		gui_notify_popup("trackmenu_no_artist");
+		return;
+	}
+	player_sheet_close(false);
+	if (!amppage_open_artist(song.artist)) {
+		gui_notify_popup("amp_album_failed");
+	}
+}
+
 static void open_settings_cb(void *user) {
 	(void)user;
 	player_sheet_close(false);
@@ -1752,9 +1804,11 @@ void trackmenu_open(lv_obj_t *anchor) {
 		{"trackmenu_back", trackmenu_back_cb, NULL},
 		{"trackmenu_queue", open_queue_cb, NULL},
 		{"ab_loop", trackmenu_ab_loop_open, NULL},
-		{"smartmix_start", start_genius_cb, NULL},
+		{"amp_add_to_library", amp_add_library_cb, NULL},
 		{"show_album", open_album_cb, NULL},
+		{"show_artist", amp_show_artist_cb, NULL},
 		{"trackmenu_keep_on_card", amp_keep_cb, NULL},
+		{"amp_credits", amp_credits_cb, NULL},
 		{"details", open_details_cb, NULL},
 		{"settings", open_settings_cb, NULL},
 	};

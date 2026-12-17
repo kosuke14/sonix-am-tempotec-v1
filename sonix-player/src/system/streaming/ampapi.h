@@ -80,6 +80,18 @@ int ampapi_library_kind(const char *dev_token, const char *music_user_token,
 						const char *kind, ampapi_song_t *out, int max, char *error,
 						size_t error_size);
 
+// Paginated variants: `offset` is a zero-based row offset; `has_more` is set
+// from Apple's `next` cursor when the server supplied one. The plain entry
+// points above are page zero with no cursor.
+int ampapi_search_kind_page(const char *dev_token, const char *music_user_token,
+							const char *storefront, const char *kind, const char *term,
+							int offset, int max, bool *has_more, ampapi_song_t *out,
+							char *error, size_t error_size);
+
+int ampapi_library_kind_page(const char *dev_token, const char *music_user_token,
+							 const char *kind, int offset, int max, bool *has_more,
+							 ampapi_song_t *out, char *error, size_t error_size);
+
 // The playback dispatch: one POST to the web playback API with the two
 // tokens the session mints. The answer carries the master playlist URL the
 // player walks and the key server the FairPlay client posts its SPC to.
@@ -98,6 +110,37 @@ int ampapi_collection(const char *dev_token, const char *music_user_token,
 					  const char *storefront, bool library, ampapi_collection_t what,
 					  const char *id, ampapi_song_t *out, int max, char *error,
 					  size_t error_size);
+
+int ampapi_collection_page(const char *dev_token, const char *music_user_token,
+						   const char *storefront, bool library, ampapi_collection_t what,
+						   const char *id, int offset, int max, bool *has_more,
+						   ampapi_song_t *out, char *error, size_t error_size);
+
+// Library mutations, matching the Android app's AMP requests:
+//   add:    POST   /v1/me/library?ids[{kind}]={catalog_id}&representation=ids
+//   remove: DELETE /v1/me/library/{kind}/{library_id}
+//   fav:    POST/DELETE /v1/me/favorites?ids[{type}]={id}
+//   rating: PUT/DELETE /v1/me/ratings/{songs|library-songs}/{id}
+// Return 0 on success, -1 on transport/argument failure and -2 on an HTTP
+// error (with `error` carrying the status or failure tag).
+int ampapi_library_add(const char *dev_token, const char *music_user_token,
+					   const char *kind, const char *id, char *error, size_t error_size);
+int ampapi_library_remove(const char *dev_token, const char *music_user_token,
+						  const char *kind, const char *library_id, char *error,
+						  size_t error_size);
+int ampapi_favorite_set(const char *dev_token, const char *music_user_token,
+						const char *kind, const char *id, bool on, char *error,
+						size_t error_size);
+int ampapi_rating_set(const char *dev_token, const char *music_user_token,
+					  const char *song_id, int value, bool add_to_library, char *error,
+					  size_t error_size);
+
+// "Show credits": catalog metadata for one song, including composer and
+// release/album information when Apple supplies it. `out` is the same song
+// shape; `composer` receives composerName/composers when present.
+int ampapi_song_credits(const char *dev_token, const char *music_user_token,
+						const char *storefront, const char *song_id, ampapi_song_t *out,
+						char *composer, size_t composer_size, char *error, size_t error_size);
 
 // One card in a Home / New / Radio shelf. A shelf is one horizontal row on
 // the Android Apple Music app's Home, New and Radio tabs; every endpoint below

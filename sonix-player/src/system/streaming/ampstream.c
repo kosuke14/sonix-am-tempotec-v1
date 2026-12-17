@@ -13,6 +13,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <errno.h>
+
+// Provided by the device layer in the full firmware; weak so small host suites
+// that compile ampstream.c without system.c still link.
+__attribute__((weak)) const char *storage_sd_root(void);
 
 // The producer half of Apple Music playback. One run_source() behind each
 // bridge owns the whole pipeline: the playback dispatch through the native
@@ -157,21 +164,6 @@ static size_t write_frame_header(unsigned char *h, const ampfp4_init_t *init, si
 	}
 	adts_header(h, (int)(7 + payload_len), init);
 	return 7;
-}
-
-// The dispatch points at P<adam>_lossy.m3u8, whose variant list has no ALAC
-// rendition; the same directory's P<adam>_default.m3u8 does. Rewrites only
-// the basename, leaving scheme, host and directory untouched.
-static bool default_master_url(const char *master, char *out, size_t size) {
-	const char *slash = strrchr(master, '/');
-	const char *base = slash ? slash + 1 : master;
-	const char *under = strchr(base, '_');
-	if (!under || base[0] != 'P') {
-		return false;
-	}
-	size_t stem = (size_t)(under - master); // everything before the underscore
-	int n = snprintf(out, size, "%.*s_default.m3u8", (int)stem, master);
-	return n > 0 && (size_t)n < size;
 }
 
 // ---------------------------------------------------------------------------
@@ -618,31 +610,12 @@ static bool amp_source_open(streambridge_source_t *src, char *error, size_t erro
 	if (!fetch_text(src, master_url, st->text, AMP_TEXT_SIZE, &len, error, error_size)) {
 		return false;
 	}
-	// Lossless on this service lives only in the _default master. When the
-	// dispatch's master has no variant of the chosen kind -- the lossless
-	// tier, or the Atmos rendition -- try the sibling before settling for
-	// the lossy fallback. An Atmos track is in the dispatch master itself,
-	// so the probe only fetches _default when there is nothing to pick.
+	// The playback dispatch now hands back the catalog enhancedHls master
+	// directly: it carries every rendition (AAC through ALAC and Atmos), so
+	// the variant pick below works on that one master without any URL
+	// rewriting.
 	int tier_cap = 0, tier_floor = 0;
 	amphls_alac_tier(&tier_cap, &tier_floor);
-	amphls_codec_t preferred = amphls_preferred_codec();
-	if (preferred == AMPHLS_CODEC_ALAC || preferred == AMPHLS_CODEC_EC3) {
-		char probe[640];
-		int probe_cap = preferred == AMPHLS_CODEC_ALAC ? tier_cap : 0;
-		int probe_floor = preferred == AMPHLS_CODEC_ALAC ? tier_floor : 0;
-		if (!amphls_pick_variant((const char *)st->text, master_url, preferred, probe,
-								 sizeof(probe), pick_budget(), probe_cap, probe_floor)) {
-			char alt[640];
-			if (default_master_url(master_url, alt, sizeof(alt))) {
-				if (fetch_text(src, alt, st->text, AMP_TEXT_SIZE, &len, error, error_size)) {
-					snprintf(master_url, sizeof(master_url), "%s", alt);
-				} else if (!fetch_text(src, master_url, st->text, AMP_TEXT_SIZE, &len, error,
-									   error_size)) {
-					return false; // neither master is reachable
-				}
-			}
-		}
-	}
 	char variant_url[640];
 	if (!amphls_pick_preferred((const char *)st->text, master_url, variant_url,
 							   sizeof(variant_url), pick_budget(), tier_cap, tier_floor)) {
@@ -1040,6 +1013,23 @@ streambridge_t *ampstream_acquire(const char *path, int *duration, int *bitrate)
 	pthread_mutex_lock(&lock);
 	int index = index_of(path);
 	int slot = wanted_slot;
+	// Defensive: if prepare was superseded or the wanted slot was released
+	// between prepare and open, adopt a matching ready slot instead of
+	// failing the track (which on a single-core device looks like a freeze).
+	if (index >= 0 && (slot < 0 || slots[slot].leased || strcmp(slots[slot].path, path) != 0)) {
+		for (int i = 0; i < 2; i++) {
+			if (!slots[i].leased && strcmp(slots[i].path, path) == 0) {
+				streambridge_state_t state;
+				streambridge_state(slots[i].bridge, &state);
+				if (!state.canceled && !state.failed) {
+					streambridge_promote(slots[i].bridge);
+					wanted_slot = i;
+					slot = i;
+					break;
+				}
+			}
+		}
+	}
 	streambridge_t *bridge = NULL;
 	if (index >= 0 && slot >= 0 && !slots[slot].leased && strcmp(slots[slot].path, path) == 0) {
 		slots[slot].leased = true;
@@ -1092,8 +1082,11 @@ void ampstream_release(streambridge_t *bridge) {
 			streambridge_cancel(bridge);
 			slots[i].leased = false;
 			slots[i].path[0] = '\0';
-			// Do not clear wanted_slot here: EOF posts an advance which can
-			// already have promoted the other slot before this lease closes.
+			// If this was still the wanted slot nothing promoted another one;
+			// clear it so the next prefetch/prepare never skips a free slot.
+			if (wanted_slot == i) {
+				wanted_slot = -1;
+			}
 			break;
 		}
 	}
@@ -1102,12 +1095,17 @@ void ampstream_release(streambridge_t *bridge) {
 
 // The queued song a path names, for the track menu's download action.
 bool ampstream_song_for(const char *path, ampapi_song_t *out) {
-	int index = index_of(path);
-	if (index < 0 || !queue) {
+	if (!out || !ampstream_owns(path)) {
 		return false;
 	}
-	*out = queue[index];
-	return true;
+	pthread_mutex_lock(&lock);
+	int index = index_of(path);
+	bool ok = index >= 0 && queue != NULL;
+	if (ok) {
+		*out = queue[index];
+	}
+	pthread_mutex_unlock(&lock);
+	return ok;
 }
 
 bool ampstream_metadata(const char *path, song_metadata_t *out) {
@@ -1125,6 +1123,115 @@ bool ampstream_metadata(const char *path, song_metadata_t *out) {
 		out->has_tags = true;
 	}
 	pthread_mutex_unlock(&lock);
+	return true;
+}
+
+static bool amp_dir_ensure(const char *path) {
+	char dir[800];
+	snprintf(dir, sizeof(dir), "%s", path);
+	char *slash = strrchr(dir, '/');
+	if (!slash || slash == dir) {
+		return false;
+	}
+	*slash = '\0';
+	for (char *p = dir + 1; *p; p++) {
+		if (*p != '/') {
+			continue;
+		}
+		*p = '\0';
+		if (mkdir(dir, 0755) != 0 && errno != EEXIST) {
+			return false;
+		}
+		*p = '/';
+	}
+	return mkdir(dir, 0755) == 0 || errno == EEXIST;
+}
+
+bool ampstream_ensure_cover(const char *path, char *out, size_t out_size) {
+	if (!out || out_size == 0) {
+		return false;
+	}
+	out[0] = '\0';
+	ampapi_song_t song;
+	if (!ampstream_song_for(path, &song) || !song.artwork[0]) {
+		return false;
+	}
+	if (!storage_sd_root) {
+		return false;
+	}
+	const char *root = storage_sd_root();
+	if (!root || !root[0]) {
+		return false;
+	}
+	char id[160] = "";
+	const char *src = song.play_id[0] ? song.play_id : song.id;
+	for (size_t i = 0; src[i] && i + 1 < sizeof(id); i++) {
+		char c = src[i];
+		if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			c == '-' || c == '_' || c == '.') {
+			id[i] = c;
+		} else {
+			id[i] = '_';
+		}
+		id[i + 1] = '\0';
+	}
+	if (!id[0]) {
+		return false;
+	}
+	char file[768];
+	snprintf(file, sizeof(file), "%s/.local/applemusic-cache/%.120s-600.jpg", root, id);
+	struct stat st;
+	if (stat(file, &st) == 0 && st.st_size > 0) {
+		snprintf(out, out_size, "%s", file);
+		return true;
+	}
+	// Expand the catalog's {w}x{h} artwork template without pulling in the
+	// API module, so cover-only host suites keep linking against ampstream.
+	char url[640];
+	size_t uw = 0;
+	for (const char *p = song.artwork; *p && uw + 8 < sizeof(url); p++) {
+		if ((p[0] == '{' && p[1] == 'w' && p[2] == '}') ||
+			(p[0] == '{' && p[1] == 'h' && p[2] == '}')) {
+			uw += (size_t)snprintf(url + uw, sizeof(url) - uw, "%d", 600);
+			p += 2;
+		} else {
+			url[uw++] = *p;
+		}
+	}
+	url[uw] = '\0';
+	char *body = NULL;
+	size_t len = 0;
+	if (!http_get(url, &body, &len, 4 * 1024 * 1024, 20) || !body || len < 16) {
+		free(body);
+		return false;
+	}
+	// Only keep what the image decoders can open (JPEG, PNG, GIF).
+	bool image = (body[0] == (char)0xff && body[1] == (char)0xd8 && body[2] == (char)0xff) ||
+				 (body[0] == (char)0x89 && body[1] == 'P' && body[2] == 'N' && body[3] == 'G') ||
+				 (body[0] == 'G' && body[1] == 'I' && body[2] == 'F');
+	if (!image || !amp_dir_ensure(file)) {
+		free(body);
+		return false;
+	}
+	char tmp[840];
+	snprintf(tmp, sizeof(tmp), "%.740s.part", file);
+	FILE *f = fopen(tmp, "wb");
+	bool ok = false;
+	if (f) {
+		ok = fwrite(body, 1, len, f) == len && fflush(f) == 0 && fsync(fileno(f)) == 0;
+		if (fclose(f) != 0) {
+			ok = false;
+		}
+		if (ok && rename(tmp, file) != 0) {
+			ok = false;
+		}
+	}
+	free(body);
+	if (!ok) {
+		unlink(tmp);
+		return false;
+	}
+	snprintf(out, out_size, "%s", file);
 	return true;
 }
 

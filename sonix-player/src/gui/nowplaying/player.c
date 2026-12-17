@@ -68,6 +68,7 @@
 #include "src/system/streaming/qobuzcache.h"
 #include "src/system/streaming/subsonicstream.h"
 #include "src/system/streaming/ampstream.h"
+#include "src/system/streaming/ampnative.h"
 #include "src/system/streaming/qobuzsync.h"
 #include "src/gui/streaming/jellyfin_icon.h"
 #include "src/gui/streaming/jellyfinpage.h"
@@ -5933,6 +5934,105 @@ static void update_qobuz_badge(void) {
 	}
 }
 
+static void update_fav_button(void);
+
+// Apple Music favourites live on the account and count as library membership.
+// The heart is optimistic while the rating/library request runs on a worker.
+static char amp_fav_path[512];
+static bool amp_fav_state;
+
+static bool amp_fav_is_set(const char *path) {
+	return path && path[0] && strcmp(amp_fav_path, path) == 0 && amp_fav_state;
+}
+
+typedef struct {
+	char path[512];
+	char song_id[128];
+	char error[192];
+	bool want;
+	bool ok;
+} amp_fav_job_t;
+
+static void amp_fav_done_async(void *user) {
+	amp_fav_job_t *job = user;
+	if (!job) {
+		return;
+	}
+	if (!job->ok) {
+		if (strcmp(amp_fav_path, job->path) == 0) {
+			amp_fav_state = !job->want;
+		}
+		gui_notify_popup(job->error[0] ? job->error : "amp_add_failed");
+	}
+	update_fav_button();
+	free(job);
+}
+
+static void *amp_fav_worker(void *arg) {
+	amp_fav_job_t *job = arg;
+	thread_be_low_priority("Apple Music favorite");
+	ampnative_me_t me;
+	memset(&me, 0, sizeof(me));
+	if (!ampnative_me(&me, job->error, sizeof(job->error)) || !me.authenticated) {
+		if (!job->error[0] || strcmp(job->error, "ampnative_no_session") == 0) {
+			snprintf(job->error, sizeof(job->error), "amp_not_authenticated");
+		}
+		job->ok = false;
+	} else {
+		job->ok = ampapi_rating_set(me.dev_token, me.music_user_token, job->song_id,
+									job->want ? 1 : 0, job->want, job->error,
+									sizeof(job->error)) == 0;
+		if (!job->ok && !job->error[0]) {
+			snprintf(job->error, sizeof(job->error), "amp_add_failed");
+		}
+	}
+	memset(&me, 0, sizeof(me));
+	if (!gui_post(amp_fav_done_async, job)) {
+		free(job);
+	}
+	return NULL;
+}
+
+static void amp_favorite_toggle(const char *path, const ampapi_song_t *song) {
+	if (!path || !path[0] || !song) {
+		return;
+	}
+	const char *id = (song->id[0] == 'i' && song->id[1] == '.')
+						 ? song->id
+						 : (song->play_id[0] ? song->play_id : song->id);
+	if (!id[0]) {
+		return;
+	}
+	bool want = !amp_fav_is_set(path);
+	snprintf(amp_fav_path, sizeof(amp_fav_path), "%s", path);
+	amp_fav_state = want;
+	amp_fav_job_t *job = calloc(1, sizeof(*job));
+	if (!job) {
+		amp_fav_state = !want;
+		gui_notify_popup("amp_out_of_memory");
+		return;
+	}
+	snprintf(job->path, sizeof(job->path), "%s", path);
+	snprintf(job->song_id, sizeof(job->song_id), "%s", id);
+	job->want = want;
+	pthread_t thread;
+	pthread_attr_t attr;
+	bool started = false;
+	if (pthread_attr_init(&attr) == 0) {
+		if (pthread_attr_setstacksize(&attr, 256 * 1024) == 0 &&
+			pthread_create(&thread, &attr, amp_fav_worker, job) == 0) {
+			pthread_detach(thread);
+			started = true;
+		}
+		pthread_attr_destroy(&attr);
+	}
+	if (!started) {
+		amp_fav_state = !want;
+		free(job);
+		gui_notify_popup("amp_out_of_memory");
+	}
+}
+
 // Repaints the favourite marker: filled when the loaded track is a favourite,
 // outlined otherwise, in the theme-specific colour (a heart in Immersive and
 // Poster).
@@ -5980,7 +6080,11 @@ static void update_fav_button(void) {
 			// database while the drawing looked up a different one.
 			device_state_t state;
 			device_state_get(&state);
-			starred = state.current_file[0] && library_fav_contains(state.current_file);
+			if (ampstream_owns(state.current_file)) {
+				starred = amp_fav_is_set(state.current_file);
+			} else {
+				starred = state.current_file[0] && library_fav_contains(state.current_file);
+			}
 		}
 	}
 
@@ -6148,6 +6252,15 @@ static void fav_btn_event_cb(lv_event_t *e) {
 	if (jellyfincache_item_id_of(state.current_file, jf_id, sizeof(jf_id))) {
 		jellyfinpage_toggle_favorite_async(jf_id, jellyfin_fav_done, NULL);
 		update_fav_button();
+		return;
+	}
+
+	if (ampstream_owns(state.current_file)) {
+		ampapi_song_t amp_song;
+		if (ampstream_song_for(state.current_file, &amp_song)) {
+			amp_favorite_toggle(state.current_file, &amp_song);
+			update_fav_button();
+		}
 		return;
 	}
 

@@ -38,6 +38,7 @@ bool ampkeep_album(const ampapi_song_t *songs, int count);
 
 // card is also what playback reads from.
 bool ampkeep_busy(void);
+bool ampkeep_album_busy(void);
 
 // Copies the latest start or completion failure into `out`; false means the
 // last keep succeeded or there is no saved failure.

@@ -67,6 +67,11 @@ size_t ampstream_pick_budget(void);
 // Display metadata for the queue entry the path names.
 bool ampstream_metadata(const char *path, song_metadata_t *out);
 
+// Downloads (on first use) and returns the local cover image of the queued
+// track the path names, cached under .local/applemusic-cache. Blocks on the
+// network, so call it from the cover loader thread, never the GUI thread.
+bool ampstream_ensure_cover(const char *path, char *out, size_t out_size);
+
 // The Apple Music lyrics of the queued song the path names, as the TTML
 // document the catalog serves. `*ttml` is malloc'd and owned by the caller.
 bool ampstream_lyrics_ttml(const char *path, char **ttml, char *error, size_t error_size);

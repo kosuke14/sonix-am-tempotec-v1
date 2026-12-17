@@ -23,6 +23,7 @@
 #include "src/gui/shell/gui.h"
 #include "src/gui/shell/icons.h"
 #include "src/gui/shell/keyboard.h"
+#include "src/gui/shell/popover.h"
 #include "src/gui/shell/settingsrow.h"
 #include "src/gui/shell/theme.h"
 #include "src/gui/streaming/amppage.h"
@@ -257,6 +258,78 @@ int ampapi_library_kind(const char *dev_token, const char *music_user_token, con
 	}
 	return -1;
 }
+int ampapi_search_kind_page(const char *dev_token, const char *music_user_token,
+							const char *storefront, const char *kind, const char *term,
+							int offset, int max, bool *has_more, ampapi_song_t *out,
+							char *error, size_t error_size) {
+	(void)offset;
+	if (has_more) { *has_more = false; }
+	return ampapi_search_kind(dev_token, music_user_token, storefront, kind, term, out, max,
+							  error, error_size);
+}
+int ampapi_library_kind_page(const char *dev_token, const char *music_user_token,
+							 const char *kind, int offset, int max, bool *has_more,
+							 ampapi_song_t *out, char *error, size_t error_size) {
+	(void)offset;
+	if (has_more) { *has_more = false; }
+	return ampapi_library_kind(dev_token, music_user_token, kind, out, max, error, error_size);
+}
+int ampapi_collection_page(const char *dev_token, const char *music_user_token,
+						   const char *storefront, bool library, ampapi_collection_t what,
+						   const char *collection_id, int offset, int max, bool *has_more,
+						   ampapi_song_t *out, char *error, size_t error_size) {
+	(void)offset;
+	if (has_more) { *has_more = false; }
+	return ampapi_collection(dev_token, music_user_token, storefront, library, what,
+							 collection_id, out, max, error, error_size);
+}
+int ampapi_song_credits(const char *dev_token, const char *music_user_token,
+						const char *storefront, const char *song_id, ampapi_song_t *out,
+						char *composer, size_t composer_size, char *error, size_t error_size) {
+	(void)dev_token; (void)music_user_token; (void)storefront; (void)song_id;
+	if (out) { memset(out, 0, sizeof(*out)); }
+	if (composer && composer_size) { composer[0] = '\0'; }
+	if (error && error_size) { snprintf(error, error_size, "%s", "amp_ui_test"); }
+	return -1;
+}
+int ampapi_library_add(const char *dev_token, const char *music_user_token,
+					   const char *kind, const char *id, char *error, size_t error_size) {
+	(void)dev_token; (void)music_user_token; (void)kind; (void)id;
+	if (error && error_size) { error[0] = '\0'; }
+	return 0;
+}
+int ampapi_favorite_set(const char *dev_token, const char *music_user_token,
+						const char *kind, const char *id, bool on, char *error,
+						size_t error_size) {
+	(void)dev_token; (void)music_user_token; (void)kind; (void)id; (void)on;
+	if (error && error_size) { error[0] = '\0'; }
+	return 0;
+}
+int ampapi_rating_set(const char *dev_token, const char *music_user_token,
+					  const char *song_id, int value, bool add_to_library, char *error,
+					  size_t error_size) {
+	(void)dev_token; (void)music_user_token; (void)song_id; (void)value;
+	(void)add_to_library;
+	if (error && error_size) { error[0] = '\0'; }
+	return 0;
+}
+void ampkeep_cleanup_stub(void);
+bool ampkeep_keep(const ampapi_song_t *song, bool notify_result) {
+	(void)song; (void)notify_result;
+	return true;
+}
+bool ampkeep_album(const ampapi_song_t *songs, int count) {
+	(void)songs; (void)count;
+	return true;
+}
+bool ampkeep_busy(void) { return false; }
+bool ampkeep_album_busy(void) { return false; }
+bool ampkeep_last_error(char *out, size_t out_size) {
+	if (out && out_size) { out[0] = '\0'; }
+	return false;
+}
+void playlist_set_mode(playback_mode_t mode) { (void)mode; }
+
 int ampapi_album_tracks(const char *dev_token, const char *music_user_token,
 						const char *storefront, const char *album_id, ampapi_song_t *out, int max,
 						char *error, size_t error_size) {
@@ -596,6 +669,20 @@ static void test_signed_in_tabs(void) {
 	assert(album_kind);
 	press(album_kind);
 	assert(wait_for_text("Library Song"));
+	// Each row has its own ellipsis menu; long press enters multi-selection
+	// (the local library gesture) instead of opening that menu.
+	lv_obj_t *lib_row = button_with_label(lv_screen_active(), "Library Song");
+	assert(lib_row);
+	lv_obj_t *row_menu = button_with_icon(lib_row, &icon_ellipsis_vertical);
+	assert(row_menu);
+	press(row_menu);
+	assert(popover_visible());
+	popover_close();
+	lv_obj_send_event(lib_row, LV_EVENT_LONG_PRESSED, NULL);
+	lv_timer_handler();
+	assert(find_label_with_text(lv_screen_active(), "1 selected"));
+	press(lib_row); // toggling the last chosen row leaves selection mode
+	assert(!find_label_with_text(lv_screen_active(), "1 selected"));
 
 	// Search: search field + browse categories; a category opens the keyboard.
 	load_main_again();
@@ -643,6 +730,7 @@ int main(int argc, char **argv) {
 	gui_config_t cfg = {bp_screen_w(), bp_screen_h(), bp_padding(), bp_status_bar_h(), card};
 	lv_display_create(cfg.screen_width, cfg.screen_height);
 	theme_init();
+	popover_init();
 
 	amppage_init(&cfg);
 	lv_timer_handler();
