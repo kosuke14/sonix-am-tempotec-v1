@@ -795,6 +795,10 @@ static char last_error[192];
 
 bool ampstream_owns(const char *path) { return path && strncmp(path, AMP_PATH_PREFIX, 6) == 0; }
 
+static const char *song_play_id(const ampapi_song_t *song) {
+	return song && song->play_id[0] ? song->play_id : (song ? song->id : "");
+}
+
 static int index_of(const char *path) {
 	unsigned generation;
 	int index, end = 0;
@@ -828,7 +832,7 @@ bool ampstream_queue(const ampapi_song_t *tracks, int count, int start, char pat
 		count > AMP_QUEUE_MAX || start < 0 || start >= count) {
 		return false;
 	}
-	if (!tracks[start].id[0]) {
+	if (!song_play_id(&tracks[start])[0]) {
 		if (error && size) {
 			snprintf(error, size, "ampapi_bad_args");
 		}
@@ -843,7 +847,7 @@ bool ampstream_queue(const ampapi_song_t *tracks, int count, int start, char pat
 	}
 	int n = 0, chosen = 0;
 	for (int i = 0; i < count; i++) {
-		if (!tracks[i].id[0]) {
+		if (!song_play_id(&tracks[i])[0]) {
 			continue;
 		}
 		if (i == start) {
@@ -930,7 +934,7 @@ static int choose_slot(const char *path, bool prefetch) {
 	slot_info_ready[free_slot] = false;
 	memset(&slot_info[free_slot], 0, sizeof(slot_info[free_slot]));
 	pthread_mutex_unlock(&info_lock);
-	snprintf(st->adam_id, sizeof(st->adam_id), "%s", queue[index].id);
+	snprintf(st->adam_id, sizeof(st->adam_id), "%.31s", song_play_id(&queue[index]));
 	if (!streambridge_start_source(slots[free_slot].bridge, &amp_source_ops, st, 0, prefetch)) {
 		free(st);
 		snprintf(last_error, sizeof(last_error), "amp_stream_failed");
@@ -1129,7 +1133,7 @@ bool ampstream_lyrics_ttml(const char *path, char **ttml, char *error, size_t er
 		*ttml = NULL;
 	}
 	ampapi_song_t song;
-	if (!path || !ttml || !ampstream_song_for(path, &song) || !song.id[0]) {
+	if (!path || !ttml || !ampstream_song_for(path, &song) || !song_play_id(&song)[0]) {
 		snprintf(error, error_size, "amp_lyrics_no_track");
 		return false;
 	}
@@ -1146,8 +1150,8 @@ bool ampstream_lyrics_ttml(const char *path, char **ttml, char *error, size_t er
 	}
 	// The lyrics endpoint answers in the account's storefront, not the
 	// configured catalog one; ampapi_lyrics resolves it from the tokens.
-	bool ok = ampapi_lyrics(me.dev_token, me.music_user_token, NULL, song.id, ttml, error,
-							error_size) == 0;
+	bool ok = ampapi_lyrics(me.dev_token, me.music_user_token, NULL, song_play_id(&song), ttml,
+							error, error_size) == 0;
 	memset(&me, 0, sizeof(me));
 	return ok;
 }

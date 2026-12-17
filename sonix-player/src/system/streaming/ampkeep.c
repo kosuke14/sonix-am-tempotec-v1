@@ -691,7 +691,8 @@ static void *keep_worker(void *arg) {
 		if (!ampnative_me(&me, error, sizeof(error))) {
 			ok = false;
 		} else {
-			ok = ampapi_playback(me.dev_token, me.music_user_token, song.id, master_url,
+			const char *play_id = song.play_id[0] ? song.play_id : song.id;
+			ok = ampapi_playback(me.dev_token, me.music_user_token, play_id, master_url,
 								 sizeof(master_url), NULL, 0, error, sizeof(error)) == 0 &&
 				 master_url[0];
 			memset(&me, 0, sizeof(me));
@@ -1137,7 +1138,7 @@ static void *keep_worker(void *arg) {
 			// a whole pair in hand: decrypt it, write its payload out
 			ampfp4_fragment_t frag;
 			memset(&frag, 0, sizeof(frag));
-			if (!decrypt_segment(song.id, key_uri, carry + scan,
+			if (!decrypt_segment(song.play_id[0] ? song.play_id : song.id, key_uri, carry + scan,
 								 mdat_at + mdat_bs - scan, &init, &keep_key, &frag,
 								 error, sizeof(error))) {
 				ok = false;
@@ -1491,7 +1492,7 @@ static void *album_worker(void *arg) {
 }
 
 bool ampkeep_keep(const ampapi_song_t *song, bool notify_result) {
-	if (!song || !song->id[0]) {
+	if (!song || (!song->id[0] && !song->play_id[0])) {
 		return false;
 	}
 	pthread_mutex_lock(&lock);

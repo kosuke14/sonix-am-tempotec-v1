@@ -9,8 +9,9 @@
 // playback dispatch; the audio is fetched and decrypted natively by ampstream.
 
 typedef struct {
-	char id[32];	   // the Adam ID every playback call is keyed by
-	char album_id[32]; // the album the track sits in, for the album page
+	char id[128];	  // resource id: catalog Adam ID or library id (i.xxx)
+	char play_id[64]; // catalog Adam ID used for playback (library entries carry playParams.catalogId)
+	char album_id[64]; // the album the track sits in, for the album page
 	char title[256];
 	char artist[256];
 	char album[256];
@@ -97,6 +98,45 @@ int ampapi_collection(const char *dev_token, const char *music_user_token,
 					  const char *storefront, bool library, ampapi_collection_t what,
 					  const char *id, ampapi_song_t *out, int max, char *error,
 					  size_t error_size);
+
+// One card in a Home / New / Radio shelf. A shelf is one horizontal row on
+// the Android Apple Music app's Home, New and Radio tabs; every endpoint below
+// returns the live shelves Apple serves for the account/storefront right now.
+#define AMPAPI_SHELF_ITEMS 8
+typedef struct {
+	char id[128];
+	char play_id[64];
+	char type[32]; // albums, playlists, songs, stations, library-albums...
+	char title[192];
+	char subtitle[192];
+	char artwork[384];
+	int duration_ms;
+} ampapi_card_t;
+
+typedef struct {
+	char title[128]; // localized title from Apple, or an amp_* key for a local section
+	char kind[48];
+	int count;
+	ampapi_card_t items[AMPAPI_SHELF_ITEMS];
+} ampapi_shelf_t;
+
+// Home: the account's personalized recommendations (/v1/me/recommendations).
+int ampapi_home(const char *dev_token, const char *music_user_token,
+				ampapi_shelf_t *out, int max_shelves, int max_items, char *error,
+				size_t error_size);
+// New: the storefront's live charts (top songs/albums/playlists).
+int ampapi_new_releases(const char *dev_token, const char *music_user_token,
+						const char *storefront, ampapi_shelf_t *out, int max_shelves,
+						int max_items, char *error, size_t error_size);
+// Radio: recently played stations plus station shelves from the account's
+// recommendations.
+int ampapi_radio(const char *dev_token, const char *music_user_token,
+				 ampapi_shelf_t *out, int max_shelves, int max_items, char *error,
+				 size_t error_size);
+// The next tracks of a station (Android POST /v1/me/stations/next-tracks/{id}).
+int ampapi_station_tracks(const char *dev_token, const char *music_user_token,
+						  const char *station_id, ampapi_song_t *out, int max,
+						  char *error, size_t error_size);
 
 // The Apple Music lyrics of one catalog song, as the TTML document the
 // catalog serves. `*ttml` is malloc'd and owned by the caller; the return is

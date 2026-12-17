@@ -210,12 +210,24 @@ ampnative_result_t ampnative_2fa(const char *apple_id, const char *password, con
 	if (error && error_size) { snprintf(error, error_size, "%s", "ampnative_login_failed"); }
 	return AMPNATIVE_FAILED;
 }
-bool ampnative_signed_in(void) { return false; }
-void ampnative_logout(void) {}
+static bool test_signed_in;
+bool ampnative_signed_in(void) { return test_signed_in; }
+void ampnative_logout(void) { test_signed_in = false; }
 bool ampnative_me(ampnative_me_t *out, char *error, size_t error_size) {
-	if (out) { memset(out, 0, sizeof(*out)); }
-	if (error && error_size) { snprintf(error, error_size, "%s", "ampnative_no_session"); }
-	return false;
+	if (out) {
+		memset(out, 0, sizeof(*out));
+	}
+	if (!test_signed_in) {
+		if (error && error_size) { snprintf(error, error_size, "%s", "ampnative_no_session"); }
+		return false;
+	}
+	if (out) {
+		snprintf(out->dev_token, sizeof(out->dev_token), "%s", "dev");
+		snprintf(out->music_user_token, sizeof(out->music_user_token), "%s", "mus");
+		snprintf(out->dsid, sizeof(out->dsid), "%s", "123");
+		out->authenticated = true;
+	}
+	return true;
 }
 
 int ampapi_search_songs(const char *dev_token, const char *music_user_token,
@@ -235,8 +247,14 @@ int ampapi_search_kind(const char *dev_token, const char *music_user_token,
 }
 int ampapi_library_kind(const char *dev_token, const char *music_user_token, const char *kind,
 						ampapi_song_t *out, int max, char *error, size_t error_size) {
-	(void)dev_token; (void)music_user_token; (void)kind; (void)out; (void)max;
-	if (error && error_size) { snprintf(error, error_size, "%s", "amp_ui_test"); }
+	(void)dev_token; (void)music_user_token; (void)kind; (void)error; (void)error_size;
+	if (out && max > 0 && test_signed_in) {
+		memset(out, 0, sizeof(*out));
+		snprintf(out[0].id, sizeof(out[0].id), "%s", "i.lib1");
+		snprintf(out[0].play_id, sizeof(out[0].play_id), "%s", "12345");
+		snprintf(out[0].title, sizeof(out[0].title), "%s", "Library Song");
+		return 1;
+	}
 	return -1;
 }
 int ampapi_album_tracks(const char *dev_token, const char *music_user_token,
@@ -254,6 +272,55 @@ int ampapi_collection(const char *dev_token, const char *music_user_token, const
 	(void)collection_id; (void)out; (void)max;
 	if (error && error_size) { snprintf(error, error_size, "%s", "amp_ui_test"); }
 	return -1;
+}
+static int push_test_shelf(ampapi_shelf_t *out, int max_shelves, int max_items, const char *title,
+						   const char *kind, const char *type, const char *id,
+						   const char *name, const char *sub) {
+	if (!out || max_shelves <= 0 || max_items <= 0) {
+		return -1;
+	}
+	memset(&out[0], 0, sizeof(out[0]));
+	snprintf(out[0].title, sizeof(out[0].title), "%s", title);
+	snprintf(out[0].kind, sizeof(out[0].kind), "%s", kind);
+	snprintf(out[0].items[0].id, sizeof(out[0].items[0].id), "%s", id);
+	snprintf(out[0].items[0].play_id, sizeof(out[0].items[0].play_id), "%s", id);
+	snprintf(out[0].items[0].type, sizeof(out[0].items[0].type), "%s", type);
+	snprintf(out[0].items[0].title, sizeof(out[0].items[0].title), "%s", name);
+	snprintf(out[0].items[0].subtitle, sizeof(out[0].items[0].subtitle), "%s", sub);
+	out[0].count = 1;
+	return 1;
+}
+int ampapi_home(const char *dev_token, const char *music_user_token, ampapi_shelf_t *out,
+				int max_shelves, int max_items, char *error, size_t error_size) {
+	(void)dev_token; (void)music_user_token; (void)error; (void)error_size;
+	return push_test_shelf(out, max_shelves, max_items, "Test Shelf", "recommended",
+						   "songs", "12345", "Test Song", "Test Artist");
+}
+int ampapi_new_releases(const char *dev_token, const char *music_user_token,
+						const char *storefront, ampapi_shelf_t *out, int max_shelves,
+						int max_items, char *error, size_t error_size) {
+	(void)dev_token; (void)music_user_token; (void)storefront; (void)error; (void)error_size;
+	return push_test_shelf(out, max_shelves, max_items, "amp_top_songs", "songs",
+						   "albums", "12345", "Test New Album", "Test Artist");
+}
+int ampapi_radio(const char *dev_token, const char *music_user_token, ampapi_shelf_t *out,
+				 int max_shelves, int max_items, char *error, size_t error_size) {
+	(void)dev_token; (void)music_user_token; (void)error; (void)error_size;
+	return push_test_shelf(out, max_shelves, max_items, "amp_recent_stations",
+						   "recent-stations", "stations", "ra.test", "Test Station", "");
+}
+int ampapi_station_tracks(const char *dev_token, const char *music_user_token,
+						  const char *station_id, ampapi_song_t *out, int max, char *error,
+						  size_t error_size) {
+	(void)dev_token; (void)music_user_token; (void)station_id; (void)error; (void)error_size;
+	if (out && max > 0) {
+		memset(out, 0, sizeof(*out));
+		snprintf(out[0].id, sizeof(out[0].id), "%s", "12345");
+		snprintf(out[0].play_id, sizeof(out[0].play_id), "%s", "12345");
+		snprintf(out[0].title, sizeof(out[0].title), "%s", "Station Track");
+		return 1;
+	}
+	return 0;
 }
 void ampapi_artwork_url(const char *template_url, int side, char *out, size_t size) {
 	if (!template_url || !template_url[0]) {
@@ -386,57 +453,86 @@ static void assert_inside_panel(lv_obj_t *screen) {
 
 /* ---- the tests ------------------------------------------------------------ */
 
-/* The home's controls, by their place in the build order: the search tile,
- * the library tile, and the settings card. */
-static lv_obj_t *home_search_tile, *home_library_tile, *home_settings_card;
-
-static void test_home(void) {
-	stack_push(amp_screen);
-	lv_obj_update_layout(amp_screen); // the real geometry, no draw
-
-	// Three buttons on the home: the two tiles and the settings card.
-	lv_obj_t *container = NULL;
-	uint32_t n = lv_obj_get_child_count(amp_screen);
-	for (uint32_t i = 0; i < n && !container; i++) {
-		lv_obj_t *kid = lv_obj_get_child(amp_screen, i);
-		if (lv_obj_get_child_count(kid) == 3) {
-			container = kid;
-		}
+static lv_obj_t *button_with_label(lv_obj_t *root, const char *text) {
+	lv_obj_t *label = find_label_with_text(root, text);
+	while (label && !lv_obj_check_type(label, &lv_button_class)) {
+		label = lv_obj_get_parent(label);
 	}
-	assert(container); // the three destinations, built
-
-	home_search_tile = lv_obj_get_child(container, 0);
-	home_library_tile = lv_obj_get_child(container, 1);
-	home_settings_card = lv_obj_get_child(container, 2);
-	assert(lv_obj_check_type(home_search_tile, &lv_button_class));
-	assert(lv_obj_check_type(home_library_tile, &lv_button_class));
-	assert(lv_obj_check_type(home_settings_card, &lv_button_class));
-
-	// The tiles sit side by side, equal, and finger-sized; the settings card
-	// spans the row under them.
-	assert(lv_obj_get_y(home_search_tile) == lv_obj_get_y(home_library_tile));
-	assert(abs((int)lv_obj_get_height(home_search_tile) -
-			   (int)lv_obj_get_height(home_library_tile)) <= 2);
-	assert(lv_obj_get_height(home_search_tile) >= 64);
-	assert(lv_obj_get_width(home_settings_card) > lv_obj_get_width(home_search_tile) * 3 / 2);
-	assert(lv_obj_get_y(home_settings_card) > lv_obj_get_y(home_search_tile));
-	assert_inside_panel(amp_screen);
-	printf("PASS home: two tiles side by side plus a full-width settings card, inside the panel\n");
+	return label;
 }
 
-static void test_settings_signed_out(void) {
-	press(home_settings_card);
+static lv_obj_t *find_image_with_src(lv_obj_t *root, const void *src) {
+	if (lv_obj_check_type(root, &lv_image_class) && lv_image_get_src(root) == src) {
+		return root;
+	}
+	uint32_t n = lv_obj_get_child_count(root);
+	for (uint32_t i = 0; i < n; i++) {
+		lv_obj_t *hit = find_image_with_src(lv_obj_get_child(root, i), src);
+		if (hit) {
+			return hit;
+		}
+	}
+	return NULL;
+}
 
-	// Signed out: the sign-in row and the quality/Atmos settings are on the
-	// page, and nothing about a guest tree is offered any more.
-	char labels[64][128];
+static lv_obj_t *button_with_icon(lv_obj_t *root, const void *src) {
+	lv_obj_t *img = find_image_with_src(root, src);
+	while (img && !lv_obj_check_type(img, &lv_button_class)) {
+		img = lv_obj_get_parent(img);
+	}
+	return img;
+}
+
+static bool wait_for_text(const char *text) {
+	for (int i = 0; i < 40; i++) {
+		usleep(20000);
+		lv_tick_inc(100);
+		lv_timer_handler();
+		if (find_label_with_text(lv_screen_active(), text)) {
+			return true;
+		}
+	}
+	return find_label_with_text(lv_screen_active(), text) != NULL;
+}
+static void load_main_again(void) {
+	stack_push(amp_screen);
+	lv_obj_send_event(amp_screen, LV_EVENT_SCREEN_LOADED, NULL);
+	lv_timer_handler();
+	lv_obj_update_layout(amp_screen);
+}
+
+static void test_signed_out_welcome(void) {
+	test_signed_in = false;
+	load_main_again();
+	char labels[96][128];
 	int count = 0;
-	collect_labels(lv_screen_active(), labels, 64, &count);
+	collect_labels(lv_screen_active(), labels, 96, &count);
 	assert(has_text(labels, count, tr("amp_sign_in")));
-	assert(!has_text(labels, count, tr("amp_guest")));
+	assert(has_text(labels, count, tr("amp_signin_hero")));
+	assert(!has_text(labels, count, tr("amp_tab_home")));
+
+	lv_obj_t *sign_in = button_with_label(lv_screen_active(), tr("amp_sign_in"));
+	assert(sign_in);
+	lv_obj_t *before = lv_screen_active();
+	press(sign_in);
+	assert(lv_screen_active() != before);
+	bool has_field = false;
+	uint32_t n = lv_obj_get_child_count(lv_screen_active());
+	for (uint32_t i = 0; i < n && !has_field; i++) {
+		has_field = lv_obj_check_type(lv_obj_get_child(lv_screen_active(), i), &lv_textarea_class);
+	}
+	assert(has_field);
+
+	// The top-right profile button opens Apple Music settings (no home card).
+	load_main_again();
+	lv_obj_t *user = button_with_icon(amp_screen, &icon_artist);
+	assert(user);
+	press(user);
+	count = 0;
+	collect_labels(lv_screen_active(), labels, 96, &count);
+	assert(has_text(labels, count, tr("amp_sign_in")));
 	assert(has_text(labels, count, tr("amp_quality")));
 	assert(has_text(labels, count, tr("amp_atmos")));
-	// Dolby Atmos has its own toggle card, separate from the quality pills.
 	lv_obj_t *atmos_label = find_label_with_text(lv_screen_active(), tr("amp_atmos"));
 	assert(atmos_label);
 	lv_obj_t *atmos_switch = child_of_type(lv_obj_get_parent(atmos_label), &lv_switch_class);
@@ -450,63 +546,85 @@ static void test_settings_signed_out(void) {
 	assert(config_get_int("applemusic", "atmos", 0) == 0);
 	lv_timer_handler();
 	assert_inside_panel(lv_screen_active());
-	printf("PASS settings (signed out): native sign-in + quality rows, Atmos toggle\n");
+	printf("PASS signed-out welcome -> login, top-right profile -> settings with quality/Atmos\n");
 }
 
-static void test_home_again(void) {
-	// Back to the home, the way the switcher's back does: the settings page
-	// leaves, the home is in front again.
-	lv_screen_load(amp_screen);
-	while (screen_depth > 0) {
-		screen_depth--;
-	}
-	lv_timer_handler();
-}
+static void test_signed_in_tabs(void) {
+	test_signed_in = true;
+	load_main_again();
+	assert(wait_for_text("Test Shelf"));
+	char labels[128][128];
+	int count = 0;
+	collect_labels(lv_screen_active(), labels, 128, &count);
+	assert(has_text(labels, count, tr("amp_tab_home")));
+	assert(has_text(labels, count, tr("amp_tab_new")));
+	assert(has_text(labels, count, tr("amp_tab_radio")));
+	assert(has_text(labels, count, tr("amp_tab_library")));
+	assert(has_text(labels, count, tr("amp_tab_search")));
+	assert(has_text(labels, count, "Test Shelf"));
+	assert(has_text(labels, count, "Test Song"));
 
-static void test_library(void) {
-	test_home_again();
-	press(home_library_tile);
+	// New: live charts shelf.
+	lv_obj_t *new_tab = button_with_label(lv_screen_active(), tr("amp_tab_new"));
+	assert(new_tab);
+	press(new_tab);
+	assert(wait_for_text("Test New Album"));
+	count = 0;
+	collect_labels(lv_screen_active(), labels, 128, &count);
+	assert(has_text(labels, count, tr("amp_top_songs")));
 
-	// Four kind cards on the library screen -- the draw dots their label
-	// texts, so the count and the geometry carry the assertion.
-	lv_obj_t *container = NULL;
-	uint32_t n = lv_obj_get_child_count(lv_screen_active());
-	for (uint32_t i = 0; i < n && !container; i++) {
-		lv_obj_t *kid = lv_obj_get_child(lv_screen_active(), i);
-		if (lv_obj_get_child_count(kid) == 4) {
-			container = kid;
-		}
-	}
-	assert(container);
-	int buttons = 0;
-	for (uint32_t i = 0; i < 4; i++) {
-		lv_obj_t *card = lv_obj_get_child(container, i);
-		assert(lv_obj_check_type(card, &lv_button_class));
-		assert(lv_obj_get_width(card) >= (int32_t)bp_screen_w() - 3 * bp_padding());
-		buttons++;
-	}
-	assert(buttons == 4);
-	assert_inside_panel(lv_screen_active());
-	printf("PASS library: four kind cards reachable, full-width, inside the panel\n");
-}
+	// Radio: recent stations shelf.
+	lv_obj_t *radio_tab = button_with_label(lv_screen_active(), tr("amp_tab_radio"));
+	assert(radio_tab);
+	press(radio_tab);
+	assert(wait_for_text("Test Station"));
+	count = 0;
+	collect_labels(lv_screen_active(), labels, 128, &count);
+	assert(has_text(labels, count, tr("amp_recent_stations")));
 
-static void test_search_signed_out(void) {
-	test_home_again();
+	// Library: four grouped kind rows, tapping one opens the account list.
+	lv_obj_t *lib_tab = button_with_label(lv_screen_active(), tr("amp_tab_library"));
+	assert(lib_tab);
+	press(lib_tab);
+	count = 0;
+	collect_labels(lv_screen_active(), labels, 128, &count);
+	assert(has_text(labels, count, tr("amp_kind_songs")));
+	assert(has_text(labels, count, tr("amp_kind_albums")));
+	assert(has_text(labels, count, tr("amp_kind_artists")));
+	assert(has_text(labels, count, tr("amp_kind_playlists")));
+	lv_obj_t *album_kind = button_with_label(lv_screen_active(), tr("amp_kind_albums"));
+	assert(album_kind);
+	press(album_kind);
+	assert(wait_for_text("Library Song"));
+
+	// Search: search field + browse categories; a category opens the keyboard.
+	load_main_again();
+	lv_obj_t *search_tab = button_with_label(lv_screen_active(), tr("amp_tab_search"));
+	assert(search_tab);
+	press(search_tab);
+	count = 0;
+	collect_labels(lv_screen_active(), labels, 128, &count);
+	assert(has_text(labels, count, tr("amp_search_hint")));
+	assert(has_text(labels, count, tr("amp_search_categories")));
+	lv_obj_t *cat = button_with_label(lv_screen_active(), tr("amp_kind_playlists"));
+	assert(cat);
 	lv_obj_t *before = lv_screen_active();
-	press(home_search_tile);
-
-	// The search opens the keyboard screen: a text field to type into, no
-	// sign-in asked for first. The draw dots the title's label, so the
-	// structure carries the assertion.
+	press(cat);
 	assert(lv_screen_active() != before);
-	bool has_field = false;
-	uint32_t n = lv_obj_get_child_count(lv_screen_active());
-	for (uint32_t i = 0; i < n && !has_field; i++) {
-		has_field = lv_obj_check_type(lv_obj_get_child(lv_screen_active(), i),
-									  &lv_textarea_class);
-	}
-	assert(has_field);
-	printf("PASS search (signed out): the keyboard screen opens without a sign-in\n");
+
+	// Profile icon opens settings while signed in too.
+	load_main_again();
+	lv_obj_t *user = button_with_icon(amp_screen, &icon_artist);
+	assert(user);
+	press(user);
+	count = 0;
+	collect_labels(lv_screen_active(), labels, 128, &count);
+	assert(has_text(labels, count, tr("amp_sign_out")));
+	assert(has_text(labels, count, tr("amp_quality")));
+	assert(has_text(labels, count, tr("amp_atmos")));
+	lv_timer_handler();
+	assert_inside_panel(lv_screen_active());
+	printf("PASS Home/New/Radio live shelves, Library kinds, Search categories, profile settings\n");
 }
 
 int main(int argc, char **argv) {
@@ -530,10 +648,8 @@ int main(int argc, char **argv) {
 	lv_timer_handler();
 	lv_timer_handler();
 
-	test_home();
-	test_settings_signed_out();
-	test_library();
-	test_search_signed_out();
+	test_signed_out_welcome();
+	test_signed_in_tabs();
 
 	printf("ampui tests passed\n");
 	return 0;

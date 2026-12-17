@@ -26,6 +26,73 @@ void ampapi_set_api(const char *base) {
 	snprintf(api_base, sizeof(api_base), "%s", base && base[0] ? base : api_base);
 }
 
+static bool ampapi_account_storefront(const char *dev_token, const char *music_user_token,
+									  char *out, size_t out_size, char *error,
+									  size_t error_size);
+static bool ampapi_resolve_library_play_id(const char *dev_token, const char *music_user_token,
+										   const char *library_id, char *out, size_t out_size,
+										   char *error, size_t error_size);
+
+static bool digits_only(const char *s) {
+	if (!s || !s[0]) {
+		return false;
+	}
+	for (const char *p = s; *p; p++) {
+		if (*p < '0' || *p > '9') {
+			return false;
+		}
+	}
+	return true;
+}
+
+static bool valid_storefront_code(const char *s) {
+	if (!s) {
+		return false;
+	}
+	int n = 0;
+	for (; s[n]; n++) {
+		if (n >= 2) {
+			return false;
+		}
+		char c = s[n];
+		if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))) {
+			return false;
+		}
+	}
+	return n == 2;
+}
+
+// The Android app always speaks to the account's own storefront. `[applemusic]
+// storefront` is a legacy override, so only a real two-letter code is honored;
+// an old Store-Front value (143462-1,31) or empty value falls back to
+// /v1/me/storefront and then to the player-language default instead of making
+// Apple answer 400 for /v1/catalog/143462-1,31/search.
+static void resolve_storefront(const char *dev_token, const char *music_user_token,
+							   const char *requested, char *out, size_t out_size,
+							   char *error, size_t error_size) {
+	out[0] = '\0';
+	if (valid_storefront_code(requested)) {
+		size_t i = 0;
+		for (; requested[i] && i + 1 < out_size; i++) {
+			char c = requested[i];
+			out[i] = (c >= 'A' && c <= 'Z') ? (char)(c - 'A' + 'a') : c;
+		}
+		out[i] = '\0';
+		return;
+	}
+	char account[32] = "";
+	char scratch[96] = "";
+	if (ampapi_account_storefront(dev_token, music_user_token, account, sizeof(account), scratch,
+								  sizeof(scratch)) && valid_storefront_code(account)) {
+		snprintf(out, out_size, "%s", account);
+		return;
+	}
+	if (error && error_size) {
+		error[0] = '\0';
+	}
+	snprintf(out, out_size, "%s", ampapi_default_storefront());
+}
+
 // With no storefront configured the catalog follows the player's language:
 // the mapping is the device's eleven languages onto Apple's storefront codes.
 const char *ampapi_default_storefront(void) {
@@ -80,6 +147,25 @@ static void fill_song(const json_doc_t *doc, int obj, ampapi_song_t *out) {
 	if (attrs < 0) {
 		return;
 	}
+	// Library resources carry a library id (i.xxx) that Apple's playback
+	// endpoint refuses; their catalog Adam ID lives in playParams.catalogId.
+	// Catalog resources carry the Adam ID directly.
+	int pp = json_get(doc, attrs, "playParams");
+	if (pp >= 0) {
+		int cid = json_get(doc, pp, "catalogId");
+		if (cid >= 0) {
+			json_str_exact(doc, cid, out->play_id, sizeof(out->play_id));
+		}
+	}
+	if (!out->play_id[0] && digits_only(out->id)) {
+		snprintf(out->play_id, sizeof(out->play_id), "%.63s", out->id);
+	}
+	if (!out->play_id[0] && pp >= 0) {
+		char pid[64] = "";
+		if (json_obj_str(doc, pp, "id", pid, sizeof(pid)) && digits_only(pid)) {
+			snprintf(out->play_id, sizeof(out->play_id), "%s", pid);
+		}
+	}
 	json_obj_str(doc, attrs, "name", out->title, sizeof(out->title));
 	json_obj_str(doc, attrs, "artistName", out->artist, sizeof(out->artist));
 	// Playlists name a curator instead of an artist, artists carry genres:
@@ -131,11 +217,6 @@ static void auth_headers(const char *dev_token, const char *music_user_token, ch
 						"Origin: https://music.apple.com\r\n"
 						"Referer: https://music.apple.com/\r\n",
 			 dev_token, music_user_token);
-}
-
-static void store_code(const char *storefront, char *out, size_t size) {
-	snprintf(out, size, "%.20s",
-			 storefront && storefront[0] ? storefront : ampapi_default_storefront());
 }
 
 // The four kinds MusicKit's search takes in types= and the library lists.
@@ -225,7 +306,8 @@ int ampapi_search_kind(const char *dev_token, const char *music_user_token,
 	char term_enc[512];
 	http_url_encode(term, term_enc, sizeof(term_enc));
 	char store[32];
-	store_code(storefront, store, sizeof(store));
+	resolve_storefront(dev_token, music_user_token, storefront, store, sizeof(store), error,
+					   error_size);
 	char headers[2812];
 	auth_headers(dev_token, music_user_token, headers, sizeof(headers));
 	char url[900];
@@ -289,16 +371,13 @@ int ampapi_collection(const char *dev_token, const char *music_user_token,
 				 section[what], id, leaf, max > 100 ? 100 : max);
 	} else {
 		char store[32];
-		store_code(storefront, store, sizeof(store));
+		resolve_storefront(dev_token, music_user_token, storefront, store, sizeof(store), error,
+						   error_size);
 		snprintf(url, sizeof(url), "%s/v1/catalog/%s/%s/%s/%s?limit=%d", api_base, store,
 				 section[what], id, leaf, max > 100 ? 100 : max);
 	}
 	return fetch_items(url, headers, "data", out, max, error, error_size);
 }
-
-static bool ampapi_account_storefront(const char *dev_token, const char *music_user_token,
-									  char *out, size_t out_size, char *error,
-									  size_t error_size);
 
 // MusicKit's song resources carry the enhanced HLS master URL under
 // attributes.extendedAssetUrls.enhancedHls. That master is the one with ALAC
@@ -356,6 +435,18 @@ int ampapi_playback(const char *dev_token, const char *music_user_token,
 		snprintf(error, error_size, "ampapi_bad_args");
 		return -1;
 	}
+	char resolved[64] = "";
+	const char *play_adam = adam_id;
+	if (!digits_only(adam_id)) {
+		if (!ampapi_resolve_library_play_id(dev_token, music_user_token, adam_id, resolved,
+											sizeof(resolved), error, error_size)) {
+			if (error && error_size && !error[0]) {
+				snprintf(error, error_size, "ampapi_no_playable_id");
+			}
+			return -2;
+		}
+		play_adam = resolved;
+	}
 	char headers[2812];
 	snprintf(headers, sizeof(headers),
 			 "Authorization: Bearer %s\r\n"
@@ -364,7 +455,7 @@ int ampapi_playback(const char *dev_token, const char *music_user_token,
 			 "Referer: https://music.apple.com/\r\n",
 			 dev_token, music_user_token);
 	char body[96];
-	snprintf(body, sizeof(body), "{\"salableAdamId\":\"%s\"}", adam_id);
+	snprintf(body, sizeof(body), "{\"salableAdamId\":\"%s\"}", play_adam);
 
 	char url[256];
 	snprintf(url, sizeof(url), "%s/WebObjects/MZPlay.woa/wa/webPlayback",
@@ -436,7 +527,7 @@ int ampapi_playback(const char *dev_token, const char *music_user_token,
 	json_free(&doc);
 	free(resp);
 	if (!got && playlist_url && playlist_size) {
-		got = ampapi_catalog_master(dev_token, music_user_token, adam_id, playlist_url,
+		got = ampapi_catalog_master(dev_token, music_user_token, play_adam, playlist_url,
 									playlist_size, error, error_size);
 		if (!got && asset_url[0]) {
 			snprintf(playlist_url, playlist_size, "%s", asset_url);
@@ -527,6 +618,449 @@ static bool ampapi_account_storefront(const char *dev_token, const char *music_u
 	return ok;
 }
 
+
+// ---------------------------------------------------------------------------
+// Home / New / Radio shelves (Android Apple Music app tabs) and station tracks
+// ---------------------------------------------------------------------------
+
+static bool ampapi_request(const char *url, const char *headers, const char *method,
+						   const char *body, const char *content_type, char **resp, size_t *len,
+						   int *status, char *error, size_t error_size) {
+	http_req_t req;
+	memset(&req, 0, sizeof(req));
+	req.method = method ? method : "GET";
+	req.extra_headers = headers;
+	req.body = body;
+	req.body_len = body ? strlen(body) : 0;
+	req.content_type = content_type;
+	req.want_error_body = true;
+	req.allow_empty_body = true;
+	req.http_11 = true;
+	if (!http_request(url, &req, resp, len, AMP_API_LIMIT, AMP_API_TIMEOUT, status)) {
+		snprintf(error, error_size, "%s", http_last_error() ? http_last_error() : "ampapi_failed");
+		return false;
+	}
+	return true;
+}
+
+static void fill_card(const json_doc_t *doc, int obj, ampapi_card_t *out) {
+	memset(out, 0, sizeof(*out));
+	json_obj_str(doc, obj, "id", out->id, sizeof(out->id));
+	json_obj_str(doc, obj, "type", out->type, sizeof(out->type));
+	snprintf(out->play_id, sizeof(out->play_id), "%.63s", out->id);
+	int attrs = json_get(doc, obj, "attributes");
+	if (attrs < 0) {
+		return;
+	}
+	json_obj_str(doc, attrs, "name", out->title, sizeof(out->title));
+	if (!out->title[0]) {
+		int title_tok = json_path(doc, attrs, "title.stringForDisplay");
+		if (title_tok >= 0) {
+			json_str(doc, title_tok, out->title, sizeof(out->title));
+		}
+	}
+	json_obj_str(doc, attrs, "artistName", out->subtitle, sizeof(out->subtitle));
+	if (!out->subtitle[0]) {
+		json_obj_str(doc, attrs, "curatorName", out->subtitle, sizeof(out->subtitle));
+	}
+	int art = json_get(doc, attrs, "artwork");
+	if (art >= 0) {
+		json_obj_str(doc, art, "url", out->artwork, sizeof(out->artwork));
+	}
+	out->duration_ms = (int)json_obj_long(doc, attrs, "durationInMillis", 0);
+	int pp = json_get(doc, attrs, "playParams");
+	if (pp >= 0) {
+		int cid = json_get(doc, pp, "catalogId");
+		if (cid >= 0) {
+			json_str_exact(doc, cid, out->play_id, sizeof(out->play_id));
+		}
+		if (!out->play_id[0]) {
+			char pid[64] = "";
+			if (json_obj_str(doc, pp, "id", pid, sizeof(pid)) && digits_only(pid)) {
+				snprintf(out->play_id, sizeof(out->play_id), "%s", pid);
+			}
+		}
+	}
+	if (out->play_id[0] && !digits_only(out->play_id) && strcmp(out->type, "stations") != 0) {
+		snprintf(out->play_id, sizeof(out->play_id), "%.63s", out->id);
+	}
+}
+
+static int append_shelf_from_array(const json_doc_t *doc, int items, const char *title,
+								   const char *kind, const char *filter_type,
+								   ampapi_shelf_t *out, int max_shelves, int max_items,
+								   int shelf_count) {
+	if (shelf_count >= max_shelves || items < 0 || max_items <= 0) {
+		return shelf_count;
+	}
+	if (max_items > AMPAPI_SHELF_ITEMS) {
+		max_items = AMPAPI_SHELF_ITEMS;
+	}
+	int total = json_len(doc, items);
+	if (total <= 0) {
+		return shelf_count;
+	}
+	ampapi_shelf_t *sh = &out[shelf_count];
+	memset(sh, 0, sizeof(*sh));
+	snprintf(sh->title, sizeof(sh->title), "%s", title ? title : "");
+	snprintf(sh->kind, sizeof(sh->kind), "%s", kind ? kind : "");
+	int m = 0;
+	for (int j = 0; j < total && m < max_items; j++) {
+		int it = json_at(doc, items, j);
+		if (it < 0) {
+			continue;
+		}
+		if (filter_type) {
+			char t[32] = "";
+			json_obj_str(doc, it, "type", t, sizeof(t));
+			if (strcmp(t, filter_type) != 0) {
+				continue;
+			}
+		}
+		fill_card(doc, it, &sh->items[m]);
+		if (sh->items[m].id[0]) {
+			m++;
+		}
+	}
+	if (m > 0) {
+		sh->count = m;
+		return shelf_count + 1;
+	}
+	return shelf_count;
+}
+
+static int parse_recommendations(const json_doc_t *doc, const char *filter_type,
+								 ampapi_shelf_t *out, int max_shelves, int max_items) {
+	int root = json_root(doc);
+	int data = json_get(doc, root, "data");
+	int total = data >= 0 ? json_len(doc, data) : 0;
+	int shelves = 0;
+	for (int i = 0; i < total && shelves < max_shelves; i++) {
+		int rec = json_at(doc, data, i);
+		if (rec < 0) {
+			continue;
+		}
+		int attrs = json_get(doc, rec, "attributes");
+		int rels = json_get(doc, rec, "relationships");
+		int contents = rels >= 0 ? json_get(doc, rels, "contents") : -1;
+		int items = contents >= 0 ? json_get(doc, contents, "data") : -1;
+		if (items < 0 || json_len(doc, items) <= 0) {
+			continue;
+		}
+		char title[128] = "", kind[48] = "";
+		if (attrs >= 0) {
+			int tt = json_path(doc, attrs, "title.stringForDisplay");
+			if (tt >= 0) {
+				json_str(doc, tt, title, sizeof(title));
+			}
+			json_obj_str(doc, attrs, "kind", kind, sizeof(kind));
+		}
+		if (!title[0]) {
+			snprintf(title, sizeof(title), "%s", kind[0] ? kind : "amp_recommended");
+		}
+		if (!kind[0]) {
+			snprintf(kind, sizeof(kind), "%s", "recommendations");
+		}
+		if (filter_type && strcmp(kind, "recently-played") == 0) {
+			continue; // the Radio tab already has its dedicated recent-stations shelf
+		}
+		// Append in place so a filtered-out section (e.g. non-station sections
+		// on the Radio tab) leaves no gap.
+		ampapi_shelf_t *sh = &out[shelves];
+		memset(sh, 0, sizeof(*sh));
+		snprintf(sh->title, sizeof(sh->title), "%s", title);
+		snprintf(sh->kind, sizeof(sh->kind), "%s", kind);
+		int want = max_items > AMPAPI_SHELF_ITEMS ? AMPAPI_SHELF_ITEMS : max_items;
+		int n = json_len(doc, items);
+		int m = 0;
+		for (int j = 0; j < n && m < want; j++) {
+			int it = json_at(doc, items, j);
+			if (it < 0) {
+				continue;
+			}
+			if (filter_type) {
+				char t[32] = "";
+				json_obj_str(doc, it, "type", t, sizeof(t));
+				if (strcmp(t, filter_type) != 0) {
+					continue;
+				}
+			}
+			fill_card(doc, it, &sh->items[m]);
+			if (sh->items[m].id[0]) {
+				m++;
+			}
+		}
+		if (m > 0) {
+			sh->count = m;
+			shelves++;
+		} else {
+			memset(sh, 0, sizeof(*sh));
+		}
+	}
+	return shelves;
+}
+
+int ampapi_home(const char *dev_token, const char *music_user_token,
+				ampapi_shelf_t *out, int max_shelves, int max_items, char *error,
+				size_t error_size) {
+	if (error && error_size) {
+		error[0] = '\0';
+	}
+	if (!dev_token || !dev_token[0] || !music_user_token || !music_user_token[0] || !out ||
+		max_shelves <= 0 || max_items <= 0) {
+		snprintf(error, error_size, "ampapi_bad_args");
+		return -1;
+	}
+	char headers[2812];
+	auth_headers(dev_token, music_user_token, headers, sizeof(headers));
+	char url[512];
+	snprintf(url, sizeof(url), "%s/v1/me/recommendations?limit=10", api_base);
+	char *body = NULL;
+	size_t len = 0;
+	int status = 0;
+	if (!ampapi_request(url, headers, "GET", NULL, NULL, &body, &len, &status, error,
+						error_size)) {
+		free(body);
+		return -1;
+	}
+	if (status != 200) {
+		snprintf(error, error_size, "ampapi_http_%d", status);
+		free(body);
+		return -2;
+	}
+	json_doc_t doc;
+	if (!json_parse(body, &doc)) {
+		free(body);
+		snprintf(error, error_size, "ampapi_bad_json");
+		return -2;
+	}
+	int count = parse_recommendations(&doc, NULL, out, max_shelves, max_items);
+	json_free(&doc);
+	free(body);
+	return count;
+}
+
+int ampapi_new_releases(const char *dev_token, const char *music_user_token,
+						const char *storefront, ampapi_shelf_t *out, int max_shelves,
+						int max_items, char *error, size_t error_size) {
+	if (error && error_size) {
+		error[0] = '\0';
+	}
+	if (!dev_token || !dev_token[0] || !music_user_token || !music_user_token[0] || !out ||
+		max_shelves <= 0 || max_items <= 0) {
+		snprintf(error, error_size, "ampapi_bad_args");
+		return -1;
+	}
+	char store[32];
+	resolve_storefront(dev_token, music_user_token, storefront, store, sizeof(store), error,
+					   error_size);
+	char headers[2812];
+	auth_headers(dev_token, music_user_token, headers, sizeof(headers));
+	int limit = max_items > AMPAPI_SHELF_ITEMS ? AMPAPI_SHELF_ITEMS : max_items;
+	char url[512];
+	snprintf(url, sizeof(url),
+			 "%s/v1/catalog/%s/charts?types=songs,albums,playlists&chart=most-played&limit=%d",
+			 api_base, store, limit);
+	char *body = NULL;
+	size_t len = 0;
+	int status = 0;
+	if (!ampapi_request(url, headers, "GET", NULL, NULL, &body, &len, &status, error,
+						error_size)) {
+		free(body);
+		return -1;
+	}
+	if (status != 200) {
+		snprintf(error, error_size, "ampapi_http_%d", status);
+		free(body);
+		return -2;
+	}
+	json_doc_t doc;
+	if (!json_parse(body, &doc)) {
+		free(body);
+		snprintf(error, error_size, "ampapi_bad_json");
+		return -2;
+	}
+	int root = json_root(&doc);
+	int results = json_get(&doc, root, "results");
+	static const char *const kinds[] = {"songs", "albums", "playlists"};
+	static const char *const fallbacks[] = {"amp_top_songs", "amp_top_albums",
+											"amp_top_playlists"};
+	int shelves = 0;
+	for (size_t i = 0; i < sizeof(kinds) / sizeof(kinds[0]) && shelves < max_shelves; i++) {
+		int charts = results >= 0 ? json_get(&doc, results, kinds[i]) : -1;
+		int first = charts >= 0 ? json_at(&doc, charts, 0) : -1;
+		int data = first >= 0 ? json_get(&doc, first, "data") : -1;
+		char title[128] = "";
+		if (first >= 0) {
+			json_obj_str(&doc, first, "name", title, sizeof(title));
+		}
+		if (!title[0]) {
+			snprintf(title, sizeof(title), "%s", fallbacks[i]);
+		}
+		shelves = append_shelf_from_array(&doc, data, title, kinds[i], NULL, out, max_shelves,
+										  max_items, shelves);
+	}
+	json_free(&doc);
+	free(body);
+	return shelves;
+}
+
+int ampapi_radio(const char *dev_token, const char *music_user_token,
+				 ampapi_shelf_t *out, int max_shelves, int max_items, char *error,
+				 size_t error_size) {
+	if (error && error_size) {
+		error[0] = '\0';
+	}
+	if (!dev_token || !dev_token[0] || !music_user_token || !music_user_token[0] || !out ||
+		max_shelves <= 0 || max_items <= 0) {
+		snprintf(error, error_size, "ampapi_bad_args");
+		return -1;
+	}
+	char headers[2812];
+	auth_headers(dev_token, music_user_token, headers, sizeof(headers));
+	int shelves = 0;
+	char *body = NULL;
+	size_t len = 0;
+	int status = 0;
+	char url[512];
+	snprintf(url, sizeof(url), "%s/v1/me/recent/radio-stations?limit=%d", api_base,
+			 max_items > AMPAPI_SHELF_ITEMS ? AMPAPI_SHELF_ITEMS : max_items);
+	if (ampapi_request(url, headers, "GET", NULL, NULL, &body, &len, &status, error,
+					   error_size)) {
+		if (status == 200) {
+			json_doc_t doc;
+			if (json_parse(body, &doc)) {
+				int data = json_get(&doc, json_root(&doc), "data");
+				shelves = append_shelf_from_array(&doc, data, "amp_recent_stations",
+												  "recent-stations", "stations", out,
+												  max_shelves, max_items, shelves);
+				json_free(&doc);
+			}
+		} else if (error && error_size) {
+			snprintf(error, error_size, "ampapi_http_%d", status);
+		}
+		free(body);
+		body = NULL;
+	}
+	if (shelves < max_shelves) {
+		snprintf(url, sizeof(url), "%s/v1/me/recommendations?limit=10", api_base);
+		if (ampapi_request(url, headers, "GET", NULL, NULL, &body, &len, &status, error,
+						   error_size)) {
+			if (status == 200) {
+				json_doc_t doc;
+				if (json_parse(body, &doc)) {
+					shelves = parse_recommendations(&doc, "stations", out + shelves,
+													max_shelves - shelves, max_items) +
+							  shelves;
+					json_free(&doc);
+				}
+				if (error && error_size) {
+					error[0] = '\0';
+				}
+			} else if (shelves == 0) {
+				snprintf(error, error_size, "ampapi_http_%d", status);
+				free(body);
+				return -2;
+			}
+			free(body);
+		} else if (shelves == 0) {
+			return -1;
+		}
+	}
+	return shelves;
+}
+
+int ampapi_station_tracks(const char *dev_token, const char *music_user_token,
+						  const char *station_id, ampapi_song_t *out, int max,
+						  char *error, size_t error_size) {
+	if (error && error_size) {
+		error[0] = '\0';
+	}
+	if (!dev_token || !dev_token[0] || !music_user_token || !music_user_token[0] || !out ||
+		max <= 0 || !station_id || !safe_id(station_id)) {
+		snprintf(error, error_size, "ampapi_bad_args");
+		return -1;
+	}
+	char headers[2812];
+	auth_headers(dev_token, music_user_token, headers, sizeof(headers));
+	int limit = max > 50 ? 50 : max;
+	char url[512];
+	snprintf(url, sizeof(url), "%s/v1/me/stations/next-tracks/%.100s?limit=%d", api_base,
+			 station_id, limit);
+	char *body = NULL;
+	size_t len = 0;
+	int status = 0;
+	if (!ampapi_request(url, headers, "POST", "{}", "application/json", &body, &len, &status,
+						error, error_size)) {
+		free(body);
+		return -1;
+	}
+	if (status != 200) {
+		snprintf(error, error_size, "ampapi_http_%d", status);
+		free(body);
+		return -2;
+	}
+	json_doc_t doc;
+	if (!json_parse(body, &doc)) {
+		free(body);
+		snprintf(error, error_size, "ampapi_bad_json");
+		return -2;
+	}
+	int data = json_get(&doc, json_root(&doc), "data");
+	int total = data >= 0 ? json_len(&doc, data) : 0;
+	int count = 0;
+	for (int i = 0; i < total && count < max; i++) {
+		int item = json_at(&doc, data, i);
+		if (item < 0) {
+			continue;
+		}
+		fill_song(&doc, item, &out[count]);
+		if (out[count].play_id[0] || out[count].id[0]) {
+			count++;
+		}
+	}
+	json_free(&doc);
+	free(body);
+	return count;
+}
+
+static bool ampapi_resolve_library_play_id(const char *dev_token, const char *music_user_token,
+										   const char *library_id, char *out, size_t out_size,
+										   char *error, size_t error_size) {
+	char headers[2812];
+	auth_headers(dev_token, music_user_token, headers, sizeof(headers));
+	char url[512];
+	snprintf(url, sizeof(url), "%s/v1/me/library/songs/%.100s", api_base, library_id);
+	char *body = NULL;
+	size_t len = 0;
+	int status = 0;
+	if (!ampapi_request(url, headers, "GET", NULL, NULL, &body, &len, &status, error,
+						error_size)) {
+		free(body);
+		return false;
+	}
+	if (status != 200) {
+		free(body);
+		if (error && error_size) {
+			snprintf(error, error_size, "ampapi_http_%d", status);
+		}
+		return false;
+	}
+	json_doc_t doc;
+	if (!json_parse(body, &doc)) {
+		free(body);
+		return false;
+	}
+	int tok = json_path(&doc, json_root(&doc), "data.0.attributes.playParams.catalogId");
+	bool ok = tok >= 0 && json_str_exact(&doc, tok, out, out_size) && digits_only(out);
+	json_free(&doc);
+	free(body);
+	if (!ok && error && error_size) {
+		snprintf(error, error_size, "ampapi_no_playable_id");
+	}
+	return ok;
+}
+
 int ampapi_lyrics(const char *dev_token, const char *music_user_token,
 				  const char *storefront, const char *song_id, char **ttml,
 				  char *error, size_t error_size) {
@@ -542,17 +1076,8 @@ int ampapi_lyrics(const char *dev_token, const char *music_user_token,
 		return -1;
 	}
 	char store[32];
-	if (storefront && storefront[0]) {
-		store_code(storefront, store, sizeof(store));
-	} else {
-		char account[32] = "";
-		if (ampapi_account_storefront(dev_token, music_user_token, account, sizeof(account),
-									  error, error_size)) {
-			snprintf(store, sizeof(store), "%s", account);
-		} else {
-			store_code(NULL, store, sizeof(store));
-		}
-	}
+	resolve_storefront(dev_token, music_user_token, storefront, store, sizeof(store), error,
+					   error_size);
 	char headers[2812];
 	auth_headers(dev_token, music_user_token, headers, sizeof(headers));
 	http_req_t req = {.extra_headers = headers,

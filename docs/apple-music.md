@@ -42,6 +42,46 @@ never to the card. The Store session lives under
 `.local/amp-account/session.txt`; the local Android device identity and
 provisioned Store profile live under `.local/amp-account/device.txt`.
 
+## App layout
+
+The Apple Music page follows the Android Apple Music app's structure on the
+V1's small panel:
+
+- **Signed out** — the app opens on a sign-in landing screen with the Apple
+  Music mark and a **Sign in** button. Signing in accepts the Apple ID,
+  password and two-factor code; after success the app lands on Home.
+- **Top bar** — the current tab title on the left and a circular **profile**
+  button on the top right. Tapping the profile button opens Apple Music
+  settings (account, sound quality, Dolby Atmos, remember password, sign out).
+- **Bottom tab bar** — **Home**, **New**, **Radio**, **Library** and
+  **Search**, each with an icon and label. The selected tab uses the theme
+  accent; inactive tabs stay secondary.
+- **Home** — the account's live personalized shelves from
+  `/v1/me/recommendations` (recommended playlists, recently played, new
+  releases, recommended stations and genre shelves). Contents change with
+  Apple's current recommendations.
+- **New** — the storefront's live charts from
+  `/v1/catalog/{storefront}/charts` (top songs, top albums, top playlists);
+  contents change over time.
+- **Radio** — recently played stations from
+  `/v1/me/recent/radio-stations` plus recommended stations from the account's
+  recommendations. Tapping a station fetches its next tracks through
+  `POST /v1/me/stations/next-tracks/{id}` and opens them as a playable list.
+- **Library** — grouped rows for Songs, Albums, Artists and Playlists backed
+  by `/v1/me/library/*`.
+- **Search** — a search field plus Browse Categories (Songs, Albums, Artists,
+  Playlists), with the last search remembered on the page. Catalog searches
+  use the account storefront like the Android app; a legacy/invalid
+  `[applemusic] storefront` value falls back to `/v1/me/storefront` instead of
+  causing HTTP 400.
+
+On the 240×320 panel the layout keeps Apple's hierarchy while staying
+touch-friendly: cards are sized so two fit per row with the next peeking in,
+shelves scroll horizontally, text truncates after two lines, and the bottom
+tabs keep 44 px touch targets. Library tracks also resolve their catalog
+`playParams.catalogId` before playback, so songs added to My Library play
+through `/music/fps` just like catalog songs.
+
 ## Playback pipeline
 
 - **Dispatch** — the native WebPlayback call supplies the legacy assets and

@@ -56,7 +56,7 @@ static const char *LIBRARY_SONGS_JSON =
 	"{\"id\":\"l5abc\",\"type\":\"library-songs\",\"attributes\":{"
 	"\"name\":\"Owned Song\",\"artistName\":\"Owned Artist\","
 	"\"albumName\":\"Owned Album\",\"durationInMillis\":200000,"
-	"\"playParams\":{\"id\":\"l5abc\",\"kind\":\"song\",\"isLibrary\":true}}},"
+	"\"playParams\":{\"id\":\"l5abc\",\"catalogId\":\"555555\",\"kind\":\"song\",\"isLibrary\":true}}},"
 	"{\"id\":\"l6def\",\"type\":\"library-songs\",\"attributes\":{"
 	"\"name\":\"Thin Song\",\"artistName\":\"X\",\"albumName\":\"Y\"}}]}";
 
@@ -108,6 +108,37 @@ static const char *NO_LYRICS_JSON = "{\"data\":[]}";
 
 static const char *STOREFRONT_JSON =
 	"{\"data\":[{\"id\":\"jp\",\"type\":\"storefronts\"}]}";
+static const char *RECOMMENDATIONS_JSON =
+	"{\"data\":[{\"id\":\"rec1\",\"type\":\"personal-recommendation\",\"attributes\":"
+	"{\"kind\":\"music-recommendations\",\"title\":{\"stringForDisplay\":\"Test Shelf\"}},"
+	"\"relationships\":{\"contents\":{\"data\":[{\"id\":\"1633175206\",\"type\":\"albums\","
+	"\"attributes\":{\"name\":\"Shelf Album\",\"artistName\":\"Shelf Artist\","
+	"\"artwork\":{\"url\":\"https://is1.example/{w}x{h}bb.jpg\"},\"playParams\":{\"id\":\"1633175206\",\"kind\":\"album\"}}}]}}},"
+	"{\"id\":\"rec2\",\"type\":\"personal-recommendation\",\"attributes\":"
+	"{\"kind\":\"music-recommendations\",\"title\":{\"stringForDisplay\":\"Stations\"}},"
+	"\"relationships\":{\"contents\":{\"data\":[{\"id\":\"ra.test\",\"type\":\"stations\","
+	"\"attributes\":{\"name\":\"Test Station\",\"artwork\":{\"url\":\"https://is1.example/{w}x{h}bb.jpg\"}}}]}}}]}";
+
+static const char *CHARTS_JSON =
+	"{\"results\":{\"songs\":[{\"name\":\"Top Songs\",\"data\":[{\"id\":\"900\",\"type\":\"songs\","
+	"\"attributes\":{\"name\":\"Chart Song\",\"artistName\":\"Chart Artist\"}}]}],"
+	"\"albums\":[{\"name\":\"Top Albums\",\"data\":[{\"id\":\"901\",\"type\":\"albums\","
+	"\"attributes\":{\"name\":\"Chart Album\",\"artistName\":\"Chart Artist\"}}]}],"
+	"\"playlists\":[{\"name\":\"Top Playlists\",\"data\":[{\"id\":\"pl.chart\",\"type\":\"playlists\","
+	"\"attributes\":{\"name\":\"Chart Playlist\",\"curatorName\":\"Apple Music\"}}]}]}}";
+
+static const char *RECENT_STATIONS_JSON =
+	"{\"data\":[{\"id\":\"ra.test\",\"type\":\"stations\",\"attributes\":"
+	"{\"name\":\"Test Station\",\"artwork\":{\"url\":\"https://is1.example/{w}x{h}bb.jpg\"}}}]}";
+
+static const char *STATION_TRACKS_JSON =
+	"{\"data\":[{\"id\":\"777\",\"type\":\"songs\",\"attributes\":"
+	"{\"name\":\"Station Song\",\"artistName\":\"Station Artist\",\"playParams\":{\"id\":\"777\",\"kind\":\"song\"}}}]}";
+
+static const char *LIBRARY_SONG_RESOLVED_JSON =
+	"{\"data\":{\"id\":\"i.lib1\",\"type\":\"library-songs\",\"attributes\":"
+	"{\"name\":\"Owned Song\",\"playParams\":{\"catalogId\":\"555555\",\"id\":\"i.lib1\"}}}}";
+
 
 static const char *BAD_TEXT = "<html>gateway timeout</html>";
 
@@ -195,20 +226,32 @@ static void *http_serve(void *arg) {
 			body = LIBRARY_SONGS_JSON;
 		} else if (strstr(req, "/v1/catalog/jp/playlists/") && strstr(req, "/tracks")) {
 			body = PLAYLIST_TRACKS_JSON;
-		} else if (strstr(req, "/v1/catalog/ghosttown/")) {
+		} else if (strstr(req, "/v1/catalog/gt/")) {
 			// no answer at all: the socket just closes, which the
 			// transport reads as silence
-		} else if (strstr(req, "/v1/catalog/failtown/")) {
+		} else if (strstr(req, "/v1/catalog/ft/")) {
 			status = 500;
 			body = BAD_TEXT;
-		} else if (strstr(req, "/v1/catalog/notfound/")) {
+		} else if (strstr(req, "/v1/catalog/nf/")) {
 			status = 404;
 			body = BAD_TEXT;
-		} else if (strstr(req, "/v1/catalog/badjson/")) {
+		} else if (strstr(req, "/v1/catalog/bj/")) {
 			body = BAD_TEXT;
 		} else if (strstr(req, "/v1/catalog/") && strstr(req, "/albums/") &&
 				   strstr(req, "/tracks")) {
 			body = ALBUM_TRACKS_JSON;
+		} else if (strstr(req, "/v1/me/recommendations")) {
+			body = RECOMMENDATIONS_JSON;
+		} else if (strstr(req, "/v1/catalog/jp/charts")) {
+			body = CHARTS_JSON;
+		} else if (strstr(req, "/v1/me/recent/radio-stations")) {
+			body = RECENT_STATIONS_JSON;
+		} else if (strstr(req, "/v1/me/stations/next-tracks/ra.test")) {
+			body = STATION_TRACKS_JSON;
+		} else if (strstr(req, "/v1/me/library/songs/i.lib1") && !strstr(req, "/tracks")) {
+			body = LIBRARY_SONG_RESOLVED_JSON;
+		} else if (strstr(req, "/v1/me/library/songs/i.lib1/tracks")) {
+			body = LIBRARY_ALBUM_TRACKS_JSON;
 		} else if (strstr(req, "/v1/me/storefront")) {
 			body = STOREFRONT_JSON;
 		} else if (strstr(req, "/v1/catalog/us/songs/144001611/lyrics") ||
@@ -278,6 +321,7 @@ int main(void) {
 		CHECK(items[0].duration_ms == 198971);
 		CHECK(strstr(items[0].preview, "/prev/144001611.m4a") != NULL);
 		CHECK(strcmp(items[0].album_id, "1648875799") == 0);
+		CHECK(strcmp(items[0].play_id, "144001611") == 0);
 	}
 
 	// --- the search, albums: the pill's other three kinds ----------------
@@ -442,14 +486,16 @@ int main(void) {
 	// the default storefront follows the player's language, whatever the
 	// device's language file set: the code the mapping answers with is the
 	// one the URL carries
-	const char *own = ampapi_default_storefront();
-	CHECK(own && own[0]);
 	CHECK(ampapi_collection(dev, user, "", false, AMPAPI_COLLECTION_ALBUM, "1", items, 8,
 							error, sizeof(error)) >= 0);
 	last_path(path, sizeof(path));
-	char expect[96];
-	snprintf(expect, sizeof(expect), "/v1/catalog/%s/albums/1/tracks", own);
-	CHECK(strstr(path, expect) != NULL);
+	CHECK(strstr(path, "/v1/catalog/jp/albums/1/tracks") != NULL);
+	// A legacy Store-Front value in the old config is not a catalog code:
+	// it must resolve through /v1/me/storefront instead of causing HTTP 400.
+	CHECK(ampapi_collection(dev, user, "143462-1,31", false, AMPAPI_COLLECTION_ALBUM, "1",
+							items, 8, error, sizeof(error)) >= 0);
+	last_path(path, sizeof(path));
+	CHECK(strstr(path, "/v1/catalog/jp/albums/1/tracks") != NULL);
 
 	// --- the guards: ids that would bend the path -------------------------
 	CHECK(ampapi_collection(dev, user, "us", false, AMPAPI_COLLECTION_ALBUM, "ab/cd", items, 8,
@@ -467,22 +513,22 @@ int main(void) {
 	// --- the API's own failures -------------------------------------------
 	// a 5xx the transport refuses outright: the failure is -1, not an API
 	// error, and the message says the server answered by saying no
-	count = ampapi_collection(dev, user, "failtown", false, AMPAPI_COLLECTION_ALBUM, "1", items,
+	count = ampapi_collection(dev, user, "ft", false, AMPAPI_COLLECTION_ALBUM, "1", items,
 							  8, error, sizeof(error));
 	CHECK(count == -1);
 	CHECK(error[0] != '\0');
 	// a 4xx carries its error body through: the status lands in the message
-	count = ampapi_collection(dev, user, "notfound", false, AMPAPI_COLLECTION_ALBUM, "1", items,
+	count = ampapi_collection(dev, user, "nf", false, AMPAPI_COLLECTION_ALBUM, "1", items,
 							  8, error, sizeof(error));
 	CHECK(count == -2);
 	CHECK(strcmp(error, "ampapi_http_404") == 0);
 	// a body that is not the JSON it promised reads as a bad body
-	count = ampapi_collection(dev, user, "badjson", false, AMPAPI_COLLECTION_ALBUM, "1", items,
+	count = ampapi_collection(dev, user, "bj", false, AMPAPI_COLLECTION_ALBUM, "1", items,
 							  8, error, sizeof(error));
 	CHECK(count == -2);
 	CHECK(strcmp(error, "ampapi_bad_json") == 0);
 	// a path nothing serves closes the socket: the transport's failure
-	count = ampapi_collection(dev, user, "ghosttown", false, AMPAPI_COLLECTION_ALBUM, "1",
+	count = ampapi_collection(dev, user, "gt", false, AMPAPI_COLLECTION_ALBUM, "1",
 							  items, 8, error, sizeof(error));
 	CHECK(count == -1);
 
@@ -492,6 +538,56 @@ int main(void) {
 	CHECK(ampapi_search_kind(dev, "", "us", AMPAPI_SONGS, "x", items, 8, error,
 							 sizeof(error)) == -1);
 	CHECK(ampapi_library_kind(dev, user, AMPAPI_SONGS, items, 0, error, sizeof(error)) == -1);
+
+
+	// --- library play_id and Android app tabs -----------------------------
+	// Library resources carry playParams.catalogId for webPlayback.
+	// (tested through the direct stub endpoint below via the fake server)
+	// The search/library row above already verifies catalog play_id.
+
+	// Home recommendations -> shelves with album and station cards.
+	ampapi_shelf_t shelves[6];
+	memset(shelves, 0, sizeof(shelves));
+	count = ampapi_home(dev, user, shelves, 6, 8, error, sizeof(error));
+	CHECK(count == 2);
+	if (count == 2) {
+		CHECK(strcmp(shelves[0].title, "Test Shelf") == 0);
+		CHECK(strcmp(shelves[0].items[0].type, "albums") == 0);
+		CHECK(strcmp(shelves[0].items[0].id, "1633175206") == 0);
+		CHECK(strcmp(shelves[1].items[0].type, "stations") == 0);
+	}
+	// New: live charts.
+	memset(shelves, 0, sizeof(shelves));
+	count = ampapi_new_releases(dev, user, "143462-1,31", shelves, 6, 8, error,
+								sizeof(error));
+	CHECK(count == 3);
+	if (count == 3) {
+		CHECK(strcmp(shelves[0].title, "Top Songs") == 0);
+		CHECK(strcmp(shelves[0].items[0].title, "Chart Song") == 0);
+		CHECK(strcmp(shelves[1].items[0].type, "albums") == 0);
+		CHECK(strcmp(shelves[2].items[0].id, "pl.chart") == 0);
+	}
+	// Radio: recent stations + station shelves from recommendations.
+	memset(shelves, 0, sizeof(shelves));
+	count = ampapi_radio(dev, user, shelves, 6, 8, error, sizeof(error));
+	CHECK(count >= 2);
+	if (count >= 2) {
+		CHECK(strcmp(shelves[0].title, "amp_recent_stations") == 0);
+		CHECK(strcmp(shelves[0].items[0].id, "ra.test") == 0);
+	}
+	// Station next tracks (Android POST endpoint).
+	ampapi_song_t station_song;
+	memset(&station_song, 0, sizeof(station_song));
+	count = ampapi_station_tracks(dev, user, "ra.test", &station_song, 1, error, sizeof(error));
+	CHECK(count == 1);
+	if (count == 1) {
+		CHECK(strcmp(station_song.play_id, "777") == 0);
+	}
+	// Library song lookup resolves a library id to its catalog Adam ID.
+	CHECK(ampapi_library_kind(dev, user, AMPAPI_SONGS, items, 8, error, sizeof(error)) >= 0);
+	if (items[0].id[0]) {
+		CHECK(strcmp(items[0].play_id, "555555") == 0);
+	}
 
 	shutdown(lfd, SHUT_RDWR);
 	close(lfd);

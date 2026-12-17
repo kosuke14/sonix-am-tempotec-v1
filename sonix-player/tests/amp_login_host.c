@@ -111,6 +111,92 @@ int main(int argc, char **argv) {
 		printf("logout: done\n");
 		return 0;
 	}
-	fprintf(stderr, "usage: %s signin|2fa <code>|check|logout\n", argv[0]);
+	if (strcmp(mode, "home") == 0 || strcmp(mode, "new") == 0 ||
+		strcmp(mode, "radio") == 0) {
+		ampnative_me_t me;
+		if (!ampnative_me(&me, error, sizeof(error))) {
+			printf("%s: me failed %.120s\n", mode, error);
+			return 1;
+		}
+		ampapi_shelf_t shelves[6];
+		memset(shelves, 0, sizeof(shelves));
+		int n = strcmp(mode, "home") == 0
+					? ampapi_home(me.dev_token, me.music_user_token, shelves, 6, 8, error,
+								  sizeof(error))
+				: strcmp(mode, "new") == 0
+					? ampapi_new_releases(me.dev_token, me.music_user_token, NULL, shelves, 6, 8,
+										  error, sizeof(error))
+					: ampapi_radio(me.dev_token, me.music_user_token, shelves, 6, 8, error,
+								   sizeof(error));
+		printf("%s: n=%d error=%.120s\n", mode, n, error);
+		for (int i = 0; i < n && i < 6; i++) {
+			printf("  shelf[%d] '%s' kind=%s count=%d\n", i, shelves[i].title, shelves[i].kind,
+				   shelves[i].count);
+			for (int j = 0; j < shelves[i].count && j < 2; j++) {
+				ampapi_card_t *c = &shelves[i].items[j];
+				printf("    %s id=%s play=%s title=%.60s\n", c->type, c->id, c->play_id,
+					   c->title);
+			}
+		}
+		memset(&me, 0, sizeof(me));
+		return n < 0 ? 1 : 0;
+	}
+	if (strcmp(mode, "search") == 0 && argc > 3) {
+		ampnative_me_t me;
+		if (!ampnative_me(&me, error, sizeof(error))) {
+			return 1;
+		}
+		ampapi_song_t songs[5];
+		memset(songs, 0, sizeof(songs));
+		int n = ampapi_search_kind(me.dev_token, me.music_user_token, NULL, argv[2], argv[3],
+								   songs, 5, error, sizeof(error));
+		printf("search: n=%d error=%.120s\n", n, error);
+		if (n > 0) {
+			printf("  first id=%s play_id=%s title=%.60s\n", songs[0].id, songs[0].play_id,
+				   songs[0].title);
+		}
+		memset(&me, 0, sizeof(me));
+		return n < 0 ? 1 : 0;
+	}
+	if (strcmp(mode, "library") == 0 && argc > 2) {
+		ampnative_me_t me;
+		if (!ampnative_me(&me, error, sizeof(error))) {
+			return 1;
+		}
+		ampapi_song_t songs[5];
+		memset(songs, 0, sizeof(songs));
+		int n = ampapi_library_kind(me.dev_token, me.music_user_token, argv[2], songs, 5, error,
+									sizeof(error));
+		printf("library %s: n=%d error=%.120s\n", argv[2], n, error);
+		if (n > 0) {
+			printf("  first id=%s play_id=%s title=%.60s\n", songs[0].id, songs[0].play_id,
+				   songs[0].title);
+			char url[640] = "";
+			int pr = ampapi_playback(me.dev_token, me.music_user_token,
+									 songs[0].play_id[0] ? songs[0].play_id : songs[0].id, url,
+									 sizeof(url), NULL, 0, error, sizeof(error));
+			printf("  playback r=%d url=%d error=%.120s\n", pr, url[0] ? 1 : 0, error);
+		}
+		memset(&me, 0, sizeof(me));
+		return n < 0 ? 1 : 0;
+	}
+	if (strcmp(mode, "station") == 0 && argc > 2) {
+		ampnative_me_t me;
+		if (!ampnative_me(&me, error, sizeof(error))) {
+			return 1;
+		}
+		ampapi_song_t songs[10];
+		memset(songs, 0, sizeof(songs));
+		int n = ampapi_station_tracks(me.dev_token, me.music_user_token, argv[2], songs, 10,
+									  error, sizeof(error));
+		printf("station: n=%d error=%.120s\n", n, error);
+		if (n > 0) {
+			printf("  first id=%s play_id=%s title=%.60s\n", songs[0].id, songs[0].play_id,
+				   songs[0].title);
+		}
+		memset(&me, 0, sizeof(me));
+		return n < 0 ? 1 : 0;
+	}
+	fprintf(stderr, "usage: %s signin|2fa <code>|check|logout|home|new|radio|search <kind> <term>|library <kind>|station <id>\n", argv[0]);
 	return 1;
 }
