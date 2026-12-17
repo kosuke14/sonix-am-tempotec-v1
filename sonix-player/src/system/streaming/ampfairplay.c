@@ -357,6 +357,18 @@ static void aes128_decrypt_block(uint8_t s[16], const uint8_t rk[176]) {
 	}
 }
 
+void ampfairplay_aes128_encrypt_block(const uint8_t key[16], uint8_t block[16]) {
+	uint8_t rk[176];
+	aes128_expand_key(key, rk);
+	aes128_encrypt_block(block, rk);
+}
+
+void ampfairplay_aes128_decrypt_block(const uint8_t key[16], uint8_t block[16]) {
+	uint8_t rk[176];
+	aes128_expand_key(key, rk);
+	aes128_decrypt_block(block, rk);
+}
+
 static void aes128_ecb_encrypt(const uint8_t key[16], uint8_t *buf, size_t len) {
 	uint8_t rk[176];
 	aes128_expand_key(key, rk);

@@ -560,6 +560,25 @@ $(BUILD)/test_ampapi: $(AMPI_SRC) $(ROOT)/src/system/streaming/ampapi.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(AMPI_SRC) $(LDFLAGS) $(LDLIBS)
 
+# Android Store sign-in: SAP, ADI/Store provisioning, AMD and token vectors.
+# The core protocol is checked offline against fixed reference vectors.
+AMPSTORE_SRC = test_ampstore_core.c $(ROOT)/src/system/streaming/ampstore_tables.c \
+               $(FAIRPLAY_SRC) $(ROOT)/src/system/core/base64.c \
+               $(ROOT)/src/system/core/json.c $(ROOT)/src/system/account/bignum.c \
+               $(ROOT)/src/system/account/plistxml.c \
+               $(ROOT)/src/system/image/tinfl.c $(ROOT)/src/system/image/png_scaled.c \
+               $(ROOT)/src/system/net/http.c $(ROOT)/src/system/net/tls.c \
+               $(ROOT)/src/system/core/config.c $(ROOT)/src/system/core/md5.c
+.PHONY: ampstore
+ampstore: $(BUILD)/test_ampstore_core
+	$(BUILD)/test_ampstore_core
+
+$(BUILD)/test_ampstore_core: $(AMPSTORE_SRC) $(ROOT)/src/system/streaming/ampstore.c \
+                             $(ROOT)/src/system/streaming/ampstore.h \
+                             $(ROOT)/src/system/streaming/ampstore_tables.h
+	@mkdir -p $(BUILD)
+	$(CC) $(CPPFLAGS) $(CFLAGS) -o $@ $(AMPSTORE_SRC) $(LDFLAGS) $(LDLIBS)
+
 AMPS_SRC = test_ampstream.c ampstubs.c support.c $(ROOT)/src/system/streaming/ampstream.c \
            $(ROOT)/src/system/streaming/amphls.c $(ROOT)/src/system/streaming/ampfp4.c \
            $(ROOT)/src/system/streaming/streambridge.c \

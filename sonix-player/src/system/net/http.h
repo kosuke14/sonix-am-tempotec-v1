@@ -145,6 +145,12 @@ typedef struct {
 	char *collect_header;
 	size_t collect_header_size;
 
+	// Optional raw final-response header block, NUL terminated, for callers
+	// that need several headers at once (Android Store sign-in: AMD action/data,
+	// storefront, pod, Set-Cookie).
+	char *collect_headers;
+	size_t collect_headers_size;
+
 } http_req_t;
 
 // Like http_get_ex(), but with the method and body chosen by the caller.

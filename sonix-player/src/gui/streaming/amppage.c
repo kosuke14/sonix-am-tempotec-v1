@@ -736,8 +736,8 @@ static void test_cb(lv_event_t *e) {
 }
 
 // The whole sign-in runs from this device: the Apple ID and password typed
-// here and the 2FA code Apple sends typed here, with the native GrandSlam
-// and Store session doing the network legwork for this session.
+// here and the 2FA code Apple sends typed here, with the native Android Store
+// flow doing the network legwork for this session.
 // Sign-in happens on its own screen, the qobuz page's shape: two fields, the
 // password shown as dots from the first keystroke with an eye to reveal, and
 // the remember switch under them. The keyboard's ok starts the flow.

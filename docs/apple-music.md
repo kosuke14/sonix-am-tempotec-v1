@@ -13,9 +13,8 @@ player.
 - An **Apple Music subscription** (catalog browse and the thirty-second
   previews work without one; full tracks decrypt subscriber streams only).
 - Wi-Fi on the V1.
-- Reachable anisette machine data. The player provisions it through the
-  built-in anisette service (with automatic fallbacks); `[applemusic]
-  anisette_url` overrides the server.
+- No external provisioning service or PC: the player derives its Android
+  device identity and provisions its local ADI/Store profile itself.
 
 ## Setup
 
@@ -26,13 +25,22 @@ player.
 3. The account row shows whose session is live; **Sign out** ends it and clears
    the remembered credentials if **Remember password** was on.
 
-The sign-in runs on the V1 itself: GrandSlam (Apple's SRP authentication) with
-the anisette machine data, plus the native Store session
-(`auth.itunes.apple.com/auth/v1/native/fast/`) that produces the cookies the
-FairPlay `/music/fps` endpoint requires. The password lives in memory only
-while the flow runs, unless **Remember password** is on — then it is written
-`0600` to a private device-local file, never to the card. The session state
-lives under `.local/amp-account/session.txt`.
+The sign-in runs on the V1 itself and speaks the Android Apple Music app
+(6.5.3) flow in C: it fetches Apple's bag, opens a SAP setup session with the
+setup certificate, signs the Store login plist with `X-Apple-ActionSignature`,
+provisions the local ADI/Store profile (`amd-finish-provisioning`) and sends
+the resulting AMD headers (`X-Apple-AMD` / `X-Apple-AMD-M`, OTP) to the Store
+login endpoint. The Store session's cookies, DSID, password token and
+Store-Front are then exchanged for the AMP developer token
+(`sf-api-token-service`) and media-user token (`createMusicToken`), which
+drive catalog, lyrics and playback requests. The FairPlay `/music/fps` call
+uses the same Store cookies, AMD headers and SAP action signature.
+
+The password lives in memory only while the flow runs, unless **Remember
+password** is on — then it is written `0600` to a private device-local file,
+never to the card. The Store session lives under
+`.local/amp-account/session.txt`; the local Android device identity and
+provisioned Store profile live under `.local/amp-account/device.txt`.
 
 ## Playback pipeline
 
@@ -108,6 +116,5 @@ E-AC-3 playback works from Apple's HLS stream and from M4A/MP4 containers
   country must match for the library tabs to fill.
 - OpenJOC renders the 5.1.4 speaker layout to stereo with the Spatial Audio
   filter; the optional HRTF binaural assets are not bundled.
-- Network playback depends on Apple's endpoints and on reachable anisette
-  provisioning; a Store session can be invalidated server-side, in which case
-  sign out and sign in again.
+- Network playback depends on Apple's endpoints; a Store session can be
+  invalidated server-side, in which case sign out and sign in again.

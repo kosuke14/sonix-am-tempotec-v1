@@ -52,6 +52,10 @@ void ampfairplay_decrypt_sample(const ampfairplay_key_t *key, uint8_t *data, siz
 // fixtures (whole 16-byte blocks only).
 void ampfairplay_encrypt_sample(const ampfairplay_key_t *key, uint8_t *data, size_t len);
 
+// Raw AES-128 block helpers shared with the native Store/SAP sign-in.
+void ampfairplay_aes128_encrypt_block(const uint8_t key[16], uint8_t block[16]);
+void ampfairplay_aes128_decrypt_block(const uint8_t key[16], uint8_t block[16]);
+
 // Exposed for host tests: the client-side D(R2) derivation.
 void ampfairplay_dask(const uint8_t r2[21], uint8_t dask[16]);
 

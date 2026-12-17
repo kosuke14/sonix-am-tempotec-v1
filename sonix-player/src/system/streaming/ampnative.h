@@ -5,13 +5,15 @@
 #include <stddef.h>
 #include <stdint.h>
 
-// The native sign-in: the GrandSlam flow, the anisette machine data and the
-// Store session, run on the player itself. Nothing translated -- the same
-// requests a Mac's AuthKit sends, made with the player's own sockets.
+// The native sign-in: the Android Apple Music Store flow (SAP action signing,
+// local ADI/Store provisioning, AMD headers) and the media token exchange,
+// run on the player itself. Nothing translated -- the same requests the
+// Android app sends, made with the player's own sockets.
 //
-// What a sign-in leaves behind on the card is the session: the identity
-// (adsid + GsIdmsToken), the session keys, and the music app token they
-// vouch for. The music token is what the per-account catalog answers need.
+// What a sign-in leaves behind on the card is the session: the Store identity
+// (DSID, password token, Store-Front, cookies), the device GUID/user agent,
+// and the developer + media-user tokens minted from it. Those tokens are what
+// the per-account catalog, lyrics and playback answers need.
 
 typedef enum {
 	AMPNATIVE_OK = 0,   // signed in, no second factor asked
@@ -51,7 +53,7 @@ void ampnative_logout(void);
 typedef struct {
 	char dev_token[2048];
 	char music_user_token[2048];
-	char dsid[64];
+	char dsid[128];
 	bool authenticated;
 } ampnative_me_t;
 bool ampnative_me(ampnative_me_t *out, char *error, size_t error_size);

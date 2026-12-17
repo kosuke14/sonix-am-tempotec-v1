@@ -1,9 +1,10 @@
 // Manual native-account harness for the host: reads the credentials file
-// privately, drives the native GrandSlam + Store sign-in/2FA, and prints only
+// privately, drives the native Android Store sign-in/2FA, and prints only
 // status lines (never the credentials or tokens). Used by the real-account
 // end-to-end checks in hostplay.mk; not a CI test.
 #include "src/system/streaming/ampapi.h"
 #include "src/system/streaming/ampkey.h"
+#include "src/system/streaming/ampstore.h"
 #include "src/system/streaming/ampnative.h"
 #include "src/system/streaming/anisette.h"
 #include "src/system/core/config.h"
@@ -81,6 +82,15 @@ int main(int argc, char **argv) {
 		}
 		printf("2fa: FAILED r=%d %s\n", (int)r, error);
 		return 1;
+	}
+	if (strcmp(mode, "amd") == 0) {
+		char amd[256] = "", amdm[256] = "", e[128] = "";
+		if (!ampstore_amd_headers(amd, sizeof(amd), amdm, sizeof(amdm), e, sizeof(e))) {
+			fprintf(stderr, "amd failed: %s\n", e);
+			return 1;
+		}
+		printf("amd=%s\namdm=%s\n", amd, amdm);
+		return 0;
 	}
 	if (strcmp(mode, "fps") == 0 && argc > 3) {
 		ampfairplay_key_t key;

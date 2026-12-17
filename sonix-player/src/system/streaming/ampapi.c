@@ -330,11 +330,11 @@ static bool ampapi_catalog_master(const char *dev_token, const char *music_user_
 		free(resp);
 		return false;
 	}
-	free(resp);
 	int tok = json_path(&doc, json_root(&doc),
 						"data.0.attributes.extendedAssetUrls.enhancedHls");
 	bool ok = tok >= 0 && json_str_exact(&doc, tok, out, out_size) && out[0];
 	json_free(&doc);
+	free(resp);
 	return ok;
 }
 
@@ -396,12 +396,12 @@ int ampapi_playback(const char *dev_token, const char *music_user_token,
 		snprintf(error, error_size, "ampapi_bad_json");
 		return -2;
 	}
-	free(resp);
 	int root = json_root(&doc);
 	int songs = json_get(&doc, root, "songList");
 	int first = songs >= 0 ? json_at(&doc, songs, 0) : -1;
 	if (first < 0) {
 		json_free(&doc);
+		free(resp);
 		snprintf(error, error_size, "ampapi_no_song");
 		return -2;
 	}
@@ -434,6 +434,7 @@ int ampapi_playback(const char *dev_token, const char *music_user_token,
 		}
 	}
 	json_free(&doc);
+	free(resp);
 	if (!got && playlist_url && playlist_size) {
 		got = ampapi_catalog_master(dev_token, music_user_token, adam_id, playlist_url,
 									playlist_size, error, error_size);

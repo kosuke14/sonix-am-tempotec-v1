@@ -16,6 +16,8 @@ BUILD := .build/hostplay
 AMPNATIVE_HOST_SRC = $(ROOT)/src/system/streaming/ampapi.c \
                      $(ROOT)/src/system/streaming/ampkey.c \
                      $(ROOT)/src/system/streaming/ampnative.c \
+                     $(ROOT)/src/system/streaming/ampstore.c \
+                     $(ROOT)/src/system/streaming/ampstore_tables.c \
                      $(ROOT)/src/system/streaming/anisette.c \
                      $(ROOT)/src/system/account/gsa.c \
                      $(ROOT)/src/system/account/srp.c \

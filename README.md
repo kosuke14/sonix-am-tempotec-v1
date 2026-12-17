@@ -667,7 +667,7 @@ See [setup, security, quality and validation notes](docs/jellyfin.md).
 
 ## Apple Music
 
-**Streaming → Apple Music** signs in with a normal **Apple ID** — username, password, and the two-factor code Apple shows on your other devices. No app-specific password: the native GrandSlam SRP sign-in and native Store session run on the V1 itself, with anisette provisioning through the configured anisette service. Credentials stay in memory unless **Remember password** is on (written `0600` to a private device-local file); the session lives under `.local/amp-account/session.txt`.
+**Streaming → Apple Music** signs in with a normal **Apple ID** — username, password, and the two-factor code Apple shows on your other devices. No app-specific password and no external anisette service: the native C sign-in speaks the Android Apple Music app flow (SAP action signing, local ADI/Store provisioning, AMD headers, Store session, AMP token exchange) on the V1 itself. Credentials stay in memory unless **Remember password** is on (written `0600` to a private device-local file); the session lives under `.local/amp-account/session.txt`.
 
 **Catalog and library:** search Apple's catalog and your own library — songs, albums, artists and playlists. Signed out, the token-free catalog plays thirty-second previews; signed in, full tracks stream natively, and any track or album can be **kept on the card** as a normal, seekable file under `Music/Apple Music` (track menu → **Keep on card**).
 
