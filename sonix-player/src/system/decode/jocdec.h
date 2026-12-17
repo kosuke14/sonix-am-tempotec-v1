@@ -16,6 +16,11 @@ typedef struct jocdec jocdec_t;
 // True when this binary was linked with the OpenJOC C ABI.
 bool jocdec_available(void);
 
+// Sets the OpenJOC fast-DSP environment flags if not already set. Call once
+// from single-threaded startup (audio_init) so jocdec_open() never calls
+// setenv() concurrently with other threads calling getenv().
+void jocdec_init(void);
+
 // Feed one complete access unit to OpenJOC's classifier. Returns true when it
 // positively admits it as E-AC-3 JOC. Cheap: no render session is created.
 bool joc_probe_au(const uint8_t *au, size_t len);
