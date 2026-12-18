@@ -9,6 +9,7 @@
 #include "src/system/core/config.h"
 #include "src/system/core/lang.h"
 #include "src/system/core/utils.h"
+#include "src/system/library/lyrics.h"
 #include "src/system/device/system.h"
 #include "src/gui/shell/gui.h"
 #include "src/system/net/http.h"
@@ -198,6 +199,208 @@ static bool fetch_url_slice(const char *url, const char *extra_headers, uint64_t
 	buf[got] = '\0';
 	*out = buf;
 	*out_len = got;
+	return true;
+}
+
+// ---------------------------------------------------------------------------
+// lyrics: Apple's TTML -> LRC text and the M4A ©lyr metadata atom
+// ---------------------------------------------------------------------------
+
+static uint32_t keep_be32(const uint8_t *p) {
+	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+
+static void keep_put32(uint8_t *p, uint32_t v) {
+	p[0] = (uint8_t)(v >> 24);
+	p[1] = (uint8_t)(v >> 16);
+	p[2] = (uint8_t)(v >> 8);
+	p[3] = (uint8_t)v;
+}
+
+// Serialises the parsed Apple TTML to ordinary LRC (plain text when the
+// document was not timed) so the downloaded M4A carries lyrics the player's
+// metadata reader and every standard tag reader can display.
+static char *keep_ttml_to_lrc(const char *ttml) {
+	lyrics_t parsed;
+	if (!ttml || !ttml[0] || !lyrics_from_ttml(ttml, &parsed)) {
+		return NULL;
+	}
+	size_t need = 1;
+	for (int i = 0; i < parsed.count; i++) {
+		const char *text = parsed.lines[i].text ? parsed.lines[i].text : "";
+		need += 24 + strlen(text);
+		if (need > 1024 * 1024) {
+			lyrics_free(&parsed);
+			return NULL;
+		}
+	}
+	char *out = malloc(need);
+	if (!out) {
+		lyrics_free(&parsed);
+		return NULL;
+	}
+	size_t used = 0;
+	for (int i = 0; i < parsed.count; i++) {
+		if (parsed.synced) {
+			int ms = parsed.lines[i].ms >= 0 ? parsed.lines[i].ms : 0;
+			used += (size_t)snprintf(out + used, need - used, "[%02d:%02d.%02d]",
+									 ms / 60000, (ms / 1000) % 60, (ms % 1000) / 10);
+		}
+		const char *text = parsed.lines[i].text ? parsed.lines[i].text : "";
+		for (const char *p = text; *p && used + 2 < need; p++) {
+			out[used++] = (*p == '\r' || *p == '\n') ? ' ' : *p;
+		}
+		out[used++] = '\n';
+	}
+	out[used] = '\0';
+	lyrics_free(&parsed);
+	return used > 1 ? out : (free(out), NULL);
+}
+
+// Fetch Apple Music's lyrics for `song`, quietly returning NULL when the track
+// has none or the request fails. Runs on the low-priority download worker, so
+// it does not disturb the currently playing stream.
+static char *keep_fetch_lyrics(const ampapi_song_t *song) {
+	if (!song) {
+		return NULL;
+	}
+	const char *sid = song->play_id[0] ? song->play_id : song->id;
+	if (!sid || !sid[0]) {
+		return NULL;
+	}
+	ampnative_me_t me;
+	memset(&me, 0, sizeof(me));
+	char error[192] = "";
+	if (!ampnative_me(&me, error, sizeof(error))) {
+		memset(&me, 0, sizeof(me));
+		return NULL;
+	}
+	char *ttml = NULL;
+	int rc = ampapi_lyrics(me.dev_token, me.music_user_token, NULL, sid, &ttml, error,
+						   sizeof(error));
+	memset(&me, 0, sizeof(me));
+	if (rc != 0 || !ttml || !ttml[0]) {
+		free(ttml);
+		return NULL;
+	}
+	char *lrc = keep_ttml_to_lrc(ttml);
+	free(ttml);
+	return lrc;
+}
+
+// Inserts a standard iTunes-style moov/udta/meta/hdlr/ilst/©lyr/data atom into
+// the plain init buffer before the scaffold is written. The audio tables and
+// moov->trak offsets are untouched; only the moov and its existing udta grow
+// by this one metadata box.
+static bool keep_embed_lyrics(uint8_t **init_out, size_t *len_out, const char *lyrics,
+							  char *error, size_t error_size) {
+	if (!init_out || !*init_out || !len_out || !lyrics || !lyrics[0]) {
+		return false;
+	}
+	size_t lyric_len = strlen(lyrics);
+	if (lyric_len > 2 * 1024 * 1024) {
+		snprintf(error, error_size, "amp_lyrics_too_large");
+		return false;
+	}
+	const size_t hdlr_len = 33;
+	const size_t data_len = 16 + lyric_len;
+	const size_t item_len = 8 + data_len;
+	const size_t ilst_len = 8 + item_len;
+	const size_t meta_len = 8 + 4 + hdlr_len + ilst_len;
+	uint8_t *meta = calloc(1, meta_len);
+	if (!meta) {
+		snprintf(error, error_size, "amp_out_of_memory");
+		return false;
+	}
+	size_t at = 0;
+	keep_put32(meta + at, (uint32_t)meta_len);
+	memcpy(meta + at + 4, "meta", 4);
+	at += 8;
+	// meta FullBox version/flags: already zero.
+	at += 4;
+	keep_put32(meta + at, (uint32_t)hdlr_len);
+	memcpy(meta + at + 4, "hdlr", 4);
+	memcpy(meta + at + 16, "mdir", 4);
+	at += hdlr_len;
+	keep_put32(meta + at, (uint32_t)ilst_len);
+	memcpy(meta + at + 4, "ilst", 4);
+	at += 8;
+	keep_put32(meta + at, (uint32_t)item_len);
+	meta[at + 4] = 0xA9;
+	memcpy(meta + at + 5, "lyr", 3);
+	at += 8;
+	keep_put32(meta + at, (uint32_t)data_len);
+	memcpy(meta + at + 4, "data", 4);
+	keep_put32(meta + at + 8, 1);  // UTF-8 text
+	keep_put32(meta + at + 12, 0); // locale
+	memcpy(meta + at + 16, lyrics, lyric_len);
+
+	uint8_t *buf = *init_out;
+	size_t len = *len_out;
+	size_t off = 0, moov_off = 0, moov_size = 0;
+	while (off + 8 <= len) {
+		uint32_t sz = keep_be32(buf + off);
+		if (sz < 8 || off + sz > len) {
+			break;
+		}
+		if (memcmp(buf + off + 4, "moov", 4) == 0) {
+			moov_off = off;
+			moov_size = sz;
+			break;
+		}
+		off += sz;
+	}
+	if (!moov_off) {
+		free(meta);
+		snprintf(error, error_size, "amp_init_structure");
+		return false;
+	}
+	size_t udta_off = 0, udta_size = 0;
+	off = moov_off + 8;
+	while (off + 8 <= moov_off + moov_size) {
+		uint32_t sz = keep_be32(buf + off);
+		if (sz < 8 || off + sz > moov_off + moov_size) {
+			break;
+		}
+		if (memcmp(buf + off + 4, "udta", 4) == 0) {
+			udta_off = off;
+			udta_size = sz;
+			break;
+		}
+		off += sz;
+	}
+	size_t add = meta_len + (udta_off ? 0 : 8);
+	if (len + add > 0x7fffffffUL || moov_size + add > 0xffffffffUL ||
+		(udta_off && udta_size + meta_len > 0xffffffffUL)) {
+		free(meta);
+		snprintf(error, error_size, "amp_lyrics_too_large");
+		return false;
+	}
+	uint8_t *grown = malloc(len + add);
+	if (!grown) {
+		free(meta);
+		snprintf(error, error_size, "amp_out_of_memory");
+		return false;
+	}
+	if (udta_off) {
+		size_t insert = udta_off + udta_size;
+		memcpy(grown, buf, insert);
+		memcpy(grown + insert, meta, meta_len);
+		memcpy(grown + insert + meta_len, buf + insert, len - insert);
+		keep_put32(grown + udta_off, (uint32_t)(udta_size + meta_len));
+	} else {
+		size_t insert = moov_off + moov_size;
+		memcpy(grown, buf, insert);
+		keep_put32(grown + insert, (uint32_t)(8 + meta_len));
+		memcpy(grown + insert + 4, "udta", 4);
+		memcpy(grown + insert + 8, meta, meta_len);
+		memcpy(grown + insert + 8 + meta_len, buf + insert, len - insert);
+	}
+	keep_put32(grown + moov_off, (uint32_t)(moov_size + add));
+	free(meta);
+	free(buf);
+	*init_out = grown;
+	*len_out = len + add;
 	return true;
 }
 
@@ -649,6 +852,7 @@ typedef struct {
 } ampkeep_job_t;
 
 static void *keep_worker(void *arg) {
+	thread_be_low_priority("Apple Music download");
 	ampkeep_job_t *job = arg;
 	ampapi_song_t song = job->song;
 	bool notify_result = job->notify_result;
@@ -782,6 +986,22 @@ static void *keep_worker(void *arg) {
 	}
 	free(body);
 	body = NULL;
+
+	// 2b. Apple Music lyrics, when the catalog has them, become a standard
+	// M4A ©lyr tag in the same file. A missing or failed lyrics request never
+	// fails the audio download, and the background worker runs at low priority.
+	if (ok) {
+		char *lrc = keep_fetch_lyrics(&song);
+		if (lrc && lrc[0]) {
+			char lyric_error[192] = "";
+			if (!keep_embed_lyrics(&init_plain, &init_plain_len, lrc, lyric_error,
+								   sizeof(lyric_error))) {
+				fprintf(stderr, "ampkeep: lyrics not embedded for '%s': %s\n", song.title,
+						lyric_error[0] ? lyric_error : "unknown");
+			}
+			free(lrc);
+		}
+	}
 
 	// 3. The file streams. The whole resource never sits in memory -- on the
 	// 64 MB device that is the difference between a download and a reboot.

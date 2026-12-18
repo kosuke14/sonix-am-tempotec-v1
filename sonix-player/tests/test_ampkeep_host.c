@@ -13,6 +13,7 @@
 #include "src/system/device/system.h"
 #include "src/system/core/config.h"
 #include "src/system/decode/decode.h"
+#include "src/system/library/metadata.h"
 
 #include <assert.h>
 #include <stdio.h>
@@ -70,6 +71,12 @@ int main(void) {
 		return 1;
 	}
 	printf("downloaded: %s (%lld bytes)\n", path, (long long)st.st_size);
+	char *embedded_lyrics = metadata_read_lyrics(path);
+	if (embedded_lyrics) {
+		printf("embedded lyrics: %zu bytes, starts %.48s\n", strlen(embedded_lyrics), embedded_lyrics);
+		assert(embedded_lyrics[0] != '\0');
+		free(embedded_lyrics);
+	}
 	if (st.st_size < 100000) {
 		fprintf(stderr, "downloaded file suspiciously small\n");
 		return 1;

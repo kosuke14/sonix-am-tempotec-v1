@@ -51,11 +51,19 @@ ampkeep_host: $(BUILD)/ampkeep_host
 
 $(BUILD)/ampkeep_host: test_ampkeep_host.c support.c $(CORE) $(CODEC) $(AMPDECODE_SRC) \
 					   $(AMPNATIVE_HOST_SRC) $(ROOT)/src/system/streaming/ampkeep.c \
+					   $(ROOT)/src/system/library/lyrics.c $(ROOT)/src/system/library/metadata.c \
+					   $(ROOT)/src/system/library/tagtext.c $(ROOT)/src/system/library/id3chap.c \
+					   $(ROOT)/src/system/library/oggtags.c $(ROOT)/src/system/library/vorbischap.c \
+					   $(ROOT)/src/system/library/tagdate.c $(ROOT)/src/system/library/jisx0208.c \
 					   $(ROOT)/src/system/streaming/ampkeep.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CPPFLAGS) $(CFLAGS) -DTEST_REAL_CODECS=1 -Wno-format-truncation \
 		$(shell $(PKG_CONFIG) --cflags opusfile wavpack) -o $@ test_ampkeep_host.c support.c \
 		$(ROOT)/src/system/streaming/ampkeep.c \
+		$(ROOT)/src/system/library/lyrics.c $(ROOT)/src/system/library/metadata.c \
+		$(ROOT)/src/system/library/tagtext.c $(ROOT)/src/system/library/id3chap.c \
+		$(ROOT)/src/system/library/oggtags.c $(ROOT)/src/system/library/vorbischap.c \
+		$(ROOT)/src/system/library/tagdate.c $(ROOT)/src/system/library/jisx0208.c \
 		$(CORE) $(CODEC) $(AMPDECODE_SRC) $(AMPNATIVE_HOST_SRC) $(LDFLAGS) $(LDLIBS) \
 		$(shell $(PKG_CONFIG) --static --libs opusfile wavpack) \
 		../src/system/streaming/podcastdl.c keep_stub.c
@@ -100,11 +108,19 @@ ampkeep-host-ec3: $(BUILD)/ampkeep_host_ec3
 $(BUILD)/ampkeep_host_ec3: test_ampkeep_host.c support.c $(CORE) $(CODEC) $(AMPDECODE_SRC) \
 					   $(AMPNATIVE_HOST_SRC) $(EC3_HOSTPLAY_OBJS) \
 					   $(ROOT)/src/system/streaming/ampkeep.c \
+					   $(ROOT)/src/system/library/lyrics.c $(ROOT)/src/system/library/metadata.c \
+					   $(ROOT)/src/system/library/tagtext.c $(ROOT)/src/system/library/id3chap.c \
+					   $(ROOT)/src/system/library/oggtags.c $(ROOT)/src/system/library/vorbischap.c \
+					   $(ROOT)/src/system/library/tagdate.c $(ROOT)/src/system/library/jisx0208.c \
 					   $(ROOT)/src/system/streaming/ampkeep.h
 	@mkdir -p $(BUILD)
 	$(CC) $(CPPFLAGS) -USONIX_NO_EC3 $(CFLAGS) -DTEST_REAL_CODECS=1 -Wno-format-truncation \
 		$(shell $(PKG_CONFIG) --cflags opusfile wavpack) -o $@ test_ampkeep_host.c support.c \
 		$(ROOT)/src/system/streaming/ampkeep.c \
+		$(ROOT)/src/system/library/lyrics.c $(ROOT)/src/system/library/metadata.c \
+		$(ROOT)/src/system/library/tagtext.c $(ROOT)/src/system/library/id3chap.c \
+		$(ROOT)/src/system/library/oggtags.c $(ROOT)/src/system/library/vorbischap.c \
+		$(ROOT)/src/system/library/tagdate.c $(ROOT)/src/system/library/jisx0208.c \
 		$(CORE) $(CODEC) $(AMPDECODE_SRC) $(AMPNATIVE_HOST_SRC) $(EC3_HOSTPLAY_OBJS) \
 		$(LDFLAGS) $(LDLIBS) \
 		$(shell $(PKG_CONFIG) --static --libs opusfile wavpack) \
