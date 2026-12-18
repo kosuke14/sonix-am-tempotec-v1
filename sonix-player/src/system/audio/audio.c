@@ -2838,6 +2838,10 @@ static double rebuffer_high_secs(decoder_t *dec) {
 // Seconds of music ahead of the play position, or -1 when the file is no
 // longer growing (and there is then nothing to wait for).
 static double growing_headroom_secs(decoder_t *dec, int sample_rate, uint64_t at_frame) {
+	if (decoder_is_amp_file(dec)) {
+		double ahead = -1.0;
+		return decoder_amp_headroom_secs(dec, sample_rate, &ahead) ? ahead : -1.0;
+	}
 	uint64_t reachable = decoder_seekable_limit(dec);
 	if (reachable == 0 || sample_rate <= 0) {
 		return -1.0;
@@ -2901,6 +2905,39 @@ static void rebuffer_if_starved(decoder_t *dec, int sample_rate, uint64_t at_fra
 // duration, both known), and does not resume before REBUFFER_HIGH_SECS
 // seconds of file are in hand beyond that point.
 static void rebuffer_after_short_read(decoder_t *dec, int sample_rate, uint64_t at_frame) {
+	if (decoder_is_amp_file(dec)) {
+		// Paced local stream: wait for real bytes ahead of the decoder's
+		// read position, not for an extra 8 seconds beyond the whole file.
+		double low = rebuffer_low_secs(dec);
+		double high = rebuffer_high_secs(dec);
+		double head = growing_headroom_secs(dec, sample_rate, at_frame);
+		if (head < 0 || head >= low) {
+			return;
+		}
+		fprintf(stderr, "audio[%ld]: reading at the edge of the download (%.1f s ahead): waiting for the buffer\n",
+				log_ms(), head);
+		int waited_ms = 0;
+		while (waited_ms < REBUFFER_MAX_WAIT_MS) {
+			pthread_mutex_lock(&audio_mutex);
+			bool leave = audio_command != AUDIO_CMD_PLAY || play_request || stop_thread || seek_request;
+			pthread_mutex_unlock(&audio_mutex);
+			if (leave) {
+				return;
+			}
+			if (!decoder_is_growing(dec)) {
+				return;
+			}
+			head = growing_headroom_secs(dec, sample_rate, at_frame);
+			if (head < 0 || head >= high) {
+				fprintf(stderr, "audio[%ld]: resuming with %.1f s buffered\n", log_ms(), head);
+				return;
+			}
+			usleep(100 * 1000);
+			waited_ms += 100;
+		}
+		fprintf(stderr, "audio[%ld]: a minute at the edge and it is not growing: carrying on anyway\n", log_ms());
+		return;
+	}
 	long done = 0, total = 0;
 	if (!decoder_grow_span(dec, &done, &total) || total <= 0) {
 		return; // not growing (any more): nothing to wait for

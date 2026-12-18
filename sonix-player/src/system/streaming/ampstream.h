@@ -82,6 +82,8 @@ void ampstream_file_close(ampstream_file_t *file);
 bool ampstream_file_failed(const ampstream_file_t *file);
 bool ampstream_file_is_growing(const ampstream_file_t *file);
 bool ampstream_file_span(ampstream_file_t *file, long *done, long *total);
+bool ampstream_file_payload_span(ampstream_file_t *file, long *done, long *total);
+long ampstream_file_consumed(const ampstream_file_t *file);
 bool ampstream_file_take_starved(ampstream_file_t *file);
 
 // The fragment ceiling the variant pick plans against: the codec capability

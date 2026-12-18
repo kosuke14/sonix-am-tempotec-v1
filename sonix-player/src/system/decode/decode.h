@@ -171,6 +171,11 @@ bool decoder_buffered_failed(const decoder_t *dec);
 // keeps a smaller window in page cache, so waiting for 8 seconds at startup
 // would only lengthen the gap between tracks without improving stability.
 bool decoder_is_amp_file(const decoder_t *dec);
+// Seconds of audio already produced but not yet read by the decoder for an
+// Apple Music paced growfile. Unlike the generic absolute-position estimate
+// (done/total * 0.90), this stays independent of how far into the track
+// playback has moved, so a bounded producer window never looks "starved".
+bool decoder_amp_headroom_secs(decoder_t *dec, int sample_rate, double *seconds);
 
 // True if this file is still growing while being read.
 //

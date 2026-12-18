@@ -73,6 +73,7 @@ int main(void) {
 	}
 	printf("queued: %d paths, first=%s\n", queued, paths[0]);
 	long max_secs = getenv("AMP_HOST_MAX_SECS") ? atol(getenv("AMP_HOST_MAX_SECS")) : 0;
+	bool realtime = getenv("AMP_HOST_REALTIME") && atoi(getenv("AMP_HOST_REALTIME")) != 0;
 	bool any_failed = false;
 	for (int ti = 0; ti < queued; ti++) {
 		struct timespec t0, t1;
@@ -110,12 +111,18 @@ int main(void) {
 			}
 			fwrite(pcm, sizeof(short), (size_t)got * 2, out);
 			frames += got;
+			if (realtime && rate > 0) {
+				usleep((useconds_t)((double)got * 1000000.0 / (double)rate));
+			}
 			if (max_secs > 0 && (double)frames / rate >= (double)max_secs) {
 				printf("  ... stopped at host max %.1f s\n", (double)frames / rate);
 				break;
 			}
 			if (frames - last >= (unsigned long long)rate * 10) {
-				printf("  ... %llu frames (%.1f s)\n", frames, (double)frames / rate);
+				double ahead = -1.0;
+				(void)decoder_amp_headroom_secs(dec, rate, &ahead);
+				printf("  ... %llu frames (%.1f s), ahead %.1f s\n", frames,
+					   (double)frames / rate, ahead);
 				last = frames;
 			}
 		}

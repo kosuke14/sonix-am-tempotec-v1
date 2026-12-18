@@ -79,7 +79,7 @@ __attribute__((weak)) const char *storage_sd_root(void);
 // and the CPU/network work is spread across the track instead of one burst.
 #define AMP_PACE_SECONDS 7.0
 #define AMP_PACE_MIN (512L * 1024L)
-#define AMP_PACE_MAX (4L * 1024 * 1024)
+#define AMP_PACE_MAX (5L * 1024 * 1024)
 
 // The prefetch description (index 0) of an enhanced-HLS stream may carry a
 // key Apple publishes to every client; the samples still go through the same
@@ -1844,6 +1844,33 @@ bool ampstream_file_is_growing(const ampstream_file_t *file) {
 
 bool ampstream_file_span(ampstream_file_t *file, long *done, long *total) {
 	return file && file->g && growfile_span(file->g, done, total);
+}
+
+bool ampstream_file_payload_span(ampstream_file_t *file, long *done, long *total) {
+	long d = 0, t = 0;
+	if (!file || !file->g || !growfile_span(file->g, &d, &t) ||
+		t <= AMP_FILE_HEADER_SIZE) {
+		return false;
+	}
+	d -= AMP_FILE_HEADER_SIZE;
+	t -= AMP_FILE_HEADER_SIZE;
+	if (d < 0) {
+		d = 0;
+	}
+	if (done) {
+		*done = d;
+	}
+	if (total) {
+		*total = t;
+	}
+	return t > 0;
+}
+
+long ampstream_file_consumed(const ampstream_file_t *file) {
+	if (!file || file->slot < 0 || file->slot >= 2) {
+		return 0;
+	}
+	return __atomic_load_n(&slot_consumed[file->slot], __ATOMIC_RELAXED);
 }
 
 bool ampstream_file_take_starved(ampstream_file_t *file) {

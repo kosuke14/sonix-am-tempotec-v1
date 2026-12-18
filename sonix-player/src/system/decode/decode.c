@@ -2823,6 +2823,24 @@ bool decoder_is_buffered(const decoder_t *dec) { return dec && dec->buffered; }
 
 bool decoder_is_amp_file(const decoder_t *dec) { return dec && dec->amp_file != NULL; }
 
+bool decoder_amp_headroom_secs(decoder_t *dec, int sample_rate, double *seconds) {
+	if (!dec || !dec->amp_file || !seconds || sample_rate <= 0 || dec->total_pcm_frames == 0) {
+		return false;
+	}
+	long done = 0, total = 0;
+	if (!ampstream_file_payload_span(dec->amp_file, &done, &total) || total <= 0) {
+		return false;
+	}
+	long consumed = ampstream_file_consumed(dec->amp_file);
+	long ahead = done - consumed;
+	if (ahead < 0) {
+		ahead = 0;
+	}
+	double total_secs = (double)dec->total_pcm_frames / (double)sample_rate;
+	*seconds = (double)ahead * total_secs / (double)total * 0.90;
+	return true;
+}
+
 bool decoder_wait_buffered(decoder_t *dec, bool (*abort)(void)) {
 	if (!dec || !dec->buffered) {
 		return true;
