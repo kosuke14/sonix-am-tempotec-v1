@@ -1,4 +1,4 @@
-![Sonix Player for TempoTec Variations V1 cycling through the Tokyo Night, Amber on Black and OLED main menus](screenshots/readme-banner.gif)
+![SonixAM V1 — native Apple Music for TempoTec Variations V1](screenshots/readme-banner.png)
 
 ---
 
