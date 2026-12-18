@@ -85,6 +85,21 @@ bool ampstream_file_span(ampstream_file_t *file, long *done, long *total);
 bool ampstream_file_payload_span(ampstream_file_t *file, long *done, long *total);
 long ampstream_file_consumed(const ampstream_file_t *file);
 bool ampstream_file_take_starved(ampstream_file_t *file);
+// Seek support for the local growing file. The producer records sparse
+// checkpoints (PCM frame -> payload byte offset); the decoder walks at most
+// one checkpoint interval from there to the exact record. `frame` is in the
+// stream's PCM frame units (ampstream_info_t.sample_rate).
+typedef struct {
+	uint64_t frame;
+	long offset;
+} ampstream_seek_point_t;
+uint64_t ampstream_file_produced_frames(const ampstream_file_t *file);
+bool ampstream_file_seek_hint(ampstream_file_t *file, uint64_t frame, ampstream_seek_point_t *out);
+long ampstream_file_tell_payload(const ampstream_file_t *file);
+bool ampstream_file_seek_payload(ampstream_file_t *file, long offset);
+// While the audio thread waits for a forward seek point, let the producer run
+// without its Bluetooth-friendly pacing window until it reaches the target.
+void ampstream_file_set_seek_target(ampstream_file_t *file, uint64_t frame);
 
 // Where a just-started stream is on its way to the first playable buffer.
 // WAIT means the producer has not yet written its header and initial reserve

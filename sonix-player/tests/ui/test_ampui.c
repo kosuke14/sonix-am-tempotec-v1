@@ -74,11 +74,11 @@ int fonts_text_size(void) { return FONTS_TEXT_NORMAL; }
 
 /* ---- the screens the page walks to --------------------------------------- */
 
-static lv_obj_t *screen_stack[16];
+static lv_obj_t *screen_stack[64];
 static int screen_depth;
 
 static void stack_push(lv_obj_t *screen) {
-	assert(screen_depth < 16);
+	assert(screen_depth < 64);
 	screen_stack[screen_depth++] = screen;
 	lv_screen_load(screen);
 	// No draw here: the DOT label mode rewrites the stored text to "..." on
@@ -377,6 +377,15 @@ int ampapi_rating_set(const char *dev_token, const char *music_user_token,
 					  size_t error_size) {
 	(void)dev_token; (void)music_user_token; (void)song_id; (void)value;
 	(void)add_to_library;
+	if (error && error_size) { error[0] = '\0'; }
+	return 0;
+}
+int ampapi_library_artist_catalog(const char *dev_token, const char *music_user_token,
+								  const char *library_id, char *catalog_id,
+								  size_t catalog_id_size, char *catalog_name,
+								  size_t catalog_name_size, char *error, size_t error_size) {
+	(void)dev_token; (void)music_user_token; (void)library_id; (void)catalog_id;
+	(void)catalog_id_size; (void)catalog_name; (void)catalog_name_size;
 	if (error && error_size) { error[0] = '\0'; }
 	return 0;
 }
@@ -906,7 +915,8 @@ static void test_search_pills_menus_and_artist_pages(void) {
 	press(top_row);
 	assert(wait_for_text("Top Song Row"));
 
-	// Recent search re-runs the stored term without empty-arg failure.
+	// Recent search re-runs the stored term without empty-arg failure. The
+	// previous query is also already in the search bar and the edit field.
 	load_main_again();
 	search_tab = button_with_label(lv_screen_active(), tr("amp_tab_search"));
 	assert(search_tab);
@@ -915,6 +925,12 @@ static void test_search_pills_menus_and_artist_pages(void) {
 	assert(recent);
 	int before_calls = search_calls;
 	press_short(recent);
+	lv_obj_t *recent_field = current_textarea();
+	assert(recent_field);
+	assert(strcmp(lv_textarea_get_text(recent_field), "Test Artist") == 0);
+	lv_obj_t *recent_ok = button_with_label(lv_screen_active(), tr("ok"));
+	assert(recent_ok);
+	press(recent_ok);
 	for (int i = 0; i < 40 && search_calls <= before_calls; i++) {
 		usleep(20000);
 		lv_tick_inc(100);
@@ -923,7 +939,18 @@ static void test_search_pills_menus_and_artist_pages(void) {
 	assert(search_calls > before_calls);
 	assert(strcmp(last_search_term, "Test Artist") == 0);
 	assert(strcmp(last_search_kind, AMPAPI_ARTISTS) == 0);
-	printf("PASS search category pills/recent, row Go-to-artist/album, artist Top Songs/album tracks\n");
+
+	// Returning from the results keeps the query in the search bar and in the
+	// search input when it is opened again.
+	load_main_again();
+	assert(find_label_with_text(lv_screen_active(), "Test Artist"));
+	lv_obj_t *search_bar = button_with_icon(lv_screen_active(), &icon_search);
+	assert(search_bar);
+	press(search_bar);
+	lv_obj_t *refield = current_textarea();
+	assert(refield);
+	assert(strcmp(lv_textarea_get_text(refield), "Test Artist") == 0);
+	printf("PASS search category pills/recent, row Go-to-artist/album, artist Top Songs/album tracks, query persistence\n");
 }
 
 int main(int argc, char **argv) {

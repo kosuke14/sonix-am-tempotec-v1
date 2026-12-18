@@ -1199,6 +1199,213 @@ static bool ampapi_resolve_library_play_id(const char *dev_token, const char *mu
 }
 
 // ---------------------------------------------------------------------------
+// Library membership check (the heart on Now Playing)
+// ---------------------------------------------------------------------------
+
+// One library search answer: 1 = matched and library_id filled, 0 = no match,
+// -1 transport/arguments, -2 API error.
+static int library_search_for_catalog(const char *dev_token, const char *music_user_token,
+									  const char *term, const char *catalog_id,
+									  ampapi_song_status_t *out, char *error,
+									  size_t error_size) {
+	if (!term || !term[0] || !catalog_id || !catalog_id[0]) {
+		return 0;
+	}
+	char headers[2812];
+	auth_headers(dev_token, music_user_token, headers, sizeof(headers));
+	char term_enc[1600];
+	http_url_encode(term, term_enc, sizeof(term_enc));
+	char url[2200];
+	snprintf(url, sizeof(url),
+			 "%s/v1/me/library/search?term=%s&types=library-songs&limit=25", api_base, term_enc);
+	char *body = NULL;
+	size_t len = 0;
+	int status = 0;
+	if (!ampapi_request(url, headers, "GET", NULL, NULL, &body, &len, &status, error,
+						error_size)) {
+		free(body);
+		return -1;
+	}
+	if (status != 200) {
+		free(body);
+		if (error && error_size) {
+			snprintf(error, error_size, "ampapi_http_%d", status);
+		}
+		return -2;
+	}
+	json_doc_t doc;
+	if (!json_parse(body, &doc)) {
+		free(body);
+		if (error && error_size) {
+			snprintf(error, error_size, "ampapi_bad_json");
+		}
+		return -2;
+	}
+	int found = 0;
+	int data = json_path(&doc, json_root(&doc), "results.library-songs.data");
+	if (data >= 0) {
+		int total = json_len(&doc, data);
+		for (int i = 0; i < total && !found; i++) {
+			int item = json_at(&doc, data, i);
+			if (item < 0) {
+				continue;
+			}
+			int attrs = json_get(&doc, item, "attributes");
+			int pp = attrs >= 0 ? json_get(&doc, attrs, "playParams") : -1;
+			if (pp < 0) {
+				continue;
+			}
+			char cid[64] = "", rid[64] = "";
+			bool same = json_obj_str(&doc, pp, "catalogId", cid, sizeof(cid)) &&
+						strcmp(cid, catalog_id) == 0;
+			if (!same) {
+				same = json_obj_str(&doc, pp, "reportingId", rid, sizeof(rid)) &&
+					   strcmp(rid, catalog_id) == 0;
+			}
+			if (!same) {
+				continue;
+			}
+			char library_id[128] = "";
+			if (json_obj_str(&doc, item, "id", library_id, sizeof(library_id)) &&
+				library_id[0] && safe_id(library_id)) {
+				out->in_library = true;
+				snprintf(out->library_id, sizeof(out->library_id), "%s", library_id);
+				found = 1;
+			}
+		}
+	}
+	json_free(&doc);
+	free(body);
+	return found;
+}
+
+int ampapi_song_status(const char *dev_token, const char *music_user_token,
+					   const ampapi_song_t *song, ampapi_song_status_t *out, char *error,
+					   size_t error_size) {
+	if (error && error_size) {
+		error[0] = '\0';
+	}
+	if (!out) {
+		snprintf(error, error_size, "ampapi_bad_args");
+		return -1;
+	}
+	memset(out, 0, sizeof(*out));
+	if (!dev_token || !dev_token[0] || !music_user_token || !music_user_token[0] || !song) {
+		snprintf(error, error_size, "ampapi_bad_args");
+		return -1;
+	}
+	// A row from the account's own library is in the library by definition.
+	if (song->id[0] == 'i' && song->id[1] == '.') {
+		if (!safe_id(song->id)) {
+			snprintf(error, error_size, "ampapi_bad_args");
+			return -1;
+		}
+		out->in_library = true;
+		snprintf(out->library_id, sizeof(out->library_id), "%s", song->id);
+		return 0;
+	}
+	const char *catalog = song->play_id[0]
+							  ? song->play_id
+							  : (digits_only(song->id) ? song->id : "");
+	if (!catalog[0]) {
+		snprintf(error, error_size, "ampapi_bad_args");
+		return -1;
+	}
+	char term[384];
+	if (!song->title[0]) {
+		return 0; // nothing to search by
+	}
+	snprintf(term, sizeof(term), "%s", song->title);
+	int rc = library_search_for_catalog(dev_token, music_user_token, term, catalog, out, error,
+										error_size);
+	if (rc != 0) {
+		return rc < 0 ? rc : 0;
+	}
+	if (song->artist[0]) {
+		// A common title can fill the first page with unrelated matches; one
+		// more pass with the artist narrows it before we call the song absent.
+		char with_artist[520];
+		snprintf(with_artist, sizeof(with_artist), "%s %s", song->title, song->artist);
+		if (strcmp(with_artist, term) != 0) {
+			rc = library_search_for_catalog(dev_token, music_user_token, with_artist,
+											catalog, out, error, error_size);
+			if (rc < 0) {
+				return rc;
+			}
+		}
+	}
+	return 0;
+}
+
+int ampapi_library_artist_catalog(const char *dev_token, const char *music_user_token,
+								  const char *library_id, char *catalog_id,
+								  size_t catalog_id_size, char *catalog_name,
+								  size_t catalog_name_size, char *error, size_t error_size) {
+	if (error && error_size) {
+		error[0] = '\0';
+	}
+	if (catalog_id && catalog_id_size) {
+		catalog_id[0] = '\0';
+	}
+	if (catalog_name && catalog_name_size) {
+		catalog_name[0] = '\0';
+	}
+	if (!dev_token || !dev_token[0] || !music_user_token || !music_user_token[0] ||
+		!library_id || !safe_id(library_id) || !catalog_id || catalog_id_size == 0) {
+		snprintf(error, error_size, "ampapi_bad_args");
+		return -1;
+	}
+	char headers[2812];
+	auth_headers(dev_token, music_user_token, headers, sizeof(headers));
+	char url[768];
+	snprintf(url, sizeof(url), "%s/v1/me/library/artists/%.100s/catalog", api_base, library_id);
+	char *body = NULL;
+	size_t len = 0;
+	int status = 0;
+	if (!ampapi_request(url, headers, "GET", NULL, NULL, &body, &len, &status, error,
+						error_size)) {
+		free(body);
+		return -1;
+	}
+	if (status != 200) {
+		free(body);
+		if (error && error_size) {
+			snprintf(error, error_size, "ampapi_http_%d", status);
+		}
+		return -2;
+	}
+	json_doc_t doc;
+	if (!json_parse(body, &doc)) {
+		free(body);
+		if (error && error_size) {
+			snprintf(error, error_size, "ampapi_bad_json");
+		}
+		return -2;
+	}
+	int root = json_root(&doc);
+	int data = json_get(&doc, root, "data");
+	int first = data >= 0 ? json_at(&doc, data, 0) : -1;
+	bool ok = first >= 0 &&
+			  json_obj_str(&doc, first, "id", catalog_id, catalog_id_size) &&
+			  digits_only(catalog_id);
+	if (ok && catalog_name && catalog_name_size) {
+		int attrs = json_get(&doc, first, "attributes");
+		if (attrs >= 0) {
+			json_obj_str(&doc, attrs, "name", catalog_name, catalog_name_size);
+		}
+	}
+	json_free(&doc);
+	free(body);
+	if (!ok) {
+		if (error && error_size) {
+			snprintf(error, error_size, "amp_album_failed");
+		}
+		return -2;
+	}
+	return 0;
+}
+
+// ---------------------------------------------------------------------------
 // Library mutations and credits (Android AMP endpoints)
 // ---------------------------------------------------------------------------
 

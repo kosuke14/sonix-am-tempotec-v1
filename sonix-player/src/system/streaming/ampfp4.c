@@ -205,6 +205,17 @@ bool ampfp4_parse_init(const uint8_t *data, size_t len, ampfp4_init_t *out, char
 		snprintf(error, error_size, "ampfp4_init_no_stsd");
 		return false;
 	}
+	// The media timescale: every sample's duration is in these units. The
+	// seek index in ampstream converts them to PCM frames with it.
+	size_t mdhd = 0, mdhd_len = 0;
+	if (find_box(t + mdia, mdia_len, 0, 0x6d646864u, &mdhd, &mdhd_len)) {
+		const uint8_t *mp = t + mdia + mdhd;
+		if (mp[0] == 1 && mdhd_len >= 24) {
+			out->timescale = (int)be32(mp + 20);
+		} else if (mdhd_len >= 16) {
+			out->timescale = (int)be32(mp + 12);
+		}
+	}
 	const uint8_t *sd = t + mdia + minf + stbl + stsd;
 	out->stsd_offset = (size_t)(sd - data);
 	out->stsd_len = stsd_len;
@@ -367,6 +378,11 @@ bool ampfp4_parse_init(const uint8_t *data, size_t len, ampfp4_init_t *out, char
 	if (out->track_id == 0 || out->desc_count == 0) {
 		snprintf(error, error_size, "ampfp4_init_incomplete");
 		return false;
+	}
+	if (out->timescale <= 0) {
+		// Fixtures and older playlists may omit mdhd: every Apple audio
+		// variant has a timescale that matches its sample rate.
+		out->timescale = out->sample_rate > 0 ? out->sample_rate : out->base_rate;
 	}
 	return true;
 }

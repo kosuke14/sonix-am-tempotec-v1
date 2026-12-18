@@ -1,5 +1,7 @@
 ![SonixAM V1 — native Apple Music for TempoTec Variations V1](screenshots/readme-banner.png)
 
+<p align="center"><strong>iPod is back.</strong></p>
+
 ---
 
 <h3 align="center">

@@ -101,6 +101,10 @@ static const char *LIBRARY_ALBUM_TRACKS_JSON =
 	"\"name\":\"Owned Track\",\"artistName\":\"Owned Artist\","
 	"\"albumName\":\"Owned Album\",\"durationInMillis\":3000}}]}";
 
+static const char *LIBRARY_ARTIST_CATALOG_JSON =
+	"{\"data\":[{\"id\":\"1633174846\",\"type\":\"artists\",\"attributes\":"
+	"{\"name\":\"Catalog Artist Name\"}}]}";
+
 static const char *LIBRARY_ARTIST_ALBUMS_JSON =
 	"{\"data\":["
 	"{\"id\":\"lAlb1\",\"type\":\"library-albums\",\"attributes\":{"
@@ -114,6 +118,13 @@ static const char *LYRICS_JSON =
 	"</div></body></tt>\"}}]}";
 
 static const char *NO_LYRICS_JSON = "{\"data\":[]}";
+
+static const char *LIBRARY_SEARCH_JSON =
+	"{\"results\":{\"library-songs\":{\"href\":\"/v1/me/library/search?types=library-songs\",\"data\":["
+	"{\"id\":\"i.search1\",\"type\":\"library-songs\",\"attributes\":{"
+	"\"name\":\"Tada Kimi ni Hare\",\"playParams\":{\"id\":\"i.search1\",\"catalogId\":\"144001611\",\"reportingId\":\"144001611\"}}}]}}}";
+static const char *LIBRARY_SEARCH_EMPTY_JSON =
+	"{\"results\":{\"library-songs\":{\"data\":[]}}}";
 
 static const char *STOREFRONT_JSON =
 	"{\"data\":[{\"id\":\"jp\",\"type\":\"storefronts\"}]}";
@@ -271,6 +282,8 @@ static void *http_serve(void *arg) {
 				   (strstr(req, "PUT /v1/me/ratings") || strstr(req, "DELETE /v1/me/ratings"))) {
 			status = 204;
 			body = "";
+		} else if (strstr(req, "/v1/me/library/search?")) {
+			body = strstr(req, "term=Missing") ? LIBRARY_SEARCH_EMPTY_JSON : LIBRARY_SEARCH_JSON;
 		} else if (strstr(req, "/v1/me/library/songs?")) {
 			body = LIBRARY_SONGS_JSON;
 		} else if (strstr(req, "/v1/catalog/jp/playlists/") && strstr(req, "/tracks")) {
@@ -326,6 +339,8 @@ static void *http_serve(void *arg) {
 			body = ARTIST_ALBUMS_JSON;
 		} else if (strstr(req, "/v1/me/library/albums/lABC/tracks")) {
 			body = LIBRARY_ALBUM_TRACKS_JSON;
+		} else if (strstr(req, "/v1/me/library/artists/r.lib1/catalog")) {
+			body = LIBRARY_ARTIST_CATALOG_JSON;
 		} else if (strstr(req, "/v1/me/library/artists/lART/albums")) {
 			body = LIBRARY_ARTIST_ALBUMS_JSON;
 		}
@@ -677,6 +692,43 @@ int main(void) {
 	CHECK(ampapi_rating_set(dev, user, "144001611", 0, false, error, sizeof(error)) == 0);
 	last_req(req, sizeof(req));
 	CHECK(strstr(req, "DELETE /v1/me/ratings/songs/144001611") != NULL);
+
+	// --- heart state: cloud-library membership lookup by catalog id --------
+	ampapi_song_status_t status;
+	ampapi_song_t status_song;
+	memset(&status_song, 0, sizeof(status_song));
+	snprintf(status_song.id, sizeof(status_song.id), "144001611");
+	snprintf(status_song.play_id, sizeof(status_song.play_id), "144001611");
+	snprintf(status_song.title, sizeof(status_song.title), "Tada Kimi ni Hare");
+	snprintf(status_song.artist, sizeof(status_song.artist), "Yorushika");
+	CHECK(ampapi_song_status(dev, user, &status_song, &status, error, sizeof(error)) == 0);
+	CHECK(status.in_library && strcmp(status.library_id, "i.search1") == 0);
+	last_req(req, sizeof(req));
+	CHECK(strstr(req, "GET /v1/me/library/search?") != NULL);
+	CHECK(strstr(req, "types=library-songs") != NULL);
+	CHECK(ampapi_song_status(dev, user, NULL, &status, error, sizeof(error)) == -1);
+	memset(&status_song, 0, sizeof(status_song));
+	snprintf(status_song.id, sizeof(status_song.id), "999");
+	snprintf(status_song.play_id, sizeof(status_song.play_id), "999");
+	snprintf(status_song.title, sizeof(status_song.title), "Missing");
+	CHECK(ampapi_song_status(dev, user, &status_song, &status, error, sizeof(error)) == 0);
+	CHECK(!status.in_library && !status.library_id[0]);
+	// A library row already knows its library id without a request.
+	memset(&status_song, 0, sizeof(status_song));
+	snprintf(status_song.id, sizeof(status_song.id), "i.6xpNWM1fY6OVmqY");
+	CHECK(ampapi_song_status(dev, user, &status_song, &status, error, sizeof(error)) == 0);
+	CHECK(status.in_library && strcmp(status.library_id, "i.6xpNWM1fY6OVmqY") == 0);
+
+	// --- library artist -> catalog full artist page -------------------------
+	char cat_id[64] = "", cat_name[256] = "";
+	CHECK(ampapi_library_artist_catalog(dev, user, "r.lib1", cat_id, sizeof(cat_id),
+									   cat_name, sizeof(cat_name), error, sizeof(error)) == 0);
+	CHECK(strcmp(cat_id, "1633174846") == 0);
+	CHECK(strcmp(cat_name, "Catalog Artist Name") == 0);
+	last_req(req, sizeof(req));
+	CHECK(strstr(req, "GET /v1/me/library/artists/r.lib1/catalog") != NULL);
+	CHECK(ampapi_library_artist_catalog(dev, user, "bad/id", cat_id, sizeof(cat_id), cat_name,
+									   sizeof(cat_name), error, sizeof(error)) == -1);
 
 	// --- credits and enhancedHls-first playback ----------------------------
 	char composer[128] = "";

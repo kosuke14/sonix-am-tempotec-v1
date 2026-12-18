@@ -142,6 +142,27 @@ int ampapi_rating_set(const char *dev_token, const char *music_user_token,
 					  const char *song_id, int value, bool add_to_library, char *error,
 					  size_t error_size);
 
+// Whether a song is already in the account's cloud library, and its library
+// id when it is. Library rows answer immediately; catalog songs are checked
+// through the account's library search and matched by catalog id. Returns 0
+// on a successful check (out->in_library says yes/no), -1 transport/args and
+// -2 API error.
+typedef struct {
+	bool in_library;
+	char library_id[128];
+} ampapi_song_status_t;
+int ampapi_song_status(const char *dev_token, const char *music_user_token,
+					   const ampapi_song_t *song, ampapi_song_status_t *out, char *error,
+					   size_t error_size);
+
+// Resolves a library artist id (r.xxx) to its catalog artist resource, the
+// full Apple Music page. The library artist object carries no catalog id, so
+// this asks /v1/me/library/artists/{id}/catalog. Returns 0 on success.
+int ampapi_library_artist_catalog(const char *dev_token, const char *music_user_token,
+								  const char *library_id, char *catalog_id,
+								  size_t catalog_id_size, char *catalog_name,
+								  size_t catalog_name_size, char *error, size_t error_size);
+
 // "Show credits": catalog metadata for one song, including composer and
 // release/album information when Apple supplies it. `out` is the same song
 // shape; `composer` receives composerName/composers when present.

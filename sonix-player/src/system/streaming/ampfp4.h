@@ -16,6 +16,7 @@
 typedef struct {
 	int track_id;		 // the audio track's id, for the fragment filter
 	int sample_rate;	 // from the AudioSampleEntry
+	int timescale;		 // mdhd media timescale; sample durations use it
 	int channels;
 	int audio_object_type; // from the AudioSpecificConfig (2 = AAC-LC, 5 = HE)
 	int base_rate;		   // the rate the ADTS header carries (SBR halves it)

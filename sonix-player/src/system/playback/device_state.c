@@ -2175,8 +2175,8 @@ bool device_state_scrub_active(double *position_out) {
 }
 
 void device_state_scrub_by(double delta) {
-	if (subsonicstream_owns(current_metadata_file) || ampstream_owns(current_metadata_file)) {
-		return;
+	if (subsonicstream_owns(current_metadata_file)) {
+		return; // forward-only RAM source: seeking would require a new request
 	}
 	double current = 0;
 	double total = 0;
@@ -2224,7 +2224,7 @@ void device_state_scrub_commit(void) {
 }
 
 void device_state_seek(double seconds) {
-	if (subsonicstream_owns(current_metadata_file) || ampstream_owns(current_metadata_file)) {
+	if (subsonicstream_owns(current_metadata_file)) {
 		return; // forward-only RAM source: seeking would require a new request
 	}
 	// A seek from anywhere else -- the slider, the queue -- ends a scrub that

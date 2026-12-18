@@ -158,6 +158,15 @@ static void build_init(fbuf_t *b) {
 	fbox_end(b, hdlr);
 
 	size_t mdia = fbox(b, "mdia");
+	size_t mdhd = fbox(b, "mdhd");
+	fu32(b, 0); // version/flags
+	fu32(b, 0); // creation
+	fu32(b, 0); // modification
+	fu32(b, 44100); // timescale
+	fu32(b, 0); // duration
+	fu16(b, 0x55c4); // language
+	fu16(b, 0); // pre_defined
+	fbox_end(b, mdhd);
 	size_t minf = fbox(b, "minf");
 	size_t stbl = fbox(b, "stbl");
 	size_t stsd = fbox(b, "stsd");
@@ -303,11 +312,12 @@ static void build_segment(fbuf_t *b) {
 	fbox_end(b, tfhd);
 
 	size_t trun = fbox(b, "trun");
-	fu32(b, 0x000201); // version 0, data-offset + sample-size present
+	fu32(b, 0x000301); // version 0, data-offset + sample-duration + sample-size
 	fu32(b, AU_COUNT);
 	size_t data_offset_at = b->len;
 	fu32(b, 0); // patched below
 	for (int i = 0; i < AU_COUNT; i++) {
+		fu32(b, AU_FRAMES);
 		fu32(b, (uint32_t)sizes[i]);
 	}
 	fbox_end(b, trun);
@@ -693,7 +703,7 @@ int main(void) {
 	snprintf(track.id, sizeof(track.id), "4401234567");
 	snprintf(track.title, sizeof(track.title), "ALAC Test");
 	snprintf(track.artist, sizeof(track.artist), "Test Artist");
-	track.duration_ms = 1000;
+	track.duration_ms = 29025;
 	char paths[1][AMP_PATH_MAX], error[192] = "";
 	const char *pointers[1];
 	int queued = 0, selected = 0;
@@ -718,8 +728,50 @@ int main(void) {
 	assert(decoder_sample_rate(dec) == 44100);
 	assert(decoder_source_bits(dec) == 16);
 
+	short pcm[512 * 2];
+	// Read a little, then exercise a forward seek past the paced window, a
+	// backward seek into the middle of an access unit, and a seek to zero.
+	uint64_t prefix = 100;
+	for (uint64_t at = 0; at < prefix;) {
+		uint64_t got = decoder_read_pcm_frames_s16(dec, (uint64_t)(prefix - at), pcm);
+		assert(got > 0);
+		for (uint64_t i = 0; i < got * 2; i++) {
+			assert(pcm[i] == expected_pcm[at * 2 + i]);
+		}
+		at += got;
+	}
+	uint64_t target = 640000; // 10,000 AUs, well past the initial pace window
+	decoder_amp_set_seek_target(dec, target);
+	for (int i = 0; i < 500 && decoder_seekable_limit(dec) < target; i++) {
+		usleep(10000);
+	}
+	assert(decoder_seekable_limit(dec) >= target);
+	assert(decoder_seek_to_frame(dec, target));
+	decoder_amp_set_seek_target(dec, 0);
+	uint64_t got_fwd = 0;
+	while (got_fwd < AU_FRAMES) {
+		uint64_t g = decoder_read_pcm_frames_s16(dec, AU_FRAMES - got_fwd, pcm);
+		assert(g > 0);
+		for (uint64_t i = 0; i < g * 2; i++) {
+			assert(pcm[i] == expected_pcm[(target + got_fwd) * 2 + i]);
+		}
+		got_fwd += g;
+	}
+	// Backward to a point inside an access unit (not a frame boundary).
+	uint64_t middle = 12345;
+	assert(decoder_seek_to_frame(dec, middle));
+	uint64_t got_back = 0;
+	while (got_back < AU_FRAMES) {
+		uint64_t g = decoder_read_pcm_frames_s16(dec, AU_FRAMES - got_back, pcm);
+		assert(g > 0);
+		for (uint64_t i = 0; i < g * 2; i++) {
+			assert(pcm[i] == expected_pcm[(middle + got_back) * 2 + i]);
+		}
+		got_back += g;
+	}
+	assert(decoder_seek_to_frame(dec, 0));
+
 	uint64_t count = 0;
-	short pcm[AU_FRAMES * 2];
 	for (;;) {
 		assert(decoder_wait_buffered(dec, NULL));
 		uint64_t got = decoder_read_pcm_frames_s16(dec, AU_FRAMES, pcm);
@@ -739,6 +791,11 @@ int main(void) {
 		count += got;
 	}
 	assert(!decoder_buffered_failed(dec));
+	if (count != (uint64_t)(AU_COUNT * AU_FRAMES)) {
+		fprintf(stderr, "FULL COUNT MISMATCH got=%llu want=%llu failed=%d\n",
+				(unsigned long long)count, (unsigned long long)(AU_COUNT * AU_FRAMES),
+				decoder_buffered_failed(dec) ? 1 : 0);
+	}
 	assert(count == (uint64_t)(AU_COUNT * AU_FRAMES));
 
 	decoder_close(dec);

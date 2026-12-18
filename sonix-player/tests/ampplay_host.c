@@ -74,6 +74,8 @@ int main(void) {
 	printf("queued: %d paths, first=%s\n", queued, paths[0]);
 	long max_secs = getenv("AMP_HOST_MAX_SECS") ? atol(getenv("AMP_HOST_MAX_SECS")) : 0;
 	bool realtime = getenv("AMP_HOST_REALTIME") && atoi(getenv("AMP_HOST_REALTIME")) != 0;
+	double seek_secs = getenv("AMP_HOST_SEEK_SECS") ? atof(getenv("AMP_HOST_SEEK_SECS")) : 0.0;
+	bool sought = false;
 	bool any_failed = false;
 	for (int ti = 0; ti < queued; ti++) {
 		struct timespec t0, t1;
@@ -107,6 +109,29 @@ int main(void) {
 		int rate = decoder_sample_rate(dec) > 0 ? decoder_sample_rate(dec) : 48000;
 		clock_gettime(CLOCK_MONOTONIC, &t0);
 		for (;;) {
+			if (seek_secs > 0.0 && !sought && frames >= (unsigned long long)rate * 2) {
+				sought = true;
+				uint64_t target = (uint64_t)(seek_secs * (double)rate);
+				uint64_t total = decoder_total_pcm_frames(dec);
+				if (total > 0 && target >= total) {
+					target = total - 1;
+				}
+				decoder_amp_set_seek_target(dec, target);
+				for (int w = 0; w < 3000 && decoder_seekable_limit(dec) < target; w++) {
+					usleep(10 * 1000);
+				}
+				int ok = decoder_seek_to_frame(dec, target);
+				decoder_amp_set_seek_target(dec, 0);
+				printf("  seek to %.2f s (frame %llu): ok=%d produced=%llu\n",
+					   (double)target / (double)rate, (unsigned long long)target, ok,
+					   (unsigned long long)decoder_seekable_limit(dec));
+				if (ok) {
+					frames = target;
+					last = frames;
+				} else {
+					any_failed = true;
+				}
+			}
 			if (!decoder_wait_buffered(dec, NULL)) {
 				break;
 			}

@@ -80,6 +80,9 @@ __attribute__((weak)) const char *storage_sd_root(void);
 #define AMP_PACE_SECONDS 7.0
 #define AMP_PACE_MIN (512L * 1024L)
 #define AMP_PACE_MAX (5L * 1024 * 1024)
+// Seek checkpoints: one entry every so many access units. Walking at most 31
+// records from a checkpoint keeps a seek fast without a large index.
+#define AMP_SEEK_INDEX_STRIDE 32
 
 // The prefetch description (index 0) of an enhanced-HLS stream may carry a
 // key Apple publishes to every client; the samples still go through the same
@@ -100,6 +103,17 @@ static long slot_consumed[2];
 // its producer is then rate-limited so warming the next track cannot starve
 // Bluetooth audio.
 static unsigned char slot_prefetching[2];
+// Sparse frame -> payload offset checkpoints published by each producer for
+// seeking, plus the last fully flushed PCM frame. Protected by info_lock.
+typedef struct {
+	uint64_t frame;
+	long offset;
+} amp_seek_point_t;
+static amp_seek_point_t *slot_seek_points[2];
+static int slot_seek_count[2];
+static int slot_seek_cap[2];
+static uint64_t slot_produced_frame[2];
+static uint64_t slot_seek_target[2];
 
 // ---------------------------------------------------------------------------
 // the source state: everything one start of one track owns
@@ -119,6 +133,9 @@ typedef struct {
 	double bytes_per_sec;
 	size_t pace_bytes;
 	bool file_finished;
+	uint64_t timeline_ticks; // sum of emitted sample durations (mdhd units)
+	uint64_t written_ticks;  // timeline_ticks covered by bytes already written
+	uint32_t index_seen;     // access units passed; checkpoint every stride
 
 	amphls_playlist_t list;
 	ampfp4_init_t init;
@@ -332,6 +349,70 @@ static bool source_key(amp_source_t *st, const char *uri, ampfairplay_key_t *out
 	return true;
 }
 
+// Frame position (PCM frames at the stream's declared rate) for a cumulative
+// duration in the init segment's media timescale.
+static uint64_t amp_ticks_to_frames(const ampfp4_init_t *init, uint64_t ticks) {
+	int rate = init && init->sample_rate > 0 ? init->sample_rate : (init ? init->base_rate : 0);
+	uint32_t ts = init && init->timescale > 0 ? (uint32_t)init->timescale : (uint32_t)(rate > 0 ? rate : 1);
+	if (rate <= 0 || ts == 0) {
+		return 0;
+	}
+	return (ticks * (uint64_t)rate + (uint64_t)ts / 2) / (uint64_t)ts;
+}
+
+static void amp_index_clear_locked(int slot) {
+	if (slot < 0 || slot >= 2) {
+		return;
+	}
+	free(slot_seek_points[slot]);
+	slot_seek_points[slot] = NULL;
+	slot_seek_count[slot] = 0;
+	slot_seek_cap[slot] = 0;
+	slot_produced_frame[slot] = 0;
+	slot_seek_target[slot] = 0;
+}
+
+static void amp_index_append_locked(int slot, uint64_t frame, long offset) {
+	if (slot < 0 || slot >= 2) {
+		return;
+	}
+	if (slot_seek_count[slot] >= slot_seek_cap[slot]) {
+		int cap = slot_seek_cap[slot] ? slot_seek_cap[slot] * 2 : 64;
+		if (cap > 4096) {
+			cap = 4096; // further checkpoints are dropped; the stride is ~1 s
+		}
+		if (slot_seek_count[slot] >= cap) {
+			return;
+		}
+		amp_seek_point_t *grown = realloc(slot_seek_points[slot], (size_t)cap * sizeof(*grown));
+		if (!grown) {
+			return;
+		}
+		slot_seek_points[slot] = grown;
+		slot_seek_cap[slot] = cap;
+	}
+	amp_seek_point_t *p = &slot_seek_points[slot][slot_seek_count[slot]++];
+	p->frame = frame;
+	p->offset = offset;
+}
+
+// Called before appending one emitted frame to the file buffer. The payload
+// offset ignores the fixed container header.
+static void amp_index_note(amp_source_t *st, long payload_offset) {
+	if (!st || st->slot_index < 0 || st->slot_index >= 2) {
+		return;
+	}
+	bool due = st->index_seen % AMP_SEEK_INDEX_STRIDE == 0;
+	st->index_seen++;
+	if (!due) {
+		return;
+	}
+	uint64_t frame = amp_ticks_to_frames(&st->init, st->timeline_ticks);
+	pthread_mutex_lock(&info_lock);
+	amp_index_append_locked(st->slot_index, frame, payload_offset);
+	pthread_mutex_unlock(&info_lock);
+}
+
 // Writes the batch's reassembled frames into the emit buffer. Runs only
 // between read() calls, when the bridge has drained emit: the batch bound
 // (out_bytes) keeps its output inside the empty buffer's room.
@@ -361,10 +442,13 @@ static int flush_batch(amp_source_t *st, char *error, size_t error_size) {
 			memcpy(plain, cipher, clen);
 		}
 		ampfairplay_decrypt_sample(&key, plain, clen);
+		long payload_offset = (st->file_pos - AMP_FILE_HEADER_SIZE) + (long)st->emit_len;
+		amp_index_note(st, payload_offset);
 		ampfp4_reassemble(s, plain, clen, st->batch.items[i].cbc.tail,
 						  st->batch.items[i].cbc.tail_len, st->emit + st->emit_len + hs);
 		write_frame_header(st->emit + st->emit_len, &st->init, s->size);
 		st->emit_len += hs + s->size;
+		st->timeline_ticks += s->duration;
 		free(plain);
 	}
 	st->batch.count = 0;
@@ -391,9 +475,12 @@ static int process_sample(amp_source_t *st, char *error, size_t error_size) {
 	}
 	if (s->desc_index == 0 && !st->init.desc[0].scheme_type[0]) {
 		// A plain first description means the bytes already are the frame.
+		long payload_offset = (st->file_pos - AMP_FILE_HEADER_SIZE) + (long)st->emit_len;
+		amp_index_note(st, payload_offset);
 		memcpy(st->emit + hs, s->data, s->size);
 		write_frame_header(st->emit, &st->init, s->size);
 		st->emit_len = hs + s->size;
+		st->timeline_ticks += s->duration;
 		st->frag_index++;
 		return 1;
 	}
@@ -415,9 +502,12 @@ static int process_sample(amp_source_t *st, char *error, size_t error_size) {
 	ampfp4_cbcs_t cbc;
 	if (!ampfp4_cbcs_split(s, &cbc)) {
 		// Nothing to decrypt: the bytes are the frame already.
+		long payload_offset = (st->file_pos - AMP_FILE_HEADER_SIZE) + (long)st->emit_len;
+		amp_index_note(st, payload_offset);
 		memcpy(st->emit + hs, s->data, s->size);
 		write_frame_header(st->emit, &st->init, s->size);
 		st->emit_len = frame;
+		st->timeline_ticks += s->duration;
 		st->frag_index++;
 		return 1;
 	}
@@ -1016,6 +1106,14 @@ static bool amp_flush_visible(amp_source_t *st, char *error, size_t error_size) 
 	}
 	growfile_progress(st->file_path, st->file_pos);
 	st->flushed_pos = st->file_pos;
+	if (st->slot_index >= 0 && st->slot_index < 2) {
+		uint64_t frame = amp_ticks_to_frames(&st->init, st->written_ticks);
+		pthread_mutex_lock(&info_lock);
+		if (slot_seek_points[st->slot_index] != NULL || st->index_seen > 0) {
+			slot_produced_frame[st->slot_index] = frame;
+		}
+		pthread_mutex_unlock(&info_lock);
+	}
 	return true;
 }
 
@@ -1034,6 +1132,19 @@ static bool producer_pace(amp_source_t *st, streambridge_source_t *src, char *er
 		return true;
 	}
 	long produced_now = st->file_pos - AMP_FILE_HEADER_SIZE;
+	if (st->slot_index >= 0 && st->slot_index < 2) {
+		pthread_mutex_lock(&info_lock);
+		uint64_t want = slot_seek_target[st->slot_index];
+		pthread_mutex_unlock(&info_lock);
+		if (want) {
+			uint64_t have = amp_ticks_to_frames(&st->init, st->timeline_ticks);
+			int rate = st->init.sample_rate > 0 ? st->init.sample_rate : st->init.base_rate;
+			uint64_t margin = rate > 0 ? (uint64_t)rate : 48000; // one second
+			if (have < want + margin) {
+				return true; // full speed toward the requested seek point
+			}
+		}
+	}
 	if (__atomic_load_n(&slot_prefetching[st->slot_index], __ATOMIC_RELAXED) &&
 		st->bytes_per_sec > 0.0) {
 		long elapsed = amp_now_ms() - st->started_ms;
@@ -1102,6 +1213,7 @@ static long amp_source_read(streambridge_source_t *src, void *out, size_t bytes,
 				return -1;
 			}
 			st->file_pos += (long)st->emit_len;
+			st->written_ticks = st->timeline_ticks;
 			since_flush += st->emit_len;
 			st->emit_len = 0;
 			if (since_flush >= 32768) {
@@ -1233,6 +1345,7 @@ static void clear_slot_locked(int i) {
 	slot_file_ready[i] = false;
 	slot_info_ready[i] = false;
 	memset(&slot_info[i], 0, sizeof(slot_info[i]));
+	amp_index_clear_locked(i);
 	pthread_mutex_unlock(&info_lock);
 	slots[i].path[0] = '\0';
 	__atomic_store_n(&slot_consumed[i], 0, __ATOMIC_RELAXED);
@@ -1466,6 +1579,7 @@ static int choose_slot(const char *path, bool prefetch) {
 	slot_file_ready[free_slot] = false;
 	memset(&slot_info[free_slot], 0, sizeof(slot_info[free_slot]));
 	snprintf(slot_file_path[free_slot], sizeof(slot_file_path[free_slot]), "%s", st->file_path);
+	amp_index_clear_locked(free_slot);
 	pthread_mutex_unlock(&info_lock);
 	snprintf(st->adam_id, sizeof(st->adam_id), "%.31s", song_play_id(&queue[index].song));
 	if (!streambridge_start_source(slots[free_slot].bridge, &amp_source_ops, st, 0, prefetch)) {
@@ -1875,6 +1989,78 @@ long ampstream_file_consumed(const ampstream_file_t *file) {
 
 bool ampstream_file_take_starved(ampstream_file_t *file) {
 	return file && file->g && growfile_take_starved(file->g);
+}
+
+uint64_t ampstream_file_produced_frames(const ampstream_file_t *file) {
+	if (!file || file->slot < 0 || file->slot >= 2) {
+		return 0;
+	}
+	pthread_mutex_lock(&info_lock);
+	uint64_t frames = slot_produced_frame[file->slot];
+	pthread_mutex_unlock(&info_lock);
+	return frames;
+}
+
+bool ampstream_file_seek_hint(ampstream_file_t *file, uint64_t frame, ampstream_seek_point_t *out) {
+	if (!file || !out || file->slot < 0 || file->slot >= 2) {
+		return false;
+	}
+	bool found = false;
+	ampstream_seek_point_t best = {0, 0};
+	pthread_mutex_lock(&info_lock);
+	int count = slot_seek_count[file->slot];
+	amp_seek_point_t *points = slot_seek_points[file->slot];
+	if (points && count > 0) {
+		// Sorted by emission order; take the last checkpoint not after target.
+		for (int i = 0; i < count; i++) {
+			if (points[i].frame > frame) {
+				break;
+			}
+			best.frame = points[i].frame;
+			best.offset = points[i].offset;
+			found = true;
+		}
+		if (!found) {
+			best.frame = points[0].frame;
+			best.offset = points[0].offset;
+			found = true;
+		}
+	}
+	pthread_mutex_unlock(&info_lock);
+	if (found) {
+		*out = best;
+	}
+	return found;
+}
+
+long ampstream_file_tell_payload(const ampstream_file_t *file) {
+	if (!file || !file->g) {
+		return -1;
+	}
+	long at = growfile_tell(file->g) - AMP_FILE_HEADER_SIZE;
+	return at < 0 ? 0 : at;
+}
+
+bool ampstream_file_seek_payload(ampstream_file_t *file, long offset) {
+	if (!file || !file->g || offset < 0) {
+		return false;
+	}
+	if (!growfile_seek(file->g, offset + AMP_FILE_HEADER_SIZE, 0)) {
+		return false;
+	}
+	if (file->slot >= 0 && file->slot < 2) {
+		__atomic_store_n(&slot_consumed[file->slot], offset, __ATOMIC_RELAXED);
+	}
+	return true;
+}
+
+void ampstream_file_set_seek_target(ampstream_file_t *file, uint64_t frame) {
+	if (!file || file->slot < 0 || file->slot >= 2) {
+		return;
+	}
+	pthread_mutex_lock(&info_lock);
+	slot_seek_target[file->slot] = frame;
+	pthread_mutex_unlock(&info_lock);
 }
 
 ampstream_start_state_t ampstream_start_state(const char *path) {

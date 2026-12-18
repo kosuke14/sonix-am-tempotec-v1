@@ -157,6 +157,7 @@ typedef struct {
 	jocdec_t *joc;
 	bool joc_checked;
 	bool joc_drained;
+	uint64_t skip_frames; // samples to drop after a seek
 } ec3stream_state_t;
 
 typedef struct {
@@ -254,6 +255,8 @@ typedef struct {
 	short *pcm;
 	int pcm_frames, pcm_read;
 	int duration; // seconds, from the lease; backs the total once it speaks
+	int frame_samples; // PCM frames per ADTS frame (1024 LC, 2048 HE-AAC)
+	uint64_t skip_frames; // samples to drop after a seek
 } adtsb_state_t;
 
 static void adtsb_state_free(adtsb_state_t *s) {
@@ -1084,6 +1087,15 @@ static bool ec3stream_fill(decoder_t *dec) {
 		if (s->joc) {
 			if (joc_pull_pcm(s->joc, &s->pcm, &s->pcm_cap, &s->pcm_frames)) {
 				s->pcm_read = 0;
+				if (s->skip_frames) {
+					int drop = s->skip_frames > (uint64_t)s->pcm_frames ? s->pcm_frames
+																		: (int)s->skip_frames;
+					s->pcm_read = drop;
+					s->skip_frames -= (uint64_t)drop;
+					if (s->pcm_read >= s->pcm_frames) {
+						continue;
+					}
+				}
 				return true;
 			}
 			if (s->joc_drained)
@@ -1171,6 +1183,14 @@ static bool ec3stream_fill(decoder_t *dec) {
 		ec3_mix_to_s16(pcm, ch, frames, plan, s->pcm);
 		s->pcm_frames = frames;
 		s->pcm_read = 0;
+		if (s->skip_frames) {
+			int drop = s->skip_frames > (uint64_t)frames ? frames : (int)s->skip_frames;
+			s->pcm_read = drop;
+			s->skip_frames -= (uint64_t)drop;
+			if (s->pcm_read >= s->pcm_frames) {
+				continue;
+			}
+		}
 		return true;
 	next_loop:
 		;
@@ -1404,6 +1424,10 @@ static bool adtsb_fill(decoder_t *dec) {
 				dec->channels = aacdec_channels(s->aac);
 				dec->sample_rate = aacdec_sample_rate(s->aac);
 			}
+			int per = aacdec_frame_size(s->aac);
+			if (per > 0) {
+				s->frame_samples = per;
+			}
 			// The lease's duration is the only clock the stream carries;
 			// settle the total once the decoder has named its rate.
 			if (!dec->total_pcm_frames && s->duration > 0 && dec->sample_rate > 0) {
@@ -1411,6 +1435,14 @@ static bool adtsb_fill(decoder_t *dec) {
 			}
 			s->pcm_frames = frames;
 			s->pcm_read = 0;
+			if (s->skip_frames) {
+				int drop = s->skip_frames > (uint64_t)frames ? frames : (int)s->skip_frames;
+				s->pcm_read = drop;
+				s->skip_frames -= (uint64_t)drop;
+				if (s->pcm_read >= s->pcm_frames) {
+					continue;
+				}
+			}
 			return true;
 		}
 		if (s->in_used >= s->in_have) {
@@ -1548,6 +1580,14 @@ static bool alac_fill(decoder_t *dec) {
 			}
 			s->pcm_frames = frames;
 			s->pcm_read = 0;
+			if (s->skip_frames) {
+				int drop = s->skip_frames > (uint64_t)frames ? frames : (int)s->skip_frames;
+				s->pcm_read = drop;
+				s->skip_frames -= (uint64_t)drop;
+				if (s->pcm_read >= s->pcm_frames) {
+					continue;
+				}
+			}
 			return true;
 		}
 	}
@@ -2764,6 +2804,13 @@ static decoder_t *decoder_open_buffered(const char *path, decode_format_t format
 			return NULL;
 		}
 		dec->impl.adtsb->duration = duration;
+		if (amp_info.channels > 0) {
+			dec->channels = amp_info.channels > 2 ? 2 : amp_info.channels;
+		}
+		if (amp_info.sample_rate > 0) {
+			dec->sample_rate = amp_info.sample_rate;
+		}
+		dec->impl.adtsb->frame_samples = 1024;
 		break;
 #ifndef SONIX_NO_EC3
 	case DECODE_FORMAT_EC3_STREAM: {
@@ -2822,6 +2869,12 @@ static decoder_t *decoder_open_buffered(const char *path, decode_format_t format
 bool decoder_is_buffered(const decoder_t *dec) { return dec && dec->buffered; }
 
 bool decoder_is_amp_file(const decoder_t *dec) { return dec && dec->amp_file != NULL; }
+
+void decoder_amp_set_seek_target(decoder_t *dec, uint64_t frame) {
+	if (dec && dec->amp_file) {
+		ampstream_file_set_seek_target(dec->amp_file, frame);
+	}
+}
 
 bool decoder_amp_headroom_secs(decoder_t *dec, int sample_rate, double *seconds) {
 	if (!dec || !dec->amp_file || !seconds || sample_rate <= 0 || dec->total_pcm_frames == 0) {
@@ -3735,18 +3788,14 @@ uint64_t decoder_seekable_limit(decoder_t *dec) {
 		return 0;
 	}
 	if (dec->amp_file) {
-		// Apple Music is a buffered stream (no user seeking), but its local
-		// growing file still needs the same headroom estimate as Qobuz so the
-		// playback loop pauses to refill before the card underruns.
-		long done = 0, total = 0;
-		if (!ampstream_file_span(dec->amp_file, &done, &total) || total <= 0) {
-			return dec->total_pcm_frames;
+		// The producer publishes the exact PCM frame count it has flushed to
+		// disk. A seek waits for the target record to be real, not for a byte
+		// ratio estimate.
+		uint64_t produced = ampstream_file_produced_frames(dec->amp_file);
+		if (produced > dec->total_pcm_frames) {
+			produced = dec->total_pcm_frames;
 		}
-		double share = (double)done / (double)total;
-		if (share > 1.0) {
-			share = 1.0;
-		}
-		return (uint64_t)((double)dec->total_pcm_frames * share * 0.90);
+		return produced;
 	}
 	if (dec->buffered) {
 		return 0;
@@ -3809,9 +3858,240 @@ bool decoder_take_starved(decoder_t *dec) {
 	return growfile_take_starved(dec->growing);
 }
 
+static uint32_t amp_seek_be32(const unsigned char *p) {
+	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+
+static bool amp_seek_read(decoder_t *dec, void *out, size_t bytes) {
+	unsigned char *p = out;
+	size_t got = 0;
+	while (got < bytes) {
+		size_t n = ampstream_file_read(dec->amp_file, p + got, bytes - got);
+		if (n == 0) {
+			return false;
+		}
+		got += n;
+	}
+	return true;
+}
+
+static uint64_t amp_seek_clamp(decoder_t *dec, uint64_t frame) {
+	if (dec->total_pcm_frames && frame >= dec->total_pcm_frames) {
+		frame = dec->total_pcm_frames - 1;
+	}
+	return frame;
+}
+
+static int amp_seek_alac(decoder_t *dec, uint64_t frame) {
+	alac_state_t *s = dec->impl.alac;
+	if (!s || !s->buffered) {
+		return 0;
+	}
+	uint32_t per = s->pcm_capacity_frames > 0 ? (uint32_t)s->pcm_capacity_frames
+											  : (uint32_t)alacdec_frame_samples(s->alac);
+	if (per == 0) {
+		return 0;
+	}
+	uint64_t target = amp_seek_clamp(dec, frame);
+	ampstream_seek_point_t hint = {0, 0};
+	if (!ampstream_file_seek_hint(dec->amp_file, target, &hint) || hint.frame > target) {
+		hint.frame = 0;
+		hint.offset = 0;
+	}
+	if (!ampstream_file_seek_payload(dec->amp_file, hint.offset)) {
+		return 0;
+	}
+	uint64_t skip = target - hint.frame;
+	uint64_t records = skip / per;
+	uint64_t drop = skip % per;
+	long pos = hint.offset;
+	for (uint64_t i = 0; i < records; i++) {
+		unsigned char lb[4];
+		if (!amp_seek_read(dec, lb, 4)) {
+			return 0;
+		}
+		uint32_t len = amp_seek_be32(lb);
+		if (len == 0 || len > 1024u * 1024u) {
+			return 0;
+		}
+		pos += 4 + (long)len;
+		if (!ampstream_file_seek_payload(dec->amp_file, pos)) {
+			return 0;
+		}
+	}
+	s->pcm_frames = 0;
+	s->pcm_read = 0;
+	s->skip_frames = drop;
+	return 1;
+}
+
+static int amp_seek_adts(decoder_t *dec, uint64_t frame) {
+	adtsb_state_t *s = dec->impl.adtsb;
+	if (!s) {
+		return 0;
+	}
+	int per = s->frame_samples > 0 ? s->frame_samples : aacdec_frame_size(s->aac);
+	if (per <= 0) {
+		per = 1024;
+	}
+	uint64_t target = amp_seek_clamp(dec, frame);
+	ampstream_seek_point_t hint = {0, 0};
+	if (!ampstream_file_seek_hint(dec->amp_file, target, &hint) || hint.frame > target) {
+		hint.frame = 0;
+		hint.offset = 0;
+	}
+	uint64_t delta = target - hint.frame;
+	uint64_t start_delta = delta;
+	if (start_delta >= (uint64_t)per * ADTS_SEEK_RUNUP) {
+		start_delta -= (uint64_t)per * ADTS_SEEK_RUNUP;
+	} else {
+		start_delta = 0;
+	}
+	uint64_t records = start_delta / (uint64_t)per;
+	uint64_t drop = delta - records * (uint64_t)per;
+	if (!ampstream_file_seek_payload(dec->amp_file, hint.offset)) {
+		return 0;
+	}
+	long pos = hint.offset;
+	for (uint64_t i = 0; i < records; i++) {
+		unsigned char h[ADTS_HEADER_BYTES];
+		if (!amp_seek_read(dec, h, sizeof(h))) {
+			return 0;
+		}
+		int len = adts_frame_length(h);
+		if (len <= 0) {
+			return 0;
+		}
+		pos += len;
+		if (!ampstream_file_seek_payload(dec->amp_file, pos)) {
+			return 0;
+		}
+	}
+	s->in_have = 0;
+	s->in_used = 0;
+	s->pcm_frames = 0;
+	s->pcm_read = 0;
+	s->skip_frames = drop;
+	aacdec_flush(s->aac);
+	return 1;
+}
+
+#ifndef SONIX_NO_EC3
+static bool amp_ec3_reset_for_seek(ec3stream_state_t *s, uint64_t skip) {
+	if (s->joc) {
+		jocdec_close(s->joc);
+		s->joc = NULL;
+	}
+	if (s->dec) {
+		ec3dec_close(s->dec);
+		s->dec = NULL;
+	}
+	s->joc_checked = false;
+	s->joc_drained = false;
+	s->dec = ec3dec_open(s->eac3);
+	if (!s->dec) {
+		return false;
+	}
+	s->pcm_frames = 0;
+	s->pcm_read = 0;
+	s->skip_frames = skip;
+	return true;
+}
+
+static int amp_seek_ec3(decoder_t *dec, uint64_t frame) {
+	ec3stream_state_t *s = dec->impl.ec3s;
+	if (!s) {
+		return 0;
+	}
+	const int runup = 16;
+	uint64_t target = amp_seek_clamp(dec, frame);
+	ampstream_seek_point_t hint = {0, 0};
+	if (!ampstream_file_seek_hint(dec->amp_file, target, &hint) || hint.frame > target) {
+		hint.frame = 0;
+		hint.offset = 0;
+	}
+	if (!ampstream_file_seek_payload(dec->amp_file, hint.offset)) {
+		return 0;
+	}
+	typedef struct {
+		long offset;
+		uint64_t frame;
+	} ec3_rec_t;
+	ec3_rec_t ring[17];
+	int ring_n = 0;
+	uint64_t cur = hint.frame;
+	long pos = hint.offset;
+	for (;;) {
+		long rec_off = pos;
+		unsigned char lb[4];
+		if (!amp_seek_read(dec, lb, 4)) {
+			return 0;
+		}
+		uint32_t v = amp_seek_be32(lb);
+		if (!(v & 0x80000000u)) {
+			return 0;
+		}
+		uint32_t len = v & 0x7fffffffu;
+		if (len == 0 || len > 1024u * 1024u) {
+			return 0;
+		}
+		if (len > s->au_cap) {
+			unsigned char *grown = realloc(s->au, len);
+			if (!grown) {
+				return 0;
+			}
+			s->au = grown;
+			s->au_cap = len;
+		}
+		if (!amp_seek_read(dec, s->au, len)) {
+			return 0;
+		}
+		pos += 4 + (long)len;
+		ec3_info_t info;
+		if (ec3dec_probe(s->au, (int)len, &info) != 0 || info.samples <= 0) {
+			return 0;
+		}
+		if (ring_n < runup + 1) {
+			ring[ring_n++] = (ec3_rec_t){rec_off, cur};
+		} else {
+			memmove(&ring[0], &ring[1], (size_t)runup * sizeof(ring[0]));
+			ring[runup] = (ec3_rec_t){rec_off, cur};
+		}
+		uint64_t next = cur + (uint64_t)info.samples;
+		if (target < next) {
+			ec3_rec_t start = ring[0];
+			uint64_t drop = target - start.frame;
+			if (!ampstream_file_seek_payload(dec->amp_file, start.offset)) {
+				return 0;
+			}
+			return amp_ec3_reset_for_seek(s, drop) ? 1 : 0;
+		}
+		cur = next;
+	}
+}
+#endif
+
+static int amp_seek_to_frame(decoder_t *dec, uint64_t frame_index) {
+	switch (dec->format) {
+	case DECODE_FORMAT_ALAC_MP4:
+		return amp_seek_alac(dec, frame_index);
+	case DECODE_FORMAT_AAC_ADTS:
+		return amp_seek_adts(dec, frame_index);
+#ifndef SONIX_NO_EC3
+	case DECODE_FORMAT_EC3_STREAM:
+		return amp_seek_ec3(dec, frame_index);
+#endif
+	default:
+		return 0;
+	}
+}
+
 int decoder_seek_to_frame(decoder_t *dec, uint64_t frame_index) {
 	if (dec && dec->buffered) {
-		return 0; // no network restart/whole-track decode for a RAM stream seek
+		if (!dec->amp_file) {
+			return 0; // no network restart/whole-track decode for a RAM stream seek
+		}
+		return amp_seek_to_frame(dec, frame_index);
 	}
 	if (!dec)
 		return 0;

@@ -1040,8 +1040,12 @@ bool audio_get_gapless(void) { return gapless_enabled; }
 #define EC3_TURN_MS 32
 #define EC3_CREDIT_MAX_US 50000
 #define EC3_CREDIT_MIN_US (-32000)
-#define EC3_CREDIT_NAP_MAX_US 12000
-#define EC3_CREDIT_LOW_WATER_MS 128
+#define EC3_CREDIT_NAP_MAX_US 5000
+// Only hand CPU time back to the interface while the output queue is deep.
+// 128 ms was too little on Bluetooth: a short nap during a near-realtime
+// E-AC-3/JOC stream could push the queue into an underrun before the next
+// turn's write. Keep the queue comfortably fed first, then yield.
+#define EC3_CREDIT_LOW_WATER_MS 320
 
 static snd_pcm_uframes_t chunk_for_ms(snd_pcm_uframes_t period, int sample_rate, int target_ms) {
 	snd_pcm_uframes_t want = (snd_pcm_uframes_t)(((long)sample_rate * target_ms) / 1000);
@@ -4122,9 +4126,14 @@ static int64_t compute_turn_nap_us(bool ec3_turn, int64_t work_us, int64_t chunk
 	}
 	int64_t slow_budget_us = ec3_turn ? produced_us : chunk_us;
 	if (slow_budget_us > 0 && work_us > slow_budget_us) {
-		int64_t nap_us = work_us / 10;
-		if (nap_us > 10000) {
-			nap_us = 10000;
+		// Still yield a little for the interface, but far less than before:
+		// when an E-AC-3/JOC turn is already at or past realtime, a tenth of
+		// the work as sleep compounds the deficit and turns an occasional
+		// late turn into a steady stream of gaps.
+		int64_t nap_us = work_us / (ec3_turn ? 25 : 10);
+		int64_t cap = ec3_turn ? 2500 : 10000;
+		if (nap_us > cap) {
+			nap_us = cap;
 		}
 		return nap_us;
 	}
@@ -4465,6 +4474,12 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 			if (target_frame > total_frames) {
 				target_frame = total_frames;
 			}
+			if (decoder_is_amp_file(dec)) {
+				// Apple Music's producer is paced to stay a few seconds ahead
+				// for Bluetooth stability. A seek beyond that window needs it to
+				// run flat out until the target record has been written.
+				decoder_amp_set_seek_target(dec, target_frame);
+			}
 
 			// The requested point may not have downloaded yet. Clamping the
 			// request to where the download has reached would mean asking for
@@ -4528,6 +4543,9 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 				if (decoder_seek_to_frame(dec, was_at)) {
 					target_frame = was_at;
 				}
+			}
+			if (decoder_is_amp_file(dec)) {
+				decoder_amp_set_seek_target(dec, 0); // normal pacing resumes
 			}
 			// What it is holding belongs to the part of the book just left.
 			speed_reset(stretch);
@@ -4983,17 +5001,17 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 		if (written > 0 && !passthrough) visualizer_feed(buffer, (int)written, channels, out_bits, out_rate);
 		health_lap(&health, STAGE_WRITE);
 		if (nap_us > 0 && written > 0) {
-			bool allow_nap = true;
+			bool allow_nap = false;
 			// Never hand CPU time back to the interface when the card is
 			// already running dry: that turns a near-realtime E-AC-3/JOC
-			// decode or a slow decoder into audible gaps. Only nap while a
-			// healthy queue is still buffered.
+			// decode or a slow decoder into audible gaps. Nap only when the
+			// output reports a deep queue; if it cannot tell us, keep decoding.
 			if (pcm_handle && out_rate > 0) {
 				snd_pcm_sframes_t queued = 0;
 				snd_pcm_sframes_t low_water =
 					(snd_pcm_sframes_t)((long)out_rate * EC3_CREDIT_LOW_WATER_MS / 1000);
-				if (snd_pcm_delay(pcm_handle, &queued) == 0 && queued >= 0 && queued < low_water) {
-					allow_nap = false;
+				if (snd_pcm_delay(pcm_handle, &queued) == 0 && queued >= low_water) {
+					allow_nap = true;
 				}
 			}
 			if (allow_nap) {

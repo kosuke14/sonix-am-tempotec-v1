@@ -5936,10 +5936,61 @@ static void update_qobuz_badge(void) {
 
 static void update_fav_button(void);
 
-// Apple Music favourites live on the account and count as library membership.
-// The heart is optimistic while the rating/library request runs on a worker.
+// Apple Music hearts follow cloud-library membership: adding a catalog song
+// through the heart puts it in the library, removing it takes it out, and a
+// song that is already in the library shows filled even before it is touched
+// in this session. Library rows are known immediately; catalog songs are
+// checked on a low-priority worker through the account's library search.
+typedef struct {
+	char key[128];
+	bool in_library;
+	char library_id[128];
+} amp_lib_entry_t;
+
+#define AMP_LIB_CACHE_MAX 16
+static amp_lib_entry_t amp_lib_cache[AMP_LIB_CACHE_MAX];
+static int amp_lib_cache_next;
+
+static const char *amp_song_key(const ampapi_song_t *song) {
+	if (!song) {
+		return "";
+	}
+	return song->play_id[0] ? song->play_id : song->id;
+}
+
+static amp_lib_entry_t *amp_lib_cache_find(const char *key) {
+	if (!key || !key[0]) {
+		return NULL;
+	}
+	for (int i = 0; i < AMP_LIB_CACHE_MAX; i++) {
+		if (amp_lib_cache[i].key[0] && strcmp(amp_lib_cache[i].key, key) == 0) {
+			return &amp_lib_cache[i];
+		}
+	}
+	return NULL;
+}
+
+static void amp_lib_cache_put(const char *key, bool in_library, const char *library_id) {
+	if (!key || !key[0]) {
+		return;
+	}
+	amp_lib_entry_t *e = amp_lib_cache_find(key);
+	if (!e) {
+		e = &amp_lib_cache[amp_lib_cache_next];
+		amp_lib_cache_next = (amp_lib_cache_next + 1) % AMP_LIB_CACHE_MAX;
+		memset(e, 0, sizeof(*e));
+		snprintf(e->key, sizeof(e->key), "%s", key);
+	}
+	e->in_library = in_library;
+	snprintf(e->library_id, sizeof(e->library_id), "%s", library_id ? library_id : "");
+}
+
 static char amp_fav_path[512];
+static char amp_fav_library_id[128];
 static bool amp_fav_state;
+static bool amp_fav_known;
+static char amp_fav_queried_path[512];
+static unsigned amp_fav_generation;
 
 static bool amp_fav_is_set(const char *path) {
 	return path && path[0] && strcmp(amp_fav_path, path) == 0 && amp_fav_state;
@@ -5947,7 +5998,124 @@ static bool amp_fav_is_set(const char *path) {
 
 typedef struct {
 	char path[512];
-	char song_id[128];
+	char key[128];
+	ampapi_song_t song;
+	unsigned generation;
+	bool ok;
+	bool in_library;
+	char library_id[128];
+	char error[192];
+} amp_fav_lookup_t;
+
+static void amp_fav_lookup_done(void *user) {
+	amp_fav_lookup_t *job = user;
+	if (!job) {
+		return;
+	}
+	if (job->ok && strcmp(job->path, amp_fav_path) == 0 &&
+		job->generation == amp_fav_generation) {
+		amp_fav_state = job->in_library;
+		snprintf(amp_fav_library_id, sizeof(amp_fav_library_id), "%s", job->library_id);
+		amp_fav_known = true;
+		if (job->key[0]) {
+			amp_lib_cache_put(job->key, job->in_library, job->library_id);
+		}
+		update_fav_button();
+	}
+	free(job);
+}
+
+static void *amp_fav_lookup_worker(void *arg) {
+	amp_fav_lookup_t *job = arg;
+	thread_be_low_priority("Apple Music library status");
+	ampnative_me_t me;
+	memset(&me, 0, sizeof(me));
+	if (ampnative_me(&me, job->error, sizeof(job->error)) && me.authenticated) {
+		ampapi_song_status_t st;
+		memset(&st, 0, sizeof(st));
+		char error2[192] = "";
+		job->ok = ampapi_song_status(me.dev_token, me.music_user_token, &job->song, &st,
+									 error2, sizeof(error2)) == 0;
+		if (job->ok) {
+			job->in_library = st.in_library;
+			snprintf(job->library_id, sizeof(job->library_id), "%s", st.library_id);
+		} else if (!job->error[0]) {
+			snprintf(job->error, sizeof(job->error), "%s", error2);
+		}
+	}
+	memset(&me, 0, sizeof(me));
+	if (!gui_post(amp_fav_lookup_done, job)) {
+		free(job);
+	}
+	return NULL;
+}
+
+static void amp_fav_start_lookup(const char *path, const ampapi_song_t *song, const char *key) {
+	amp_fav_lookup_t *job = calloc(1, sizeof(*job));
+	if (!job) {
+		return;
+	}
+	snprintf(job->path, sizeof(job->path), "%s", path);
+	snprintf(job->key, sizeof(job->key), "%s", key ? key : "");
+	job->song = *song;
+	job->generation = amp_fav_generation;
+	pthread_t thread;
+	pthread_attr_t attr;
+	bool started = false;
+	if (pthread_attr_init(&attr) == 0) {
+		if (pthread_attr_setstacksize(&attr, 256 * 1024) == 0 &&
+			pthread_create(&thread, &attr, amp_fav_lookup_worker, job) == 0) {
+			pthread_detach(thread);
+			started = true;
+		}
+		pthread_attr_destroy(&attr);
+	}
+	if (!started) {
+		free(job);
+	}
+}
+
+static void amp_fav_prepare_current(const char *path, const ampapi_song_t *song) {
+	if (!path || !path[0] || !song) {
+		return;
+	}
+	if (strcmp(amp_fav_path, path) != 0) {
+		amp_fav_generation++;
+		snprintf(amp_fav_path, sizeof(amp_fav_path), "%s", path);
+		amp_fav_library_id[0] = '\0';
+		amp_fav_state = false;
+		amp_fav_known = false;
+		amp_fav_queried_path[0] = '\0';
+	}
+	if (amp_fav_known) {
+		return;
+	}
+	if (song->id[0] == 'i' && song->id[1] == '.') {
+		amp_fav_state = true;
+		snprintf(amp_fav_library_id, sizeof(amp_fav_library_id), "%s", song->id);
+		amp_fav_known = true;
+		return;
+	}
+	const char *key = amp_song_key(song);
+	amp_lib_entry_t *cached = amp_lib_cache_find(key);
+	if (cached) {
+		amp_fav_state = cached->in_library;
+		snprintf(amp_fav_library_id, sizeof(amp_fav_library_id), "%s", cached->library_id);
+		amp_fav_known = true;
+		return;
+	}
+	if (!key[0] || strcmp(amp_fav_queried_path, path) == 0) {
+		return;
+	}
+	snprintf(amp_fav_queried_path, sizeof(amp_fav_queried_path), "%s", path);
+	amp_fav_start_lookup(path, song, key);
+}
+
+typedef struct {
+	char path[512];
+	char key[128];
+	ampapi_song_t song;
+	char library_id[128];
 	char error[192];
 	bool want;
 	bool ok;
@@ -5958,7 +6126,21 @@ static void amp_fav_done_async(void *user) {
 	if (!job) {
 		return;
 	}
-	if (!job->ok) {
+	if (job->ok) {
+		if (strcmp(amp_fav_path, job->path) == 0) {
+			amp_fav_state = job->want;
+			amp_fav_known = true;
+			if (!job->want) {
+				amp_fav_library_id[0] = '\0';
+			}
+		}
+		if (job->key[0]) {
+			amp_lib_cache_put(job->key, job->want,
+							  job->want && strcmp(amp_fav_path, job->path) == 0
+								  ? amp_fav_library_id
+								  : "");
+		}
+	} else {
 		if (strcmp(amp_fav_path, job->path) == 0) {
 			amp_fav_state = !job->want;
 		}
@@ -5978,14 +6160,60 @@ static void *amp_fav_worker(void *arg) {
 			snprintf(job->error, sizeof(job->error), "amp_not_authenticated");
 		}
 		job->ok = false;
-	} else {
-		job->ok = ampapi_rating_set(me.dev_token, me.music_user_token, job->song_id,
-									job->want ? 1 : 0, job->want, job->error,
-									sizeof(job->error)) == 0;
+	} else if (job->want) {
+		const char *id = (job->song.id[0] == 'i' && job->song.id[1] == '.')
+							 ? job->song.id
+							 : (job->song.play_id[0] ? job->song.play_id : job->song.id);
+		job->ok = ampapi_rating_set(me.dev_token, me.music_user_token, id, 1, true,
+									job->error, sizeof(job->error)) == 0;
 		if (!job->ok && !job->error[0]) {
 			snprintf(job->error, sizeof(job->error), "amp_add_failed");
 		}
+	} else {
+		char library_id[128] = "";
+		if (job->song.id[0] == 'i' && job->song.id[1] == '.') {
+			snprintf(library_id, sizeof(library_id), "%s", job->song.id);
+		} else if (job->library_id[0]) {
+			snprintf(library_id, sizeof(library_id), "%s", job->library_id);
+		} else {
+			ampapi_song_status_t st;
+			memset(&st, 0, sizeof(st));
+			char se[192] = "";
+			if (ampapi_song_status(me.dev_token, me.music_user_token, &job->song, &st,
+								   se, sizeof(se)) != 0) {
+				snprintf(job->error, sizeof(job->error), "%s",
+						 se[0] ? se : "amp_add_failed");
+				job->ok = false;
+				goto worker_done;
+			}
+			if (!st.in_library) {
+				// Already absent from the library; still clear any stale love
+				// rating below. The heart stays outlined.
+				snprintf(library_id, sizeof(library_id), "%s", "");
+			} else {
+				snprintf(library_id, sizeof(library_id), "%s", st.library_id);
+			}
+		}
+		if (library_id[0] &&
+			ampapi_library_remove(me.dev_token, me.music_user_token, "songs", library_id,
+								  job->error, sizeof(job->error)) != 0) {
+			job->ok = false;
+			if (!job->error[0]) {
+				snprintf(job->error, sizeof(job->error), "amp_add_failed");
+			}
+			goto worker_done;
+		}
+		// Best effort: drop the love rating too, but removing from the cloud
+		// library is what the heart shows.
+		char rerr[192] = "";
+		const char *rat_id = (job->song.id[0] == 'i' && job->song.id[1] == '.')
+								 ? job->song.id
+								 : (job->song.play_id[0] ? job->song.play_id : job->song.id);
+		(void)ampapi_rating_set(me.dev_token, me.music_user_token, rat_id, 0, false, rerr,
+								sizeof(rerr));
+		job->ok = true;
 	}
+worker_done:
 	memset(&me, 0, sizeof(me));
 	if (!gui_post(amp_fav_done_async, job)) {
 		free(job);
@@ -6006,6 +6234,8 @@ static void amp_favorite_toggle(const char *path, const ampapi_song_t *song) {
 	bool want = !amp_fav_is_set(path);
 	snprintf(amp_fav_path, sizeof(amp_fav_path), "%s", path);
 	amp_fav_state = want;
+	amp_fav_known = true;
+	amp_fav_generation++;
 	amp_fav_job_t *job = calloc(1, sizeof(*job));
 	if (!job) {
 		amp_fav_state = !want;
@@ -6013,7 +6243,9 @@ static void amp_favorite_toggle(const char *path, const ampapi_song_t *song) {
 		return;
 	}
 	snprintf(job->path, sizeof(job->path), "%s", path);
-	snprintf(job->song_id, sizeof(job->song_id), "%s", id);
+	snprintf(job->key, sizeof(job->key), "%s", amp_song_key(song));
+	snprintf(job->library_id, sizeof(job->library_id), "%s", amp_fav_library_id);
+	job->song = *song;
 	job->want = want;
 	pthread_t thread;
 	pthread_attr_t attr;
@@ -6081,6 +6313,10 @@ static void update_fav_button(void) {
 			device_state_t state;
 			device_state_get(&state);
 			if (ampstream_owns(state.current_file)) {
+				ampapi_song_t amp_song;
+				if (ampstream_song_for(state.current_file, &amp_song)) {
+					amp_fav_prepare_current(state.current_file, &amp_song);
+				}
 				starred = amp_fav_is_set(state.current_file);
 			} else {
 				starred = state.current_file[0] && library_fav_contains(state.current_file);

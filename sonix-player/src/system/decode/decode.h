@@ -176,6 +176,9 @@ bool decoder_is_amp_file(const decoder_t *dec);
 // (done/total * 0.90), this stays independent of how far into the track
 // playback has moved, so a bounded producer window never looks "starved".
 bool decoder_amp_headroom_secs(decoder_t *dec, int sample_rate, double *seconds);
+// Lets the producer run ahead of its pacing window while the audio thread
+// waits for a forward seek target (0 clears it).
+void decoder_amp_set_seek_target(decoder_t *dec, uint64_t frame);
 
 // True if this file is still growing while being read.
 //
