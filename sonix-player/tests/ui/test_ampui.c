@@ -384,9 +384,12 @@ int ampapi_library_artist_catalog(const char *dev_token, const char *music_user_
 								  const char *library_id, char *catalog_id,
 								  size_t catalog_id_size, char *catalog_name,
 								  size_t catalog_name_size, char *error, size_t error_size) {
-	(void)dev_token; (void)music_user_token; (void)library_id; (void)catalog_id;
-	(void)catalog_id_size; (void)catalog_name; (void)catalog_name_size;
+	(void)dev_token; (void)music_user_token; (void)library_id;
 	if (error && error_size) { error[0] = '\0'; }
+	if (catalog_id && catalog_id_size) { snprintf(catalog_id, catalog_id_size, "%s", "999"); }
+	if (catalog_name && catalog_name_size) {
+		snprintf(catalog_name, catalog_name_size, "%s", "Full Artist");
+	}
 	return 0;
 }
 void ampkeep_cleanup_stub(void);
@@ -953,6 +956,60 @@ static void test_search_pills_menus_and_artist_pages(void) {
 	printf("PASS search category pills/recent, row Go-to-artist/album, artist Top Songs/album tracks, query persistence\n");
 }
 
+static void test_library_artist_show_in_apple_music(void) {
+	test_signed_in = true;
+	load_main_again();
+	lv_obj_t *lib_tab = button_with_label(lv_screen_active(), tr("amp_tab_library"));
+	assert(lib_tab);
+	press(lib_tab);
+	lv_obj_t *artists_kind = button_with_label(lv_screen_active(), tr("amp_kind_artists"));
+	assert(artists_kind);
+	press(artists_kind);
+	assert(wait_for_text("Library Song"));
+	lv_obj_t *row = button_with_label(lv_screen_active(), "Library Song");
+	assert(row);
+	lv_obj_t *menu = button_with_icon(row, &icon_ellipsis_vertical);
+	assert(menu);
+	press(menu);
+	assert(popover_visible());
+	assert(find_label_with_text(lv_layer_top(), tr("amp_show_in_apple_music")));
+	lv_obj_t *show = button_with_label(lv_layer_top(), tr("amp_show_in_apple_music"));
+	assert(show);
+	press(show);
+	assert(wait_for_text("Album Row"));
+	assert(find_label_with_text(lv_screen_active(), tr("amp_artist_top_songs")));
+
+	// Back to the library artists list, open the library artist page, and use
+	// its top-right three-dot menu the same way.
+	lv_obj_t *back = button_with_label(lv_screen_active(), tr("amp_back"));
+	assert(back);
+	press(back);
+	assert(wait_for_text("Library Song"));
+	row = button_with_label(lv_screen_active(), "Library Song");
+	assert(row);
+	press_short(row);
+	assert(wait_for_text("Album Row"));
+	lv_obj_t *corner_more = NULL;
+	uint32_t n = lv_obj_get_child_count(lv_screen_active());
+	for (uint32_t i = 0; i < n; i++) {
+		lv_obj_t *c = lv_obj_get_child(lv_screen_active(), i);
+		if (lv_obj_check_type(c, &lv_button_class) &&
+			find_image_with_src(c, &icon_ellipsis_vertical)) {
+			corner_more = c;
+			break;
+		}
+	}
+	assert(corner_more);
+	press(corner_more);
+	assert(popover_visible());
+	lv_obj_t *show2 = button_with_label(lv_layer_top(), tr("amp_show_in_apple_music"));
+	assert(show2);
+	press(show2);
+	assert(wait_for_text(tr("amp_artist_top_songs")));
+	assert(find_label_with_text(lv_screen_active(), tr("amp_artist_top_songs")));
+	printf("PASS library artist three-dot opens the full catalog artist page\n");
+}
+
 int main(int argc, char **argv) {
 	assert(argc == 2);
 	char card[] = "/tmp/sonix-ampui-XXXXXX";
@@ -978,6 +1035,7 @@ int main(int argc, char **argv) {
 	test_signed_out_welcome();
 	test_signed_in_tabs();
 	test_search_pills_menus_and_artist_pages();
+	test_library_artist_show_in_apple_music();
 
 	printf("ampui tests passed\n");
 	return 0;

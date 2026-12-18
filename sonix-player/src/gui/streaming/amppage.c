@@ -4210,11 +4210,10 @@ static void poll_cb(lv_timer_t *timer) {
 					rebuild_list();
 				}
 			} else if (result->job.kind == JOB_ARTIST_CATALOG) {
-				if (result->count > 0 && result->song.id[0] &&
-					view_kind == VIEW_ARTIST_ALBUMS && view_library_source) {
-					// The library artist page is the parent, so Back returns
-					// there; this is the full catalog artist page (Top Songs
-					// plus catalog albums).
+				// Works from both the library artist's detail page and its row
+				// ellipsis in the Library artists list: the current list is
+				// saved as parent so Back returns to where the user came from.
+				if (result->count > 0 && result->song.id[0]) {
 					drill_open(JOB_DRILL, VIEW_ARTIST_ALBUMS, false, result->song.id,
 							   result->song.title[0] ? result->song.title
 													 : list_source_term);
