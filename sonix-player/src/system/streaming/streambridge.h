@@ -82,6 +82,10 @@ bool streambridge_start_source(streambridge_t *bridge, const streambridge_source
 void streambridge_promote(streambridge_t *bridge);
 void streambridge_cancel(streambridge_t *bridge);
 void streambridge_state(streambridge_t *bridge, streambridge_state_t *out);
+// Waits (bounded) until this bridge's producer has finished its current
+// source and closed it, so a switch can reuse the memory budget without two
+// source contexts alive at once.
+void streambridge_wait_source_idle(streambridge_t *bridge, int timeout_ms);
 
 // Register once, at audio_init. This aborts on stop/replacement/shutdown, NOT
 // pause: returning EOF from inside a codec on pause would poison its state.

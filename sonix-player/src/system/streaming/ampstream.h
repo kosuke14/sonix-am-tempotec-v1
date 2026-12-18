@@ -10,10 +10,12 @@
 
 // The Apple Music streaming source: the Apple twin of subsonicstream. Tracks
 // are named by pseudo-paths -- "amp://<generation>/<index>.aac" -- that name
-// slots, not URLs, so the audio side never does I/O by accident; the producer
-// behind the bridge fetches the track's HLS, decrypts it natively
-// and re-emits plain ADTS AAC into the ring, where the existing ADTS decoder
-// plays it. No spool file, a bounded ring, nothing on the card.
+// queue entries, not URLs, so the audio side never does I/O by accident; the
+// producer fetches the track's HLS, decrypts it natively and writes the plain
+// ADTS/ALAC/EC-3 frames into a local growing file under
+// .local/applemusic-cache, which the decoder reads through growfile. The file
+// is removed when the track is released; no lossless fragment is held in
+// anonymous RAM alongside the decoder ring.
 
 #define AMP_PATH_PREFIX "amp://"
 #define AMP_PATH_MAX 96
@@ -46,13 +48,15 @@ void ampstream_cancel(void);
 void ampstream_reset(void); // also drops the queued ids: a new page owns them
 bool ampstream_network_wanted(void);
 
-// The decoder's lease on the playing track's bridge.
+// The decoder's lease token for the playing track (owns its slot and file).
 streambridge_t *ampstream_acquire(const char *path, int *duration, int *bitrate);
 void ampstream_release(streambridge_t *bridge);
 
 // The codec the producer settled on, known once the init segment is parsed.
-// The ring carries AAC as ADTS frames and ALAC as [u32 length][access unit]
-// records; the decoder asks here which one to build.
+// The local growfile carries a small header with this geometry, then AAC as
+// ADTS frames or ALAC/EC-3 as length-prefixed access units. The decoder reads
+// the same framing it used in the RAM ring, but through growfile so a
+// lossless segment never has to sit in anonymous RAM beside the decoder.
 typedef struct {
 	bool alac;
 	bool ec3;
@@ -67,10 +71,22 @@ typedef struct {
 
 bool ampstream_info(const char *path, ampstream_info_t *out);
 
-// The fragment ceiling the variant pick plans against: the shared scratch
-// budget cut down by what MemAvailable reports right now. The download uses
-// it too, so a card short on room steps a kept track down the same ladder
-// playback walks.
+// A local, growing file the producer writes decrypted frames into. Opening
+// waits for the producer's header and an initial audio reserve (or the end of
+// a short/failed track); reads then block on growfile, which honours the
+// playback abort callback registered by audio_init().
+typedef struct ampstream_file ampstream_file_t;
+bool ampstream_file_open(const char *path, ampstream_info_t *out, ampstream_file_t **file);
+size_t ampstream_file_read(ampstream_file_t *file, void *out, size_t bytes);
+void ampstream_file_close(ampstream_file_t *file);
+bool ampstream_file_failed(const ampstream_file_t *file);
+bool ampstream_file_is_growing(const ampstream_file_t *file);
+bool ampstream_file_span(ampstream_file_t *file, long *done, long *total);
+bool ampstream_file_take_starved(ampstream_file_t *file);
+
+// The fragment ceiling the variant pick plans against: the codec capability
+// budget, independent of transient MemAvailable so the selected quality is
+// never silently replaced with AAC.
 size_t ampstream_pick_budget(void);
 
 // Display metadata for the queue entry the path names.

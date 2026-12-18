@@ -581,7 +581,7 @@ $(BUILD)/test_ampstore_core: $(AMPSTORE_SRC) $(ROOT)/src/system/streaming/ampsto
 
 AMPS_SRC = test_ampstream.c ampstubs.c support.c $(ROOT)/src/system/streaming/ampstream.c \
            $(ROOT)/src/system/streaming/amphls.c $(ROOT)/src/system/streaming/ampfp4.c \
-           $(ROOT)/src/system/streaming/streambridge.c \
+           $(ROOT)/src/system/streaming/streambridge.c $(ROOT)/src/system/decode/growfile.c \
            $(ROOT)/src/system/image/tinfl.c \
            $(ROOT)/src/system/net/http.c $(ROOT)/src/system/net/tls.c \
            $(ROOT)/src/system/core/json.c $(ROOT)/src/system/core/config.c \

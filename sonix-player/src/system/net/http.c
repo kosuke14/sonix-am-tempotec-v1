@@ -43,6 +43,18 @@
 #define HTTP_URL_MAX (HTTP_URL_PATH_MAX + 600)
 
 static __thread char last_error[192];
+// A thread-local observer so every HTTP request a streaming producer makes
+// (dispatch, bag/SAP, FPS license, not only the media fragments) publishes its
+// socket to the same cancellation gate. Without this a track switch could not
+// interrupt an in-flight request and the cancelled producer held its segment
+// scratch alive beside the next track's.
+static __thread http_socket_cb tls_observe;
+static __thread void *tls_observe_user;
+
+void http_set_socket_observer(http_socket_cb observe, void *user) {
+	tls_observe = observe;
+	tls_observe_user = user;
+}
 
 // URL of the last hop of this thread's last successful request; see
 // http_last_final_url() in http.h.
@@ -358,8 +370,20 @@ static void conn_close(conn_t *c) {
 // the reason a handshake failed, which is worth carrying up: "expired
 // certificate" almost always means the device clock is wrong, and that is
 // something the user can fix.
+// Retire the published descriptor before closing it. Called on every failure
+// and success close path where an observer was used for the stream.
+static void stream_retire_fd(http_stream_t *st) {
+	if (st && st->observe && st->fd >= 0) {
+		st->observe(st->observer_user, -1);
+	}
+}
+
 static bool conn_open_observed(conn_t *c, const url_t *u, int timeout_secs, char *err, size_t err_size,
 							   http_socket_cb observe, void *user) {
+	if (!observe && tls_observe) {
+		observe = tls_observe;
+		user = tls_observe_user;
+	}
 	c->observe = observe;
 	c->observer_user = user;
 	c->fd = -1;
@@ -1297,8 +1321,13 @@ static bool stream_open_once(http_stream_t *st, const char *url, int timeout_sec
 
 	conn_t conn;
 	char err[192] = "";
-	if (!conn_open_observed(&conn, &u, timeout_secs, err, sizeof(err),
-							options ? options->socket_cb : NULL, options ? options->socket_user : NULL)) {
+	http_socket_cb observe = options ? options->socket_cb : NULL;
+	void *observe_user = options ? options->socket_user : NULL;
+	if (!observe && tls_observe) {
+		observe = tls_observe;
+		observe_user = tls_observe_user;
+	}
+	if (!conn_open_observed(&conn, &u, timeout_secs, err, sizeof(err), observe, observe_user)) {
 		return false;
 	}
 
@@ -1345,6 +1374,8 @@ static bool stream_open_once(http_stream_t *st, const char *url, int timeout_sec
 	// is not used again (it would also free the TLS session st references).
 	st->fd = conn.fd;
 	st->tls = conn.tls;
+	st->observe = observe;
+	st->observer_user = observe_user;
 
 	char headers[HTTP_HEADER_BUFFER];
 	int status = read_headers(&conn, headers, sizeof(headers), st->lead, sizeof(st->lead), &st->lead_len,
@@ -1353,8 +1384,9 @@ static bool stream_open_once(http_stream_t *st, const char *url, int timeout_sec
 
 	if (status < 0 || status >= 300) {
 		// Give up on this connection: close the socket that now belongs to st.
-		// tls_free() first -- its shutdown writes to the socket that close()
-		// is about to drop.
+		// Retire the observer first, then TLS, then close: tls_free() writes a
+		// close-notify while the descriptor is still ours.
+		stream_retire_fd(st);
 		if (st->tls) {
 			tls_free(st->tls);
 			st->tls = NULL;
@@ -1697,6 +1729,11 @@ void http_stream_close(http_stream_t *st) {
 	if (!st) {
 		return;
 	}
+	// Retire before any close/close-notify: a cancel arriving afterwards must
+	// never shutdown a descriptor that has been recycled for another socket.
+	stream_retire_fd(st);
+	st->observe = NULL;
+	st->observer_user = NULL;
 	// The TLS session first: it wants to write a close-notify, and it can only
 	// do that while the socket is still open.
 	if (st->tls) {

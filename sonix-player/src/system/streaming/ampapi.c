@@ -452,7 +452,16 @@ int ampapi_collection_page(const char *dev_token, const char *music_user_token,
 					 section[what], id, leaf, limit);
 		}
 	}
-	return fetch_items_ex(url, headers, "data", "next", has_more, out, max, error, error_size);
+	int rc = fetch_items_ex(url, headers, "data", "next", has_more, out, max, error,
+							error_size);
+	if (rc == -2 && what == AMPAPI_COLLECTION_ARTIST && error && error_size &&
+		strcmp(error, "ampapi_http_404") == 0) {
+		// An artist with no albums in this storefront answers 404 "No related
+		// resources"; that is an empty artist page, not a failed request.
+		error[0] = '\0';
+		return 0;
+	}
+	return rc;
 }
 
 int ampapi_collection(const char *dev_token, const char *music_user_token,
@@ -484,7 +493,14 @@ int ampapi_artist_top_songs(const char *dev_token, const char *music_user_token,
 			 "%s/v1/catalog/%.20s/artists/%.100s/view/top-songs?limit=%d"
 			 "&include%%5Bsongs%%5D=albums&extend%%5Bsongs%%5D=extendedAssetUrls",
 			 api_base, store, artist_id, limit);
-	return fetch_items_ex(url, headers, "data", "next", NULL, out, max, error, error_size);
+	int rc = fetch_items_ex(url, headers, "data", "next", NULL, out, max, error, error_size);
+	if (rc == -2 && error && error_size && strcmp(error, "ampapi_http_404") == 0) {
+		// Artists without a top-songs view answer 404; the page falls back to
+		// a song search by the artist's name instead of showing an error.
+		error[0] = '\0';
+		return 0;
+	}
+	return rc;
 }
 
 // MusicKit's song resources carry the enhanced HLS master URL under

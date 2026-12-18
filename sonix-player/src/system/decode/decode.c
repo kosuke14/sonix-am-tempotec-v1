@@ -595,7 +595,8 @@ struct decoder {
 	// Non-NULL when the file was still being written at open. Closed after the
 	// decoder, which reads through it right up to the end.
 	growfile_t *growing;
-	streambridge_t *buffered; // leased RAM source, released after the codec
+	streambridge_t *buffered; // leased source token, released after the codec
+	ampstream_file_t *amp_file; // Apple Music local growfile, when buffered is amp://
 
 	// One track of a CUE sheet: a window onto a file that holds a whole disc.
 	// The window is applied at this boundary rather than in each format's
@@ -606,6 +607,15 @@ struct decoder {
 	uint64_t cue_frames; // how many frames the track lasts
 	uint64_t cue_read;   // frames handed out since the window opened
 };
+
+// Read from whichever buffered source this decoder owns: the Apple Music
+// local growing file, or the Subsonic RAM bridge.
+static size_t buffered_read(decoder_t *dec, streambridge_t *source, void *out, size_t bytes) {
+	if (dec && dec->amp_file) {
+		return ampstream_file_read(dec->amp_file, out, bytes);
+	}
+	return streambridge_read(source, out, bytes);
+}
 
 // ".alac" is a label, not a container.
 //
@@ -1082,7 +1092,7 @@ static bool ec3stream_fill(decoder_t *dec) {
 		unsigned char lb[4];
 		size_t got = 0;
 		while (got < 4) {
-			size_t n = streambridge_read(s->src, lb + got, 4 - got);
+			size_t n = buffered_read(dec, s->src, lb + got, 4 - got);
 			if (!n) {
 				if (s->joc && !s->joc_drained) {
 					s->joc_drained = true;
@@ -1109,7 +1119,7 @@ static bool ec3stream_fill(decoder_t *dec) {
 		}
 		got = 0;
 		while (got < len) {
-			size_t n = streambridge_read(s->src, s->au + got, len - got);
+			size_t n = buffered_read(dec, s->src, s->au + got, len - got);
 			if (!n) {
 				if (s->joc && !s->joc_drained) {
 					s->joc_drained = true;
@@ -1404,7 +1414,7 @@ static bool adtsb_fill(decoder_t *dec) {
 			return true;
 		}
 		if (s->in_used >= s->in_have) {
-			size_t got = streambridge_read(s->source, s->in, sizeof(s->in));
+			size_t got = buffered_read(dec, s->source, s->in, sizeof(s->in));
 			if (got == 0) {
 				return false; // the stream ended
 			}
@@ -1498,7 +1508,7 @@ static bool alac_fill(decoder_t *dec) {
 			unsigned char lb[4];
 			size_t got = 0;
 			while (got < 4) {
-				size_t n = streambridge_read(s->source, lb + got, 4 - got);
+				size_t n = buffered_read(dec, s->source, lb + got, 4 - got);
 				if (!n) {
 					return false;
 				}
@@ -1519,7 +1529,7 @@ static bool alac_fill(decoder_t *dec) {
 			}
 			got = 0;
 			while (got < len) {
-				size_t n = streambridge_read(s->source, s->au + got, len - got);
+				size_t n = buffered_read(dec, s->source, s->au + got, len - got);
 				if (!n) {
 					return false;
 				}
@@ -2531,68 +2541,105 @@ static void release_buffered(streambridge_t *source, const char *path) {
 	}
 }
 
+static void buffered_open_fail(streambridge_t *source, const char *path,
+							   ampstream_file_t *ampfile, const char *error) {
+	if (ampfile) {
+		ampstream_file_close(ampfile);
+	}
+	if (source) {
+		if (error) {
+			streambridge_fail(source, error);
+		}
+		release_buffered(source, path);
+	}
+}
+
 static decoder_t *decoder_open_buffered(const char *path, decode_format_t format) {
+	bool is_amp = ampstream_owns(path);
 	int duration = 0;
-	streambridge_t *source = ampstream_owns(path) ? ampstream_acquire(path, &duration, NULL)
-												  : subsonicstream_acquire(path, &duration, NULL);
+	streambridge_t *source = is_amp ? ampstream_acquire(path, &duration, NULL)
+									: subsonicstream_acquire(path, &duration, NULL);
 	if (!source) {
 		return NULL;
 	}
-	if (!streambridge_prime(source)) {
-		release_buffered(source, path);
-		return NULL;
-	}
-	// The producer has parsed the init segment by now: Apple Music may have
-	// settled on ALAC, which the .aac pseudo-name cannot say.
 	ampstream_info_t amp_info = {0};
-	bool have_amp_info = ampstream_owns(path) && ampstream_info(path, &amp_info);
-	if (have_amp_info && amp_info.alac) {
-		format = DECODE_FORMAT_ALAC_MP4;
-	}
-	// EC-3 has no ADTS header to sniff either: the producer says what it is.
-	if (have_amp_info && amp_info.ec3) {
-		format = DECODE_FORMAT_EC3_STREAM;
+	ampstream_file_t *ampfile = NULL;
+	bool have_amp_info = false;
+	if (is_amp) {
+		if (!ampstream_file_open(path, &amp_info, &ampfile)) {
+			release_buffered(source, path);
+			return NULL;
+		}
+		have_amp_info = true;
+		if (amp_info.alac) {
+			format = DECODE_FORMAT_ALAC_MP4;
+		} else if (amp_info.ec3) {
+			format = DECODE_FORMAT_EC3_STREAM;
+		} else {
+			format = DECODE_FORMAT_AAC_ADTS;
+		}
+	} else {
+		if (!streambridge_prime(source)) {
+			release_buffered(source, path);
+			return NULL;
+		}
+		// The producer has parsed the init segment by now: Apple Music may have
+		// settled on ALAC, which the .aac pseudo-name cannot say.
+		have_amp_info = ampstream_owns(path) && ampstream_info(path, &amp_info);
+		if (have_amp_info && amp_info.alac) {
+			format = DECODE_FORMAT_ALAC_MP4;
+		}
+		// EC-3 has no ADTS header to sniff either: the producer says what it is.
+		if (have_amp_info && amp_info.ec3) {
+			format = DECODE_FORMAT_EC3_STREAM;
+		}
 	}
 	// Fail fast if a server ignored the requested codec, returned an API error
 	// under an unhelpful MIME type, or raw names a different original format.
 	// In particular, never scan megabytes of FLAC looking for an MP3 sync word.
-	unsigned char head[64];
-	size_t bytes = streambridge_peek(source, head, sizeof(head));
 	bool signature = false;
-	if (format == DECODE_FORMAT_FLAC) {
-		signature = bytes >= 4 && memcmp(head, "fLaC", 4) == 0;
-	} else if (format == DECODE_FORMAT_MP3) {
-		signature = bytes >= 3 && (memcmp(head, "ID3", 3) == 0 ||
-			(head[0] == 0xff && (head[1] & 0xe0) == 0xe0 && (head[1] & 6) != 0 &&
-			 (head[1] & 0x18) != 8 && (head[2] >> 4) != 0 && (head[2] >> 4) != 15 && (head[2] & 12) != 12));
-	} else if (format == DECODE_FORMAT_OPUS && bytes >= 36 && memcmp(head, "OggS", 4) == 0) {
-		for (size_t i = 27; i + 8 <= bytes; i++) {
-			if (memcmp(head + i, "OpusHead", 8) == 0) {
-				signature = true;
-				break;
-			}
+	if (is_amp) {
+		// The local container's header already named the codec and carried the
+		// ALAC cookie (or the E-AC-3 marker). Validate its shape here.
+		if (format == DECODE_FORMAT_AAC_ADTS) {
+			signature = have_amp_info && !amp_info.alac && !amp_info.ec3;
+		} else if (format == DECODE_FORMAT_ALAC_MP4) {
+			signature = have_amp_info && amp_info.alac && amp_info.cookie_len >= 24;
+		} else if (format == DECODE_FORMAT_EC3_STREAM) {
+			signature = have_amp_info && amp_info.ec3;
 		}
-	} else if (format == DECODE_FORMAT_AAC_ADTS) {
-		// The sync word alone: the rate and channels sit in every frame.
-		signature = bytes >= 2 && head[0] == 0xff && (head[1] & 0xf0) == 0xf0;
-	} else if (format == DECODE_FORMAT_ALAC_MP4) {
-		// The producer's own records: a four-byte length then the access unit,
-		// with the cookie already in hand. Nothing to sniff.
-		signature = have_amp_info;
-	} else if (format == DECODE_FORMAT_EC3_STREAM) {
-		// Marker+length records in the ring; the producer parsed the init
-		// segment (the entry is usually `enca` with frma `ec-3`).
-		signature = have_amp_info && amp_info.ec3;
+	} else {
+		unsigned char head[64];
+		size_t bytes = streambridge_peek(source, head, sizeof(head));
+		if (format == DECODE_FORMAT_FLAC) {
+			signature = bytes >= 4 && memcmp(head, "fLaC", 4) == 0;
+		} else if (format == DECODE_FORMAT_MP3) {
+			signature = bytes >= 3 && (memcmp(head, "ID3", 3) == 0 ||
+				(head[0] == 0xff && (head[1] & 0xe0) == 0xe0 && (head[1] & 6) != 0 &&
+				 (head[1] & 0x18) != 8 && (head[2] >> 4) != 0 && (head[2] >> 4) != 15 && (head[2] & 12) != 12));
+		} else if (format == DECODE_FORMAT_OPUS && bytes >= 36 && memcmp(head, "OggS", 4) == 0) {
+			for (size_t i = 27; i + 8 <= bytes; i++) {
+				if (memcmp(head + i, "OpusHead", 8) == 0) {
+					signature = true;
+					break;
+				}
+			}
+		} else if (format == DECODE_FORMAT_AAC_ADTS) {
+			// The sync word alone: the rate and channels sit in every frame.
+			signature = bytes >= 2 && head[0] == 0xff && (head[1] & 0xf0) == 0xf0;
+		} else if (format == DECODE_FORMAT_ALAC_MP4) {
+			signature = have_amp_info;
+		} else if (format == DECODE_FORMAT_EC3_STREAM) {
+			signature = have_amp_info && amp_info.ec3;
+		}
 	}
 	if (!signature) {
-		streambridge_fail(source, "subsonic_codec_mismatch");
-		release_buffered(source, path);
+		buffered_open_fail(source, path, ampfile, "subsonic_codec_mismatch");
 		return NULL;
 	}
 	decoder_t *dec = calloc(1, sizeof(*dec));
 	if (!dec) {
-		streambridge_fail(source, "subsonic_out_of_memory");
-		release_buffered(source, path);
+		buffered_open_fail(source, path, ampfile, "subsonic_out_of_memory");
 		return NULL;
 	}
 	dec->buffered = source;
@@ -2601,14 +2648,18 @@ static decoder_t *decoder_open_buffered(const char *path, decode_format_t format
 	// No `file`: a waveform/tag/index worker must not try to open a URI.
 	switch (format) {
 	case DECODE_FORMAT_MP3:
+		if (is_amp) {
+			free(dec);
+			buffered_open_fail(source, path, ampfile, "subsonic_codec_mismatch");
+			return NULL;
+		}
 		// Only header seeks: dr_mp3 discards the first ten bytes on a NULL
 		// seek callback when no ID3 tag is present, losing the first frame.
 		// The bridge can rewind those retained bytes and skip an ID3 header,
 		// but must never be scanned to EOF merely to count its frames.
 		if (!drmp3_init(&dec->impl.mp3, bridge_read, bridge_seek_mp3, NULL, NULL, source, NULL)) {
 			free(dec);
-			streambridge_fail(source, "subsonic_codec_mismatch");
-			release_buffered(source, path);
+			buffered_open_fail(source, path, ampfile, "subsonic_codec_mismatch");
 			return NULL;
 		}
 		dec->channels = (int)dec->impl.mp3.channels;
@@ -2621,8 +2672,7 @@ static decoder_t *decoder_open_buffered(const char *path, decode_format_t format
 		dec->impl.flac = drflac_open(bridge_read, bridge_seek_flac, bridge_tell_flac, source, NULL);
 		if (!dec->impl.flac) {
 			free(dec);
-			streambridge_fail(source, "subsonic_codec_mismatch");
-			release_buffered(source, path);
+			buffered_open_fail(source, path, ampfile, "subsonic_codec_mismatch");
 			return NULL;
 		}
 		dec->channels = (int)dec->impl.flac->channels;
@@ -2633,8 +2683,7 @@ static decoder_t *decoder_open_buffered(const char *path, decode_format_t format
 		dec->impl.opus = opusdec_open_stream(source, bridge_read_opus);
 		if (!dec->impl.opus) {
 			free(dec);
-			streambridge_fail(source, "subsonic_codec_mismatch");
-			release_buffered(source, path);
+			buffered_open_fail(source, path, ampfile, "subsonic_codec_mismatch");
 			return NULL;
 		}
 		dec->channels = opusdec_channels(dec->impl.opus);
@@ -2642,19 +2691,17 @@ static decoder_t *decoder_open_buffered(const char *path, decode_format_t format
 		dec->total_pcm_frames = opusdec_total_frames(dec->impl.opus);
 		break;
 	case DECODE_FORMAT_ALAC_MP4: {
-		// Apple Music's ALAC: the init segment supplied the cookie and the
-		// sample geometry, and the ring supplies length-prefixed access units.
+		// Apple Music's ALAC: the header supplied the cookie and the sample
+		// geometry, and the local growfile supplies length-prefixed access units.
 		if (!have_amp_info || amp_info.cookie_len < 24) {
 			free(dec);
-			streambridge_fail(source, "subsonic_codec_mismatch");
-			release_buffered(source, path);
+			buffered_open_fail(source, path, ampfile, "subsonic_codec_mismatch");
 			return NULL;
 		}
 		alac_state_t *s = calloc(1, sizeof(*s));
 		if (!s) {
 			free(dec);
-			streambridge_fail(source, "subsonic_out_of_memory");
-			release_buffered(source, path);
+			buffered_open_fail(source, path, ampfile, "subsonic_out_of_memory");
 			return NULL;
 		}
 		s->buffered = true;
@@ -2664,8 +2711,7 @@ static decoder_t *decoder_open_buffered(const char *path, decode_format_t format
 		if (!s->alac) {
 			alac_state_free(s);
 			free(dec);
-			streambridge_fail(source, "subsonic_codec_mismatch");
-			release_buffered(source, path);
+			buffered_open_fail(source, path, ampfile, "subsonic_codec_mismatch");
 			return NULL;
 		}
 		dec->impl.alac = s;
@@ -2679,8 +2725,7 @@ static decoder_t *decoder_open_buffered(const char *path, decode_format_t format
 		if (!s->au || !s->pcm) {
 			alac_state_free(s);
 			free(dec);
-			streambridge_fail(source, "subsonic_out_of_memory");
-			release_buffered(source, path);
+			buffered_open_fail(source, path, ampfile, "subsonic_out_of_memory");
 			return NULL;
 		}
 		if (duration > 0 && dec->sample_rate > 0) {
@@ -2689,14 +2734,13 @@ static decoder_t *decoder_open_buffered(const char *path, decode_format_t format
 		break;
 	}
 	case DECODE_FORMAT_AAC_ADTS:
-		// Apple Music: ADTS frames off the bridge. The same decoder as the
-		// file path, without an index and without seeks; the duration rides
+		// Apple Music: ADTS frames from the local growfile. The same decoder as
+		// the file path, without an index and without seeks; the duration rides
 		// on the lease and settles the total when the decoder speaks.
 		dec->impl.adtsb = calloc(1, sizeof(adtsb_state_t));
 		if (!dec->impl.adtsb) {
 			free(dec);
-			streambridge_fail(source, "subsonic_out_of_memory");
-			release_buffered(source, path);
+			buffered_open_fail(source, path, ampfile, "subsonic_out_of_memory");
 			return NULL;
 		}
 		dec->impl.adtsb->source = source;
@@ -2705,8 +2749,7 @@ static decoder_t *decoder_open_buffered(const char *path, decode_format_t format
 		if (!dec->impl.adtsb->aac) {
 			adtsb_state_free(dec->impl.adtsb);
 			free(dec);
-			streambridge_fail(source, "subsonic_out_of_memory");
-			release_buffered(source, path);
+			buffered_open_fail(source, path, ampfile, "subsonic_out_of_memory");
 			return NULL;
 		}
 		dec->impl.adtsb->duration = duration;
@@ -2719,8 +2762,7 @@ static decoder_t *decoder_open_buffered(const char *path, decode_format_t format
 		ec3stream_state_t *s = calloc(1, sizeof(*s));
 		if (!s) {
 			free(dec);
-			streambridge_fail(source, "subsonic_out_of_memory");
-			release_buffered(source, path);
+			buffered_open_fail(source, path, ampfile, "subsonic_out_of_memory");
 			return NULL;
 		}
 		s->src = source;
@@ -2730,8 +2772,7 @@ static decoder_t *decoder_open_buffered(const char *path, decode_format_t format
 		if (!s->dec) {
 			ec3stream_state_free(s);
 			free(dec);
-			streambridge_fail(source, "subsonic_codec_mismatch");
-			release_buffered(source, path);
+			buffered_open_fail(source, path, ampfile, "subsonic_codec_mismatch");
 			return NULL;
 		}
 		dec->impl.ec3s = s;
@@ -2747,23 +2788,38 @@ static decoder_t *decoder_open_buffered(const char *path, decode_format_t format
 #endif
 	default:
 		free(dec);
-		release_buffered(source, path);
+		buffered_open_fail(source, path, ampfile, NULL);
 		return NULL;
 	}
 	if (!dec->total_pcm_frames && duration > 0 && dec->sample_rate > 0) {
 		dec->total_pcm_frames = (uint64_t)duration * (uint64_t)dec->sample_rate;
 	}
+	dec->amp_file = ampfile;
 	return dec;
 }
-
 bool decoder_is_buffered(const decoder_t *dec) { return dec && dec->buffered; }
 
 bool decoder_wait_buffered(decoder_t *dec, bool (*abort)(void)) {
-	return !dec || !dec->buffered || streambridge_wait_decode(dec->buffered, abort);
+	if (!dec || !dec->buffered) {
+		return true;
+	}
+	if (dec->amp_file) {
+		// Opened with an initial reserve; later reads wait inside growfile and
+		// honour the abort callback. There is no ring watermark to wait for.
+		(void)abort;
+		return true;
+	}
+	return streambridge_wait_decode(dec->buffered, abort);
 }
 
 bool decoder_buffered_failed(const decoder_t *dec) {
-	return dec && dec->buffered && streambridge_failed(dec->buffered);
+	if (!dec || !dec->buffered) {
+		return false;
+	}
+	if (dec->amp_file) {
+		return ampstream_file_failed(dec->amp_file);
+	}
+	return streambridge_failed(dec->buffered);
 }
 
 decoder_t *decoder_open(const char *filepath, decode_format_t format) {
@@ -3633,10 +3689,24 @@ static uint64_t decoder_read_s32_inner(decoder_t *dec, uint64_t frame_count, int
 }
 
 uint64_t decoder_seekable_limit(decoder_t *dec) {
-	if (dec && dec->buffered) {
+	if (!dec || dec->total_pcm_frames == 0) {
 		return 0;
 	}
-	if (!dec || dec->total_pcm_frames == 0) {
+	if (dec->amp_file) {
+		// Apple Music is a buffered stream (no user seeking), but its local
+		// growing file still needs the same headroom estimate as Qobuz so the
+		// playback loop pauses to refill before the card underruns.
+		long done = 0, total = 0;
+		if (!ampstream_file_span(dec->amp_file, &done, &total) || total <= 0) {
+			return dec->total_pcm_frames;
+		}
+		double share = (double)done / (double)total;
+		if (share > 1.0) {
+			share = 1.0;
+		}
+		return (uint64_t)((double)dec->total_pcm_frames * share * 0.90);
+	}
+	if (dec->buffered) {
 		return 0;
 	}
 	if (!dec->growing) {
@@ -3656,7 +3726,13 @@ uint64_t decoder_seekable_limit(decoder_t *dec) {
 }
 
 bool decoder_is_growing(const decoder_t *dec) {
-	if (!dec || !dec->growing) {
+	if (!dec) {
+		return false;
+	}
+	if (dec->amp_file) {
+		return ampstream_file_is_growing(dec->amp_file);
+	}
+	if (!dec->growing) {
 		return false;
 	}
 	// `growing` stays attached even once the download has finished: what
@@ -3666,14 +3742,26 @@ bool decoder_is_growing(const decoder_t *dec) {
 }
 
 bool decoder_grow_span(decoder_t *dec, long *done, long *total) {
-	if (!dec || !dec->growing) {
+	if (!dec) {
+		return false;
+	}
+	if (dec->amp_file) {
+		return ampstream_file_span(dec->amp_file, done, total);
+	}
+	if (!dec->growing) {
 		return false;
 	}
 	return growfile_span(dec->growing, done, total);
 }
 
 bool decoder_take_starved(decoder_t *dec) {
-	if (!dec || !dec->growing) {
+	if (!dec) {
+		return false;
+	}
+	if (dec->amp_file) {
+		return ampstream_file_take_starved(dec->amp_file);
+	}
+	if (!dec->growing) {
 		return false;
 	}
 	return growfile_take_starved(dec->growing);
@@ -3984,6 +4072,10 @@ void decoder_close(decoder_t *dec) {
 		break;
 	}
 
+	if (dec->amp_file) {
+		ampstream_file_close(dec->amp_file);
+		dec->amp_file = NULL;
+	}
 	growfile_close(growing);
 	if (dec->buffered) {
 		release_buffered(dec->buffered, dec->path);

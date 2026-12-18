@@ -132,6 +132,7 @@ typedef struct {
 	unsigned serial;
 	job_kind_t kind;
 	char term[128];
+	char artist[128]; // artist name for the Top Songs fallback search
 	char album_id[128]; // the collection id a JOB_ALBUM/JOB_DRILL/JOB_STATION page lists
 	int view;		   // the list view a JOB_SEARCH/JOB_DRILL serves
 	bool library;	   // the drill-down reads the account's own, not the catalog
@@ -363,6 +364,17 @@ if (job.kind == JOB_SEARCH) {
 				if (result->count > 0 && !result->has_more && result->count == AMP_PAGE) {
 					result->has_more = true;
 				}
+				if (result->count == 0 && !result->error[0] && !job.library &&
+					job.view == VIEW_ARTIST_ALBUMS && job.term[0] && !job.append) {
+					// Some artists have no catalog artist-albums view in this
+					// storefront (HTTP 404 "No related resources"). The search
+					// endpoint still finds their albums by name, so the artist
+					// screen keeps its album section instead of going empty.
+					result->count = ampapi_search_kind_page(
+						me.dev_token, me.music_user_token, NULL, AMPAPI_ALBUMS, job.term, 0,
+						AMP_PAGE, NULL, result->songs, result->error,
+						sizeof(result->error));
+				}
 			} else if (!have_me) {
 				result->count = -1; // the /me failure is already the message
 			} else if (job.kind == JOB_ME) {
@@ -403,6 +415,15 @@ if (job.kind == JOB_SEARCH) {
 											  job.album_id, result->songs, AMP_PAGE,
 											  result->error, sizeof(result->error))
 					: -1;
+				if (result->count == 0 && !result->error[0] && job.artist[0]) {
+					// No top-songs view for this artist: fall through to the
+					// catalog's song results for the artist name so the page
+					// still lets the user play their songs.
+					result->count = ampapi_search_kind_page(
+						me.dev_token, me.music_user_token, NULL, AMPAPI_SONGS, job.artist, 0,
+						AMP_PAGE, NULL, result->songs, result->error,
+						sizeof(result->error));
+				}
 			} else if (job.kind == JOB_STATION) {
 				result->songs = calloc(10, sizeof(*result->songs));
 				result->offset = job.offset;
@@ -1585,12 +1606,24 @@ static void artist_top_songs_cb(lv_event_t *e) {
 		view_library_source || !list_source_id[0]) {
 		return;
 	}
-	char artist[128];
+	char artist[128], artist_id[128], title[192];
 	snprintf(artist, sizeof(artist), "%s", list_source_term[0] ? list_source_term
 															   : lv_label_get_text(list_title));
-	char title[192];
+	snprintf(artist_id, sizeof(artist_id), "%s", list_source_id);
 	snprintf(title, sizeof(title), "%s - %s", artist, tr("amp_artist_top_songs"));
-	drill_open(JOB_ARTIST_TOP, VIEW_ARTIST_TRACKS, false, list_source_id, title);
+	parent_scroll_y = lv_obj_get_scroll_y(list_container);
+	drill_save_parent();
+	list_clear(VIEW_ARTIST_TRACKS);
+	view_library_source = false;
+	list_source_kind = JOB_ARTIST_TOP;
+	list_source_library = false;
+	snprintf(list_source_id, sizeof(list_source_id), "%s", artist_id);
+	snprintf(list_source_term, sizeof(list_source_term), "%.127s", title);
+	job_t job = {.kind = JOB_ARTIST_TOP, .view = VIEW_ARTIST_TRACKS};
+	snprintf(job.album_id, sizeof(job.album_id), "%.127s", artist_id);
+	snprintf(job.term, sizeof(job.term), "%.127s", title);
+	snprintf(job.artist, sizeof(job.artist), "%s", artist);
+	submit(&job);
 }
 
 // The back row of a list that went down a level: the parent list comes back

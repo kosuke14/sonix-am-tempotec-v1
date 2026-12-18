@@ -31,9 +31,10 @@
 
 #define AMPKEEP_PART_SUFFIX ".part"
 // A media segment is a few seconds of AAC -- a few hundred kilobytes -- or
-// fifteen seconds of 24-bit ALAC: 5.8 MB at 96 kHz. Downloads run one
-// segment at a time, so a generous ceiling keeps every fetch bounded.
-#define AMPKEEP_SEG_MAX (8 * 1024 * 1024)
+// fifteen seconds of 24-bit ALAC: about 5.3 MB at 96 kHz and up to ~12.5 MB
+// at 192 kHz. Downloads run one segment at a time, so this ceiling carries
+// every catalog rendition without letting a segment grow unbounded.
+#define AMPKEEP_SEG_MAX (14 * 1024 * 1024)
 // The file's reserved table area: stsz dominates at 4 bytes per sample, so
 // 64 KB carries ~16k samples -- a 22-minute 24/192 track. Finalization
 // overwrites the region; an overflow fails the download honestly rather
@@ -123,25 +124,12 @@ static bool destination_path(const ampapi_song_t *song, char *out, size_t size) 
 	return out[0] != '\0';
 }
 
-// One bounded HTTP fetch into a malloc'd buffer.
-static bool fetch_url_range(const char *url, const char *content_type, const char *extra_headers,
-							size_t cap, uint8_t **out, size_t *out_len, char *error,
-							size_t error_size);
-
+// One bounded HTTP fetch into a malloc'd buffer (playlists, init metadata,
+// cover art).
 static bool fetch_url(const char *url, const char *content_type, size_t cap, uint8_t **out,
 					  size_t *out_len, char *error, size_t error_size) {
-	return fetch_url_range(url, content_type, NULL, cap, out, out_len, error, error_size);
-}
-
-// The same fetch with an optional Range header: the init segment of an
-// Apple playlist is a byte range of the _m.mp4 like every media slice --
-// a plain GET returns the whole file, fragments and all.
-static bool fetch_url_range(const char *url, const char *content_type, const char *extra_headers,
-							size_t cap, uint8_t **out, size_t *out_len, char *error,
-							size_t error_size) {
 	http_req_t req = {.method = "GET",
 					  .content_type = content_type,
-					  .extra_headers = extra_headers,
 					  .no_https_downgrade = true};
 	int status = 0;
 	if (!http_request(url, &req, (char **)out, out_len, cap, 30, &status) ||
@@ -150,6 +138,67 @@ static bool fetch_url_range(const char *url, const char *content_type, const cha
 		return false;
 	}
 	return *out != NULL;
+}
+
+// A byterange slice of the _m.mp4. Streaming lets a server that ignores Range
+// and answers 200 still be handled by skipping to the offset and stopping after
+// the slice, instead of truncating the whole resource at the buffer limit and
+// handing the caller bytes that are not the segment it asked for.
+static bool fetch_url_slice(const char *url, const char *extra_headers, uint64_t offset,
+							uint64_t length, size_t cap, uint8_t **out, size_t *out_len,
+							char *error, size_t error_size) {
+	if (length == 0 || length > cap) {
+		snprintf(error, error_size, "amp_fetch_too_large");
+		return false;
+	}
+	http_stream_t st;
+	int status = 0;
+	http_stream_options_t opts = {.no_icy = true,
+								  .no_https_downgrade = true,
+								  .extra_headers = extra_headers,
+								  .status_out = &status};
+	if (!http_stream_open_ex(&st, url, 30, &opts)) {
+		snprintf(error, error_size, "amp_fetch_http_%d", status);
+		return false;
+	}
+	uint8_t *buf = malloc((size_t)length + 1);
+	if (!buf) {
+		http_stream_close(&st);
+		snprintf(error, error_size, "amp_out_of_memory");
+		return false;
+	}
+	uint64_t skip = status == 200 ? offset : 0;
+	uint8_t chunk[16384];
+	while (skip > 0) {
+		int n = http_stream_read(&st, chunk,
+								 (int)(skip < sizeof(chunk) ? (size_t)skip : sizeof(chunk)));
+		if (n <= 0) {
+			http_stream_close(&st);
+			free(buf);
+			snprintf(error, error_size, "amp_fetch_short");
+			return false;
+		}
+		skip -= (uint64_t)n;
+	}
+	size_t got = 0;
+	while (got < (size_t)length) {
+		size_t left = (size_t)length - got;
+		int n = http_stream_read(&st, buf + got, (int)(left < sizeof(chunk) ? left : sizeof(chunk)));
+		if (n <= 0) {
+			break;
+		}
+		got += (size_t)n;
+	}
+	http_stream_close(&st);
+	if (got != (size_t)length) {
+		free(buf);
+		snprintf(error, error_size, "amp_fetch_short");
+		return false;
+	}
+	buf[got] = '\0';
+	*out = buf;
+	*out_len = got;
+	return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -656,20 +705,13 @@ static void *keep_worker(void *arg) {
 	// The fragment ceiling: one fetched slice is written out while the
 	// decrypt scratch is only the size of one sample, and a complete segment
 	// buffer is adopted as the carry buffer whenever the carry is empty
-	// instead of being copied. Leave a small reserve for the output file's
-	// buffers and step down only when the card is truly short on room.
-	size_t fragment_cap = AMPKEEP_SEG_MAX;
-	{
-		size_t budget = ampstream_pick_budget();
-		size_t reserve = 256 * 1024;
-		size_t own = budget > reserve ? budget - reserve : budget / 2;
-		if (own < 512 * 1024) {
-			own = 512 * 1024;
-		}
-		if (own < fragment_cap) {
-			fragment_cap = own;
-		}
-	}
+	// instead of being copied. Use the codec ceiling, not the live
+	// MemAvailable budget: a download runs backgrounded while the UI and the
+	// page cache are live, and applying the streaming memory margin here
+	// silently stepped the selected ALAC/Hi-Res rendition down to AAC even
+	// though the streaming path had chosen lossless. Decode the chosen
+	// quality or fail honestly; never substitute another codec.
+	const size_t fragment_cap = AMPKEEP_SEG_MAX;
 	if (ok) {
 		int tier_cap = 0, tier_floor = 0;
 		amphls_alac_tier(&tier_cap, &tier_floor);
@@ -715,16 +757,18 @@ static void *keep_worker(void *arg) {
 	// included, and the "init" would be megabytes of fragments.
 	if (ok && list.init_url[0]) {
 		char init_range[96] = {0};
-		const char *init_extra = NULL;
 		if (list.init_has_range && list.init_range_length > 0) {
 			snprintf(init_range, sizeof(init_range), "Range: bytes=%llu-%llu\r\n",
 					 (unsigned long long)list.init_range_offset,
 					 (unsigned long long)(list.init_range_offset +
 										  list.init_range_length - 1));
-			init_extra = init_range;
+			ok = fetch_url_slice(list.init_url, init_range, list.init_range_offset,
+								 list.init_range_length, AMPKEEP_SEG_MAX, &body, &body_len,
+								 error, sizeof(error));
+		} else {
+			ok = fetch_url(list.init_url, NULL, AMPKEEP_SEG_MAX, &body, &body_len, error,
+						   sizeof(error));
 		}
-		ok = fetch_url_range(list.init_url, NULL, init_extra, AMPKEEP_SEG_MAX, &body, &body_len,
-							 error, sizeof(error));
 		if (ok) {
 			ok = ampfp4_parse_init(body, body_len, &init, error, sizeof(error));
 		}
@@ -970,23 +1014,22 @@ static void *keep_worker(void *arg) {
 			break;
 		}
 		char range_hdr[96] = {0};
-		const char *extra = NULL;
 		if (list.segments[i].has_range && list.segments[i].range_length > 0) {
 			snprintf(range_hdr, sizeof(range_hdr), "Range: bytes=%llu-%llu\r\n",
 					 (unsigned long long)list.segments[i].range_offset,
 					 (unsigned long long)(list.segments[i].range_offset +
 										  list.segments[i].range_length - 1));
-			extra = range_hdr;
+			ok = fetch_url_slice(list.segments[i].url, range_hdr,
+								 list.segments[i].range_offset, list.segments[i].range_length,
+								 fragment_cap, &body, &body_len, error, sizeof(error));
+		} else {
+			ok = fetch_url(list.segments[i].url, NULL, fragment_cap, &body, &body_len, error,
+						   sizeof(error));
 		}
-		http_req_t freq = {.method = "GET",
-						   .extra_headers = extra,
-						   .no_https_downgrade = true};
-		int fstatus = 0;
-		ok = http_request(list.segments[i].url, &freq, (char **)&body, &body_len,
-						  fragment_cap, 30, &fstatus) &&
-			 (fstatus == 200 || fstatus == 206) && body_len <= fragment_cap;
 		if (!ok) {
-			snprintf(error, sizeof(error), "amp_fetch_http_%d", fstatus);
+			if (!error[0]) {
+				snprintf(error, sizeof(error), "amp_fetch_failed");
+			}
 			break;
 		}
 		if (carry_len == 0) {

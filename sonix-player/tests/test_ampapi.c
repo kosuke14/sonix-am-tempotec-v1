@@ -251,7 +251,7 @@ static void *http_serve(void *arg) {
 		} else if (strstr(req, "/search?") && strstr(req, "types=playlists")) {
 			body = SEARCH_PLAYLISTS_JSON;
 		} else if (strstr(req, "/v1/catalog/") && strstr(req, "/artists/") &&
-				   strstr(req, "/view/top-songs?")) {
+				   strstr(req, "/view/top-songs?") && !strstr(req, "/v1/catalog/nf/")) {
 			body = ARTIST_TOP_SONGS_JSON;
 		} else if (strstr(req, "GET /v1/catalog/jp/songs/144001611?extend=extendedAssetUrls")) {
 			body = ENHANCED_SONG_JSON;
@@ -478,6 +478,15 @@ int main(void) {
 	CHECK(strstr(path, "/v1/catalog/us/artists/125/view/top-songs?") != NULL);
 	CHECK(ampapi_artist_top_songs(dev, user, "us", "bad/id", items, 8, error, sizeof(error)) == -1);
 	CHECK(strcmp(error, "ampapi_bad_args") == 0);
+	// Artists without a top-songs view (404) are an empty page, not an error.
+	error[0] = 'x';
+	CHECK(ampapi_artist_top_songs(dev, user, "nf", "264736060", items, 8, error, sizeof(error)) == 0);
+	CHECK(error[0] == '\0');
+	// Likewise an artist whose catalog artist/albums view is missing.
+	error[0] = 'x';
+	CHECK(ampapi_collection(dev, user, "nf", false, AMPAPI_COLLECTION_ARTIST, "264736060",
+							items, 8, error, sizeof(error)) == 0);
+	CHECK(error[0] == '\0');
 
 	// The album-tracks entry point of the old shape rides the same core.
 	memset(items, 0, sizeof(items));

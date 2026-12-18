@@ -33,6 +33,7 @@ struct streambridge {
 	// that the stream is dead. wait_for extends for it and fails only when
 	// the producer is between calls and truly silent.
 	bool working;
+	bool source_active;
 	int fd; // published/retired under lock; only the worker ever closes it
 	char url[URL_CAP];
 	char error[192];
@@ -102,9 +103,12 @@ static bool observe_socket(void *user, int fd) {
 	opening_t *opening = user;
 	streambridge_t *b = opening->bridge;
 	pthread_mutex_lock(&b->lock);
-	bool keep = current(b, opening->generation) && !b->failed;
+	bool same_gen = b->generation == opening->generation;
+	bool keep = same_gen && current(b, opening->generation) && !b->failed;
 	if (fd < 0) {
-		b->fd = -1; // retired BEFORE close: no descriptor-reuse race
+		if (same_gen) {
+			b->fd = -1; // retired BEFORE close: no descriptor-reuse race
+		}
 	} else if (keep) {
 		b->fd = fd;
 	}
@@ -130,6 +134,9 @@ static bool source_stale(streambridge_source_t *src) {
 static void run_source(streambridge_t *b, unsigned generation, const streambridge_source_ops_t *ops,
 					   void *ops_user, uint64_t src_length) {
 	opening_t opening = {b, generation};
+	// Every HTTP request made by this producer (including the API dispatch and
+	// FairPlay key fetch) shares the bridge's socket cancellation gate.
+	http_set_socket_observer(observe_socket, &opening);
 	streambridge_source_t src = {
 		.ops = ops,
 		.user = ops_user,
@@ -150,6 +157,7 @@ static void run_source(streambridge_t *b, unsigned generation, const streambridg
 	pthread_mutex_lock(&b->lock);
 	if (!current(b, generation)) {
 		pthread_mutex_unlock(&b->lock);
+		http_set_socket_observer(NULL, NULL);
 		src.ops->close(&src); // the contract: always, open or not
 		return;
 	}
@@ -158,6 +166,7 @@ static void run_source(streambridge_t *b, unsigned generation, const streambridg
 		b->fetching = false;
 		pthread_cond_broadcast(&b->changed);
 		pthread_mutex_unlock(&b->lock);
+		http_set_socket_observer(NULL, NULL);
 		src.ops->close(&src);
 		return;
 	}
@@ -245,6 +254,7 @@ static void run_source(streambridge_t *b, unsigned generation, const streambridg
 			break;
 		}
 	}
+	http_set_socket_observer(NULL, NULL);
 	pthread_mutex_lock(&b->lock);
 	b->fetching = false;
 	pthread_cond_broadcast(&b->changed);
@@ -282,10 +292,15 @@ static void *producer(void *arg) {
 		b->opened = b->eof = b->failed = false;
 		b->error[0] = '\0';
 		b->fetching = true;
+		b->source_active = true;
 		pthread_mutex_unlock(&b->lock);
 
 		if (!have_url) {
 			run_source(b, generation, ops, ops_user, src_length);
+			pthread_mutex_lock(&b->lock);
+			b->source_active = false;
+			pthread_cond_broadcast(&b->changed);
+			pthread_mutex_unlock(&b->lock);
 			continue;
 		}
 
@@ -301,12 +316,15 @@ static void *producer(void *arg) {
 				fail_locked(b, http_last_error() ? http_last_error() : "subsonic_stream_failed");
 			}
 			b->fetching = false;
+			b->source_active = false;
 			pthread_cond_broadcast(&b->changed);
 			pthread_mutex_unlock(&b->lock);
 			continue;
 		}
 		b->fd = stream.fd;
 		if (!current(b, generation)) {
+			b->source_active = false;
+			pthread_cond_broadcast(&b->changed);
 			pthread_mutex_unlock(&b->lock);
 			close_stream(b, &stream);
 			continue;
@@ -322,6 +340,8 @@ static void *producer(void *arg) {
 		}
 		if (strstr(mime, "json") || strstr(mime, "xml") || strncmp(mime, "text/", 5) == 0) {
 			fail_locked(b, "subsonic_stream_refused");
+			b->source_active = false;
+			pthread_cond_broadcast(&b->changed);
 			pthread_mutex_unlock(&b->lock);
 			close_stream(b, &stream);
 			continue;
@@ -425,6 +445,10 @@ static void *producer(void *arg) {
 			}
 		}
 		close_stream(b, &stream);
+		pthread_mutex_lock(&b->lock);
+		b->source_active = false;
+		pthread_cond_broadcast(&b->changed);
+		pthread_mutex_unlock(&b->lock);
 	}
 	return NULL;
 }
@@ -489,6 +513,7 @@ void streambridge_cancel(streambridge_t *b) {
 	memset(b->url, 0, sizeof(b->url));
 	if (b->fd >= 0) {
 		shutdown(b->fd, SHUT_RDWR);
+		b->fd = -1;
 	}
 	pthread_cond_broadcast(&b->changed);
 	pthread_mutex_unlock(&b->lock);
@@ -518,6 +543,7 @@ bool streambridge_start(streambridge_t *b, const char *url, bool prefetch) {
 	b->generation++;
 	if (b->fd >= 0) {
 		shutdown(b->fd, SHUT_RDWR);
+		b->fd = -1;
 	}
 	b->ops = NULL;
 	b->ops_user = NULL;
@@ -541,6 +567,7 @@ bool streambridge_start_source(streambridge_t *b, const streambridge_source_ops_
 	b->generation++;
 	if (b->fd >= 0) {
 		shutdown(b->fd, SHUT_RDWR);
+		b->fd = -1;
 	}
 	b->ops = ops;
 	b->ops_user = user;
@@ -622,6 +649,27 @@ static bool wait_for(streambridge_t *b, size_t target, streambridge_abort_fn abo
 		pthread_cond_timedwait(&b->changed, &b->lock, &tick);
 	}
 	return current(b, generation) && buffered(b) > 0;
+}
+
+void streambridge_wait_source_idle(streambridge_t *b, int timeout_ms) {
+	if (!b) {
+		return;
+	}
+	struct timespec until;
+	clock_gettime(CLOCK_MONOTONIC, &until);
+	until.tv_sec += timeout_ms / 1000;
+	until.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+	if (until.tv_nsec >= 1000000000L) {
+		until.tv_sec++;
+		until.tv_nsec -= 1000000000L;
+	}
+	pthread_mutex_lock(&b->lock);
+	while (b->source_active) {
+		if (pthread_cond_timedwait(&b->changed, &b->lock, &until) != 0) {
+			break;
+		}
+	}
+	pthread_mutex_unlock(&b->lock);
 }
 
 bool streambridge_prime(streambridge_t *b) {

@@ -1074,19 +1074,16 @@ static bool pcm_is_bluetooth(snd_pcm_t *pcm) {
 // bluealsa's client alive with its transport acquired so the headphones cannot
 // re-establish it either.
 //
-// So over Bluetooth the waiting is done here instead: ask how much is still
+// So the waiting is done here instead for every output: ask how much is still
 // queued, sleep, ask again, and give up at the deadline. snd_pcm_delay() reads
-// the stream's pointer and cannot block. On a real card the ordinary drain is
-// used, bounded by a clock that always runs.
+// the stream's pointer and cannot block. On the Ingenic card snd_pcm_drain()
+// itself has been seen to sit on a stopped clock after a track transition, so
+// the polling path is used there too and the handle is dropped at the end.
 static void pcm_drain_bounded(snd_pcm_t *pcm) {
 	if (!pcm) {
 		return;
 	}
-	if (!pcm_is_bluetooth(pcm)) {
-		snd_pcm_drain(pcm);
-		return;
-	}
-
+	bool bluetooth = pcm_is_bluetooth(pcm);
 	long waited_ms = 0;
 	long stalled_ms = 0;
 	snd_pcm_sframes_t previous = -1;
@@ -1112,8 +1109,8 @@ static void pcm_drain_bounded(snd_pcm_t *pcm) {
 		previous = left;
 
 		if (stalled_ms >= DRAIN_STALL_MS || waited_ms >= DRAIN_TIMEOUT_MS) {
-			fprintf(stderr, "audio[%ld]: the Bluetooth PCM will not drain (%ld frames left after %ld ms): letting it go\n",
-					log_ms(), (long)left, waited_ms);
+			fprintf(stderr, "audio[%ld]: the %s PCM will not drain (%ld frames left after %ld ms): letting it go\n",
+					log_ms(), bluetooth ? "Bluetooth" : "output", (long)left, waited_ms);
 			break;
 		}
 		usleep(20 * 1000);
@@ -5061,6 +5058,10 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 			// part of a second of buffer. Only when the handle was not held for
 			// the next track.
 			usleep(BT_REOPEN_SETTLE_MS * 1000);
+		} else if (replacing || played_to_the_end) {
+			// The next track's open must not be glued to this close: the
+			// driver needs a moment to finish tearing the old stream down.
+			usleep(120 * 1000);
 		}
 	}
 	pcm_device_open = keep_open;

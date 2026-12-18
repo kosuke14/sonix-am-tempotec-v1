@@ -453,6 +453,28 @@ static void load_page(void) {
 	assert(queued == 2 && selected == 0);
 }
 
+static bool amp_read_some(const char *path, size_t want) {
+	ampstream_info_t info;
+	ampstream_file_t *file = NULL;
+	if (!ampstream_file_open(path, &info, &file)) {
+		char err[192];
+		ampstream_take_error(err, sizeof(err));
+		fprintf(stderr, "ampstream_file_open failed for %s: %s\n", path, err);
+		return false;
+	}
+	uint8_t buf[4096];
+	size_t total = 0;
+	while (total < want) {
+		size_t n = ampstream_file_read(file, buf, sizeof(buf));
+		if (!n) {
+			break;
+		}
+		total += n;
+	}
+	ampstream_file_close(file);
+	return total > 0;
+}
+
 int main(void) {
 	// ---- the fixtures and the fakes ----
 	build_init(&g_init);
@@ -521,26 +543,27 @@ int main(void) {
 	assert(duration == 6); // 6100 ms, in whole seconds
 	assert(bitrate == 0);  // the producer picks the variant, not the queue
 
-	if (!streambridge_prime(bridge)) {
-		streambridge_state_t dbg;
-		streambridge_state(bridge, &dbg);
-		fprintf(stderr, "prime failed: opened=%d eof=%d failed=%d canceled=%d error=%s\n",
-				dbg.opened, dbg.eof, dbg.failed, dbg.canceled, dbg.error);
+	ampstream_info_t info;
+	ampstream_file_t *file = NULL;
+	if (!ampstream_file_open(g_paths[0], &info, &file)) {
 		char err2[192];
 		ampstream_take_error(err2, sizeof(err2));
-		fprintf(stderr, "take_error: %s\n", err2);
+		fprintf(stderr, "ampstream_file_open failed: %s\n", err2);
 		assert(0);
 	}
+	assert(!info.alac && !info.ec3 && info.channels == 2 && info.sample_rate == 44100);
 	uint8_t all[65536];
 	size_t have = 0;
 	for (;;) {
-		size_t got = streambridge_read(bridge, all + have, sizeof(all) - have);
+		size_t got = ampstream_file_read(file, all + have, sizeof(all) - have);
 		if (got == 0) {
 			break;
 		}
 		have += got;
 		assert(have < sizeof(all));
 	}
+	assert(!ampstream_file_failed(file));
+	ampstream_file_close(file);
 	assert(!streambridge_failed(bridge));
 
 	// Five ADTS frames: one plain (description 0), two wrapped batches of two
@@ -594,15 +617,14 @@ int main(void) {
 	load_page();
 	assert(ampstream_prepare(g_paths[0], sizeof(g_paths[0])));
 	streambridge_t *b0 = ampstream_acquire(g_paths[0], &duration, &bitrate);
-	assert(b0 && streambridge_prime(b0));
-	uint8_t part[4096];
-	assert(streambridge_read(b0, part, sizeof(part)) > 0);
+	assert(b0);
+	assert(amp_read_some(g_paths[0], 4096));
 	ampstream_prefetch(g_paths[1]);
 	assert(ampstream_prepare(g_paths[1], sizeof(g_paths[1])));
 	ampstream_release(b0);
 	streambridge_t *b1 = ampstream_acquire(g_paths[1], &duration, &bitrate);
 	assert(b1);
-	assert(streambridge_prime(b1));
+	assert(amp_read_some(g_paths[1], 4096));
 	ampstream_release(b1);
 	fprintf(stderr, "sequential second track ok\n");
 
@@ -612,13 +634,14 @@ int main(void) {
 	load_page();
 	assert(ampstream_prepare(g_paths[0], sizeof(g_paths[0])));
 	streambridge_t *s0 = ampstream_acquire(g_paths[0], &duration, &bitrate);
-	assert(s0 && streambridge_prime(s0));
+	assert(s0);
+	assert(amp_read_some(g_paths[0], 4096));
 	ampstream_prefetch(g_paths[1]);
 	ampstream_release(s0);
 	assert(ampstream_prepare(g_paths[1], sizeof(g_paths[1])));
 	streambridge_t *s1 = ampstream_acquire(g_paths[1], &duration, &bitrate);
 	assert(s1);
-	assert(streambridge_prime(s1));
+	assert(amp_read_some(g_paths[1], 4096));
 	ampstream_release(s1);
 
 	// ---- appending keeps ids stable and old played entries can be dropped ----
@@ -657,7 +680,8 @@ int main(void) {
 	// And the appended one is playable on its own lease.
 	assert(ampstream_prepare(appended_paths[0], sizeof(appended_paths[0])));
 	streambridge_t *sb = ampstream_acquire(appended_paths[0], &duration, &bitrate);
-	assert(sb && streambridge_prime(sb));
+	assert(sb);
+	assert(amp_read_some(appended_paths[0], 4096));
 	ampstream_release(sb);
 
 	// ---- the queue: a second page invalidates the old names ----

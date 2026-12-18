@@ -153,6 +153,12 @@ typedef struct {
 
 } http_req_t;
 
+// Called on the opening worker when a socket is created, during a pending TCP
+// connect, and with -1 BEFORE closing a failed/redirected/successful socket.
+// Return false to cancel setup.
+typedef bool (*http_socket_cb)(void *user, int fd);
+void http_set_socket_observer(http_socket_cb observe, void *user);
+
 // Like http_get_ex(), but with the method and body chosen by the caller.
 // Redirects are followed as usual; a 303, and a 301/302 on a POST, become a GET
 // to the new destination, which is what browsers do and what servers expect.
@@ -215,6 +221,14 @@ typedef struct {
 	// http_stream_read(); the caller polls it.
 	char stream_title[256];
 	bool title_changed;
+
+	// The cancellation/observer gate this stream was opened through. Kept here
+	// so http_stream_close() can retire the descriptor before closing it, and
+	// failed opens can retire it before their close path too. Without this a
+	// later cancel could shutdown() a recycled descriptor belonging to an
+	// unrelated connection.
+	http_socket_cb observe;
+	void *observer_user;
 } http_stream_t;
 
 // Connects, sends the request (asking for ICY metadata), reads the response
@@ -223,13 +237,10 @@ typedef struct {
 // fails, or the status is not 200.
 bool http_stream_open(http_stream_t *st, const char *url, int timeout_secs);
 
-// Called on the opening worker when a socket is created, during a pending TCP
-// connect, and with -1 BEFORE closing a failed/redirected socket. Return false
-// to cancel setup. An observer can publish fd under its own mutex so another
-// thread can shutdown (never close) it during TCP/TLS/header setup, not just
-// once the first body bytes arrive. On success the caller must unpublish fd
-// before http_stream_close. DNS itself remains the system resolver's call.
-typedef bool (*http_socket_cb)(void *user, int fd);
+// An observer can publish fd under its own mutex so another thread can
+// shutdown (never close) it during TCP/TLS/header setup, not just once the
+// first body bytes arrive. On success the caller must unpublish fd before
+// http_stream_close. DNS itself remains the system resolver's call.
 typedef struct {
 	http_socket_cb socket_cb;
 	void *socket_user;
