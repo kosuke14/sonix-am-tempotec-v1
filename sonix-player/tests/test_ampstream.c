@@ -536,7 +536,9 @@ int main(void) {
 	assert(md.has_tags);
 
 	// ---- the pipeline: the whole producer, end to end ----
+	assert(ampstream_start_state(NULL) == AMPSTREAM_START_FAILED);
 	ampstream_prepare(g_paths[0], sizeof(g_paths[0]));
+	assert(ampstream_start_state(g_paths[0]) != AMPSTREAM_START_FAILED);
 	int duration = -1, bitrate = -1;
 	streambridge_t *bridge = ampstream_acquire(g_paths[0], &duration, &bitrate);
 	assert(bridge);
@@ -552,6 +554,7 @@ int main(void) {
 		assert(0);
 	}
 	assert(!info.alac && !info.ec3 && info.channels == 2 && info.sample_rate == 44100);
+	assert(ampstream_start_state(g_paths[0]) == AMPSTREAM_START_READY);
 	uint8_t all[65536];
 	size_t have = 0;
 	for (;;) {
@@ -606,6 +609,7 @@ int main(void) {
 	assert((all[3] >> 6) == 2);								// channel configuration
 
 	// Two key fetches, one per key URI, both for this adam id.
+	assert(ampstream_start_state(g_paths[0]) == AMPSTREAM_START_READY);
 	assert(g_key_call_count == 2);
 	assert(strcmp(g_key_calls_log[0].uri, "skd://itunes.apple.com/k1") == 0);
 	assert(strcmp(g_key_calls_log[1].uri, "skd://itunes.apple.com/k2") == 0);
@@ -614,6 +618,7 @@ int main(void) {
 
 	// ---- a second track in the same queue, with prefetch ----
 	ampstream_release(bridge);
+	assert(ampstream_start_state(g_paths[0]) == AMPSTREAM_START_FAILED);
 	load_page();
 	assert(ampstream_prepare(g_paths[0], sizeof(g_paths[0])));
 	streambridge_t *b0 = ampstream_acquire(g_paths[0], &duration, &bitrate);

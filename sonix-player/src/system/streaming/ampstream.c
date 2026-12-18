@@ -1877,6 +1877,48 @@ bool ampstream_file_take_starved(ampstream_file_t *file) {
 	return file && file->g && growfile_take_starved(file->g);
 }
 
+ampstream_start_state_t ampstream_start_state(const char *path) {
+	if (!path || !ampstream_owns(path)) {
+		return AMPSTREAM_START_FAILED;
+	}
+	bool found = false, file_ready = false, eof = false, failed = false;
+	char file_path[512] = "";
+	pthread_mutex_lock(&lock);
+	for (int i = 0; i < 2; i++) {
+		if (!slots[i].path[0] || strcmp(slots[i].path, path) != 0) {
+			continue;
+		}
+		found = true;
+		streambridge_state_t state;
+		streambridge_state(slots[i].bridge, &state);
+		failed = state.failed || state.canceled;
+		eof = state.eof;
+		pthread_mutex_lock(&info_lock);
+		file_ready = slot_file_ready[i] && slot_file_path[i][0] != '\0';
+		if (file_ready) {
+			snprintf(file_path, sizeof(file_path), "%s", slot_file_path[i]);
+		}
+		pthread_mutex_unlock(&info_lock);
+		break;
+	}
+	pthread_mutex_unlock(&lock);
+	if (!found || failed) {
+		return AMPSTREAM_START_FAILED;
+	}
+	if (!file_ready) {
+		return AMPSTREAM_START_WAIT;
+	}
+	if (eof) {
+		return AMPSTREAM_START_READY; // short track or already fully produced
+	}
+	struct stat stbuf;
+	if (stat(file_path, &stbuf) == 0 &&
+		stbuf.st_size >= (off_t)(AMP_FILE_HEADER_SIZE + AMP_FILE_PRIME_BYTES)) {
+		return AMPSTREAM_START_READY;
+	}
+	return AMPSTREAM_START_WAIT;
+}
+
 void ampstream_release(streambridge_t *bridge) {
 	pthread_mutex_lock(&lock);
 	for (int i = 0; i < 2; i++) {

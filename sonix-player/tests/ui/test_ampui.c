@@ -209,6 +209,10 @@ bool ampstream_take_error(char *out, size_t size) {
 	if (out && size) { out[0] = '\0'; }
 	return false;
 }
+ampstream_start_state_t ampstream_start_state(const char *path) {
+	(void)path;
+	return AMPSTREAM_START_FAILED;
+}
 
 void ampnative_set_root(const char *sd_root) { (void)sd_root; }
 void anisette_set_root(const char *sd_root) { (void)sd_root; }

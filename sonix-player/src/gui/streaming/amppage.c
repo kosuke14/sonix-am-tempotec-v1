@@ -231,6 +231,87 @@ static void station_playback_begin(bool station) {
 	station_refill_serial++;
 }
 
+// ---------------------------------------------------------------------------
+// Opening the player after the stream has something to play
+//
+// Qobuz leaves its list on screen while the worker resolves the track and
+// fetches its cover, and only then opens the player. Apple Music's producer
+// does the equivalent loading (playback dispatch, HLS manifests, init segment
+// and the first audio buffer) on its own thread, so opening the sheet in the
+// tap handler showed an empty player stopped at 0:00 while that work was still
+// going on. Keep the list up and slide the player in once the header and first
+// reserve are on disk. A failed or superseded start leaves the list where it
+// is; the normal error toast reports the failure.
+// ---------------------------------------------------------------------------
+static lv_timer_t *play_open_timer;
+static char play_open_path[AMP_PATH_MAX];
+static int play_open_waited;
+
+static void play_open_finish(void) { player_sheet_open(true); }
+
+static void play_open_cancel(void) {
+	play_open_path[0] = '\0';
+	play_open_waited = 0;
+	if (play_open_timer) {
+		lv_timer_pause(play_open_timer);
+	}
+}
+
+static void play_open_tick(lv_timer_t *timer) {
+	(void)timer;
+	if (!play_open_path[0]) {
+		play_open_cancel();
+		return;
+	}
+	char current[512] = "";
+	audio_get_current_file(current, sizeof(current));
+	if (audio_get_status() == AUDIO_STATUS_STOPPED || strcmp(current, play_open_path) != 0) {
+		play_open_cancel();
+		return;
+	}
+	if (ampstream_owns(play_open_path)) {
+		ampstream_start_state_t state = ampstream_start_state(play_open_path);
+		if (state == AMPSTREAM_START_FAILED) {
+			play_open_cancel();
+			return;
+		}
+		if (state != AMPSTREAM_START_READY) {
+			play_open_waited++;
+			if (play_open_waited > 600) { // one minute; the decoder's own open gives up first
+				play_open_cancel();
+			}
+			return;
+		}
+	}
+	play_open_cancel();
+	play_open_finish();
+}
+
+// Apple Music streams open the player once the producer has enough audio to
+// start playback. A local preview has already finished loading in the worker,
+// so it opens straight away.
+static void player_open_when_ready(const char *path) {
+	// Prepare the hidden player now, the way Qobuz starts fetching the cover
+	// with the music: the artwork and lyrics load while the stream is still
+	// connecting, and the sheet only appears once there is audio behind it.
+	player_refresh_now_playing();
+	if (!path || !ampstream_owns(path)) {
+		play_open_cancel();
+		play_open_finish();
+		return;
+	}
+	if (!play_open_timer) {
+		play_open_timer = lv_timer_create(play_open_tick, 100, NULL);
+		if (!play_open_timer) {
+			play_open_finish();
+			return;
+		}
+	}
+	snprintf(play_open_path, sizeof(play_open_path), "%s", path);
+	play_open_waited = 0;
+	lv_timer_resume(play_open_timer);
+}
+
 // Per-tab live shelf caches (Home/New/Radio).
 static ampapi_shelf_t *tab_shelves[AMP_TAB_RADIO + 1];
 static int tab_shelf_counts[AMP_TAB_RADIO + 1];
@@ -1552,8 +1633,7 @@ static void row_cb(lv_event_t *e) {
 			station_playback_begin(view_kind == VIEW_STATION_TRACKS);
 			streamturn_abandon_all();
 			device_state_play_list(pointers, queued, selected);
-			player_refresh_now_playing();
-			player_sheet_open(true);
+			player_open_when_ready(pointers[selected]);
 		} else {
 			toast_error(error[0] ? error : "ampapi_failed");
 		}
@@ -2127,8 +2207,7 @@ static void play_song_array(const ampapi_song_t *songs, int count, int start, bo
 		station_playback_begin(station);
 		streamturn_abandon_all();
 		device_state_play_list(pointers, queued, selected);
-		player_refresh_now_playing();
-		player_sheet_open(true);
+		player_open_when_ready(pointers[selected]);
 	} else {
 		toast_error(error[0] ? error : "ampapi_failed");
 	}
@@ -3125,8 +3204,7 @@ static void play_shelf_songs(ampapi_shelf_t *shelf, int selected) {
 		station_playback_begin(false);
 		streamturn_abandon_all();
 		device_state_play_list(pointers, queued, chosen);
-		player_refresh_now_playing();
-		player_sheet_open(true);
+		player_open_when_ready(pointers[chosen]);
 	} else if (error[0]) {
 		toast_error(error);
 	}
@@ -4090,8 +4168,7 @@ static void poll_cb(lv_timer_t *timer) {
 					station_playback_begin(false);
 					streamturn_abandon_all();
 					device_state_play_list(one, 1, 0);
-					player_refresh_now_playing();
-					player_sheet_open(true);
+					player_open_when_ready(one[0]);
 				}
 			} else if (result->job.kind == JOB_LOGIN) {
 				if (result->count == 1) {

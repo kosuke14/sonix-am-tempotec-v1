@@ -86,6 +86,17 @@ bool ampstream_file_payload_span(ampstream_file_t *file, long *done, long *total
 long ampstream_file_consumed(const ampstream_file_t *file);
 bool ampstream_file_take_starved(ampstream_file_t *file);
 
+// Where a just-started stream is on its way to the first playable buffer.
+// WAIT means the producer has not yet written its header and initial reserve
+// (or reached the end of a short track); READY means the decoder can open the
+// local file and start audio; FAILED means the producer was canceled or died.
+typedef enum {
+	AMPSTREAM_START_WAIT = 0,
+	AMPSTREAM_START_READY,
+	AMPSTREAM_START_FAILED,
+} ampstream_start_state_t;
+ampstream_start_state_t ampstream_start_state(const char *path);
+
 // The fragment ceiling the variant pick plans against: the codec capability
 // budget, independent of transient MemAvailable so the selected quality is
 // never silently replaced with AAC.

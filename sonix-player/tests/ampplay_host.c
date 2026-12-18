@@ -79,6 +79,7 @@ int main(void) {
 		struct timespec t0, t1;
 		clock_gettime(CLOCK_MONOTONIC, &t0);
 		ampstream_prepare(paths[ti], sizeof(paths[ti]));
+		ampstream_start_state_t start = ampstream_start_state(paths[ti]);
 		decoder_t *dec = decoder_open(paths[ti], decode_detect_format(paths[ti]));
 		if (!dec) {
 			char why[192];
@@ -90,9 +91,13 @@ int main(void) {
 		}
 		clock_gettime(CLOCK_MONOTONIC, &t1);
 		double open_ms = (t1.tv_sec - t0.tv_sec) * 1000.0 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
-		printf("track %d codec=%s rate=%d ch=%d bits=%d open_ms=%.0f\n", ti,
+		ampstream_start_state_t ready = ampstream_start_state(paths[ti]);
+		printf("track %d codec=%s rate=%d ch=%d bits=%d open_ms=%.0f start=%d ready=%d\n", ti,
 			   decoder_codec_name(dec), decoder_sample_rate(dec), decoder_channels(dec),
-			   decoder_source_bits(dec), open_ms);
+			   decoder_source_bits(dec), open_ms, (int)start, (int)ready);
+		if (ready != AMPSTREAM_START_READY) {
+			any_failed = true;
+		}
 		char pcm_name[64];
 		snprintf(pcm_name, sizeof(pcm_name), "/tmp/ampplay-host-%d.pcm", ti);
 		FILE *out = fopen(pcm_name, "wb");
