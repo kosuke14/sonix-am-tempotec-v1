@@ -30,11 +30,21 @@
   <stop offset="0.78" stop-color="#B8D4FF"/>
   <stop offset="1" stop-color="#CDB8FF"/>
 </linearGradient>
+<linearGradient id="impact" x1="0" y1="0" x2="1" y2="0">
+  <stop offset="0" stop-color="#A7F3EB"/>
+  <stop offset="0.45" stop-color="#7DD3FC"/>
+  <stop offset="1" stop-color="#C4B5FD"/>
+</linearGradient>
 <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
   <stop offset="0" stop-color="#5EEAD4"/>
   <stop offset="0.35" stop-color="#60A5FA"/>
   <stop offset="0.7" stop-color="#A78BFA"/>
   <stop offset="1" stop-color="#F472B6"/>
+</linearGradient>
+<linearGradient id="icon" x1="0" y1="0" x2="1" y2="1">
+  <stop offset="0" stop-color="#5EEAD4"/>
+  <stop offset="0.48" stop-color="#60A5FA"/>
+  <stop offset="1" stop-color="#C084FC"/>
 </linearGradient>
 <linearGradient id="bar" x1="0" y1="0" x2="0" y2="1">
   <stop offset="0" stop-color="#FFFFFF"/>
@@ -44,15 +54,12 @@
 <filter id="blur80" x="-50%" y="-50%" width="200%" height="200%">
   <feGaussianBlur stdDeviation="80"/>
 </filter>
-<filter id="blur34" x="-50%" y="-50%" width="200%" height="200%">
-  <feGaussianBlur stdDeviation="34"/>
-</filter>
-<filter id="titleShadow" x="-10%" y="-20%" width="120%" height="150%">
-  <feDropShadow dx="0" dy="12" stdDeviation="18" flood-color="#000000" flood-opacity="0.36"/>
-</filter>
 <filter id="softGlow" x="-30%" y="-30%" width="160%" height="160%">
   <feGaussianBlur stdDeviation="7" result="blur"/>
   <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>
+</filter>
+<filter id="textShadow" x="-10%" y="-20%" width="120%" height="150%">
+  <feDropShadow dx="0" dy="10" stdDeviation="16" flood-color="#000000" flood-opacity="0.34"/>
 </filter>
 <pattern id="dots" width="30" height="30" patternUnits="userSpaceOnUse">
   <circle cx="2" cy="2" r="1.15" fill="#B9D4FF" opacity="0.11"/>
@@ -139,7 +146,7 @@
 <line x1="1276.6" y1="144.3" x2="1274.3" y2="132.4" stroke="#F472B6" stroke-width="6" stroke-linecap="round" opacity="0.42"/>
 <line x1="1293.2" y1="141.8" x2="1291.9" y2="128.4" stroke="#F472B6" stroke-width="6" stroke-linecap="round" opacity="0.43"/>
 <circle r="158" fill="url(#orb)" stroke="#DDF8FF" stroke-opacity="0.16" stroke-width="1.5"/>
-<circle r="138" fill="none" stroke="url(#accent)" stroke-opacity="0.20" stroke-width="1.2"/>
+<circle r="138" fill="none" stroke="url(#accent)" stroke-opacity="0.22" stroke-width="1.2"/>
 <rect x="-96.0" y="-35.0" width="15" height="70" rx="7.5" fill="url(#bar)" opacity="0.95"/>
 <rect x="-64.0" y="-56.0" width="15" height="112" rx="7.5" fill="url(#bar)" opacity="0.95"/>
 <rect x="-32.0" y="-77.0" width="15" height="154" rx="7.5" fill="url(#bar)" opacity="0.95"/>
@@ -149,26 +156,47 @@
 <rect x="96.0" y="-35.0" width="15" height="70" rx="7.5" fill="url(#bar)" opacity="0.95"/>
 </g>
 
-<g filter="url(#titleShadow)">
-  <rect x="1090" y="86" width="252" height="50" rx="25" fill="#FFFFFF" fill-opacity="0.065" stroke="#FFFFFF" stroke-opacity="0.17"/>
-  <circle cx="1119" cy="111" r="5" fill="#5EEAD4"/>
-  <text x="1137" y="118" font-family="Google Sans Flex" font-size="16" font-weight="600" letter-spacing="2.1" fill="#DDF8FF" style="font-variation-settings:'ROND' 35,'opsz' 18,'wght' 600;">24-BIT / 192 KHZ</text>
-  <rect x="1404" y="486" width="208" height="50" rx="25" fill="#FFFFFF" fill-opacity="0.065" stroke="#FFFFFF" stroke-opacity="0.17"/>
-  <circle cx="1433" cy="511" r="5" fill="#F472B6"/>
-  <text x="1451" y="518" font-family="Google Sans Flex" font-size="16" font-weight="600" letter-spacing="2.1" fill="#FFE4F4" style="font-variation-settings:'ROND' 35,'opsz' 18,'wght' 600;">DOLBY ATMOS</text>
+<g filter="url(#textShadow)">
+  <rect x="1062" y="76" width="300" height="58" rx="29" fill="#FFFFFF" fill-opacity="0.07" stroke="#FFFFFF" stroke-opacity="0.18"/>
+  <circle cx="1096" cy="105" r="6" fill="#5EEAD4"/>
+  <text x="1116" y="114" font-family="Google Sans Flex" font-size="22" font-weight="600" letter-spacing="1.8" fill="#DDF8FF" style="font-variation-settings:'ROND' 35,'opsz' 22,'wght' 620;">24-BIT / 192 KHZ</text>
+  <rect x="1372" y="486" width="268" height="58" rx="29" fill="#FFFFFF" fill-opacity="0.07" stroke="#FFFFFF" stroke-opacity="0.18"/>
+  <circle cx="1406" cy="515" r="6" fill="#F472B6"/>
+  <text x="1426" y="524" font-family="Google Sans Flex" font-size="22" font-weight="600" letter-spacing="1.8" fill="#FFE4F4" style="font-variation-settings:'ROND' 35,'opsz' 22,'wght' 620;">DOLBY ATMOS</text>
 </g>
 <!-- left content -->
 <g>
-  <rect x="120" y="128" width="478" height="46" rx="23" fill="#5EEAD4" fill-opacity="0.075" stroke="#5EEAD4" stroke-opacity="0.32"/>
-  <circle cx="148" cy="151" r="9" fill="#5EEAD4" fill-opacity="0.16"/>
-  <circle cx="148" cy="151" r="4.5" fill="#5EEAD4" filter="url(#softGlow)"/>
-  <text x="168" y="158" font-family="Google Sans Flex" font-size="16.5" font-weight="600" letter-spacing="2.5" fill="#B6F7EE" style="font-variation-settings:'ROND' 35,'opsz' 18,'wght' 600;">TEMPOTEC V1  ·  NATIVE APPLE MUSIC</text>
-  <text x="115" y="338" font-family="Google Sans Flex" font-size="162" font-weight="700" letter-spacing="-2.5" fill="url(#title)" filter="url(#titleShadow)" style="font-variation-settings:'ROND' 58,'opsz' 120,'wght' 710;">SonixAM V1</text>
-  <rect x="122" y="374" width="92" height="5" rx="2.5" fill="url(#accent)"/>
-  <text x="122" y="427" font-family="Google Sans Flex" font-size="30" font-weight="500" letter-spacing="0.5" fill="#C8D5F2" style="font-variation-settings:'ROND' 38,'opsz' 28,'wght' 500;">Lossless  ·  Hi-Res  ·  Dolby Atmos  ·  Spatial Audio</text>
-  <text x="123" y="502" font-family="Google Sans Flex" font-size="17" font-weight="600" letter-spacing="3" fill="#8497BD" style="font-variation-settings:'ROND' 30,'opsz' 18,'wght' 600;">APPLE MUSIC, FULLY NATIVE</text>
+  <rect x="120" y="86" width="254" height="48" rx="24" fill="#5EEAD4" fill-opacity="0.08" stroke="#5EEAD4" stroke-opacity="0.34"/>
+  <circle cx="148" cy="110" r="10" fill="#5EEAD4" fill-opacity="0.16"/>
+  <circle cx="148" cy="110" r="5" fill="#5EEAD4" filter="url(#softGlow)"/>
+  <text x="170" y="118" font-family="Google Sans Flex" font-size="22" font-weight="600" letter-spacing="2.2" fill="#B6F7EE" style="font-variation-settings:'ROND' 35,'opsz' 22,'wght' 620;">TEMPOTEC V1</text>
+  <text x="113" y="302" font-family="Google Sans Flex" font-size="152" font-weight="700" letter-spacing="-2" fill="url(#title)" filter="url(#textShadow)" style="font-variation-settings:'ROND' 58,'opsz' 120,'wght' 720;">SonixAM V1</text>
+  <!-- impact icon -->
+  <rect x="120" y="354" width="64" height="64" rx="18" fill="url(#icon)" filter="url(#textShadow)"/>
+  <g fill="#061021">
+    <ellipse cx="145" cy="397" rx="10" ry="7.5" transform="rotate(-18 145 397)"/>
+    <ellipse cx="171" cy="391" rx="10" ry="7.5" transform="rotate(-18 171 391)"/>
+    <rect x="151" y="368" width="6" height="28" rx="3"/>
+    <rect x="177" y="362" width="6" height="28" rx="3"/>
+    <path d="M151 368 L183 362 L183 373 L151 379 Z" rx="3"/>
+  </g>
+  <text x="204" y="407" font-family="Google Sans Flex" font-size="56" font-weight="700" letter-spacing="1" fill="url(#impact)" filter="url(#textShadow)" style="font-variation-settings:'ROND' 48,'opsz' 64,'wght' 700;">NATIVE APPLE MUSIC</text>
+  <!-- feature pills -->
+  <g filter="url(#textShadow)">
+    <rect x="120" y="458" width="176" height="54" rx="27" fill="#5EEAD4" fill-opacity="0.075" stroke="#5EEAD4" stroke-opacity="0.25"/>
+    <circle cx="147" cy="485" r="5" fill="#5EEAD4"/>
+    <text x="163" y="493" font-family="Google Sans Flex" font-size="24" font-weight="600" fill="#D5FBF5" style="font-variation-settings:'ROND' 38,'opsz' 24,'wght' 600;">Lossless</text>
+    <rect x="312" y="458" width="158" height="54" rx="27" fill="#60A5FA" fill-opacity="0.08" stroke="#60A5FA" stroke-opacity="0.26"/>
+    <circle cx="339" cy="485" r="5" fill="#60A5FA"/>
+    <text x="355" y="493" font-family="Google Sans Flex" font-size="24" font-weight="600" fill="#DCEBFF" style="font-variation-settings:'ROND' 38,'opsz' 24,'wght' 600;">Hi-Res</text>
+    <rect x="486" y="458" width="216" height="54" rx="27" fill="#A78BFA" fill-opacity="0.08" stroke="#A78BFA" stroke-opacity="0.26"/>
+    <circle cx="513" cy="485" r="5" fill="#A78BFA"/>
+    <text x="529" y="493" font-family="Google Sans Flex" font-size="24" font-weight="600" fill="#E8DEFF" style="font-variation-settings:'ROND' 38,'opsz' 24,'wght' 600;">Dolby Atmos</text>
+    <rect x="718" y="458" width="238" height="54" rx="27" fill="#F472B6" fill-opacity="0.075" stroke="#F472B6" stroke-opacity="0.24"/>
+    <circle cx="745" cy="485" r="5" fill="#F472B6"/>
+    <text x="761" y="493" font-family="Google Sans Flex" font-size="24" font-weight="600" fill="#FFE0F0" style="font-variation-settings:'ROND' 38,'opsz' 24,'wght' 600;">Spatial Audio</text>
+  </g>
 </g>
-<!-- corner highlight -->
 <rect x="0.75" y="0.75" width="1678.5" height="622.5" rx="31.25" fill="none" stroke="#FFFFFF" stroke-opacity="0.09" stroke-width="1.5"/>
 </g>
 </svg>
