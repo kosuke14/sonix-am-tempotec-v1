@@ -70,6 +70,16 @@ __attribute__((weak)) const char *storage_sd_root(void);
 #define AMP_FILE_MAGIC "AMPSTRM1"
 #define AMP_FILE_HEADER_SIZE 56
 #define AMP_FILE_PRIME_BYTES (256 * 1024)
+// Small AAC slices stay in RAM (a fraction of a megabyte); larger ALAC/EC-3
+// slices use the card temp file so no multi-megabyte scratch lives on the heap.
+#define AMP_RAM_SEGMENT_MAX (768 * 1024)
+// Producer pacing: stay a few seconds ahead of playback instead of decrypting
+// the whole track at full speed. The unread tail then remains in the page
+// cache, so the Bluetooth playback thread never has to wait on an SD read,
+// and the CPU/network work is spread across the track instead of one burst.
+#define AMP_PACE_SECONDS 7.0
+#define AMP_PACE_MIN (512L * 1024L)
+#define AMP_PACE_MAX (4L * 1024 * 1024)
 
 // The prefetch description (index 0) of an enhanced-HLS stream may carry a
 // key Apple publishes to every client; the samples still go through the same
@@ -83,6 +93,13 @@ static ampstream_info_t slot_info[2];
 static bool slot_info_ready[2];
 static bool slot_file_ready[2];
 static char slot_file_path[2][512];
+// Payload bytes the decoder has consumed from each slot's amp file. Read by
+// the producer's pacing loop so it only keeps a bounded window ahead.
+static long slot_consumed[2];
+// Set while a spare slot is being preloaded and no decoder has leased it yet;
+// its producer is then rate-limited so warming the next track cannot starve
+// Bluetooth audio.
+static unsigned char slot_prefetching[2];
 
 // ---------------------------------------------------------------------------
 // the source state: everything one start of one track owns
@@ -97,6 +114,10 @@ typedef struct {
 	char file_path[512];
 	FILE *out;
 	long file_pos;
+	long flushed_pos;
+	long started_ms;
+	double bytes_per_sec;
+	size_t pace_bytes;
 	bool file_finished;
 
 	amphls_playlist_t list;
@@ -109,8 +130,9 @@ typedef struct {
 	int key_next;
 
 	uint8_t *text;	// playlists and the init segment: small, fixed
-	uint8_t *scratch; // read-only mapping of one media segment file
+	uint8_t *scratch; // one media segment in RAM or a read-only file mapping
 	size_t scratch_len;
+	bool scratch_mapped;
 	char scratch_path[560];
 	uint8_t *concat;  // the batch's protected ranges, concatenated
 	uint8_t *emit;	// reassembled ADTS, drained by the bridge
@@ -512,19 +534,25 @@ static bool fetch_piece_to_file(streambridge_source_t *src, const char *url, boo
 	return true;
 }
 
-// The fragment is spent: the read-only mapping goes away before the next
-// segment truncates and rewrites the same temp file.
+// The fragment is spent: a RAM slice is freed, a card mapping is unmapped
+// before the next segment truncates and rewrites the same temp file.
 static void scratch_release(amp_source_t *st) {
 	if (!st->scratch) {
 		return;
 	}
-	munmap(st->scratch, st->scratch_len);
+	if (st->scratch_mapped) {
+		munmap(st->scratch, st->scratch_len);
+	} else {
+		free(st->scratch);
+	}
 	st->scratch = NULL;
 	st->scratch_len = 0;
+	st->scratch_mapped = false;
 }
 
-// Loads the next segment into the source's card temp file, maps it read-only
-// and slices it. True on success, false with the message filled on any error.
+// Loads the next segment, slices it, and leaves it in st->scratch. Small AAC
+// slices go to RAM; larger lossless/Atmos slices stream to the card temp file
+// and are mapped read-only, so they never live on the heap. True on success.
 static bool fetch_segment(amp_source_t *st, streambridge_source_t *src, char *error,
 						  size_t error_size) {
 	const char *key = amphls_key_for(&st->list, st->seg_next);
@@ -542,43 +570,60 @@ static bool fetch_segment(amp_source_t *st, streambridge_source_t *src, char *er
 		snprintf(error, error_size, "amp_fragment_too_large");
 		return false;
 	}
-	FILE *f = fopen(st->scratch_path, "wb");
-	if (!f) {
-		snprintf(error, error_size, "amp_cache_open_failed");
-		return false;
-	}
+	size_t cap = seg->has_range ? (size_t)seg->range_length : AMP_FRAGMENT_MAX;
 	size_t len = 0;
-	bool ok = fetch_piece_to_file(src, seg->url, seg->has_range != 0, seg->range_offset,
-								  seg->range_length,
-								  seg->has_range ? (size_t)seg->range_length : AMP_FRAGMENT_MAX,
-								  f, &len, error, error_size);
-	if (ok && fflush(f) != 0) {
-		snprintf(error, error_size, "amp_disk_write_failed");
-		ok = false;
+	if (cap <= AMP_RAM_SEGMENT_MAX) {
+		uint8_t *buf = malloc(cap + 1);
+		if (!buf) {
+			snprintf(error, error_size, "amp_out_of_memory");
+			return false;
+		}
+		if (!fetch_piece(src, seg->url, seg->has_range != 0, seg->range_offset,
+						 seg->range_length, buf, cap + 1, &len, error, error_size)) {
+			free(buf);
+			return false;
+		}
+		st->scratch = buf;
+		st->scratch_len = len;
+		st->scratch_mapped = false;
+	} else {
+		FILE *f = fopen(st->scratch_path, "wb");
+		if (!f) {
+			snprintf(error, error_size, "amp_cache_open_failed");
+			return false;
+		}
+		(void)setvbuf(f, NULL, _IOFBF, 32 * 1024);
+		bool ok = fetch_piece_to_file(src, seg->url, seg->has_range != 0, seg->range_offset,
+									  seg->range_length, cap, f, &len, error, error_size);
+		if (ok && fflush(f) != 0) {
+			snprintf(error, error_size, "amp_disk_write_failed");
+			ok = false;
+		}
+		if (fclose(f) != 0 && ok) {
+			snprintf(error, error_size, "amp_disk_write_failed");
+			ok = false;
+		}
+		if (!ok) {
+			unlink(st->scratch_path);
+			return false;
+		}
+		int fd = open(st->scratch_path, O_RDONLY);
+		if (fd < 0) {
+			unlink(st->scratch_path);
+			snprintf(error, error_size, "amp_disk_read_failed");
+			return false;
+		}
+		void *map = mmap(NULL, len, PROT_READ, MAP_PRIVATE, fd, 0);
+		close(fd);
+		if (map == MAP_FAILED) {
+			unlink(st->scratch_path);
+			snprintf(error, error_size, "amp_disk_read_failed");
+			return false;
+		}
+		st->scratch = map;
+		st->scratch_len = len;
+		st->scratch_mapped = true;
 	}
-	if (fclose(f) != 0 && ok) {
-		snprintf(error, error_size, "amp_disk_write_failed");
-		ok = false;
-	}
-	if (!ok) {
-		unlink(st->scratch_path);
-		return false;
-	}
-	int fd = open(st->scratch_path, O_RDONLY);
-	if (fd < 0) {
-		unlink(st->scratch_path);
-		snprintf(error, error_size, "amp_disk_read_failed");
-		return false;
-	}
-	void *map = mmap(NULL, len, PROT_READ, MAP_PRIVATE, fd, 0);
-	close(fd);
-	if (map == MAP_FAILED) {
-		unlink(st->scratch_path);
-		snprintf(error, error_size, "amp_disk_read_failed");
-		return false;
-	}
-	st->scratch = map;
-	st->scratch_len = len;
 	ampfp4_fragment_t frag;
 	if (!ampfp4_parse_fragment(st->scratch, len, (uint32_t)st->init.track_id, &st->init, &frag,
 							   error, error_size)) {
@@ -688,6 +733,7 @@ static bool amp_file_parse_header(const uint8_t *h, ampstream_info_t *out) {
 }
 
 static bool amp_dir_ensure(const char *path);
+static long amp_now_ms(void);
 
 // Cache root: the card when one is mounted, then the writable data partition,
 // then /tmp for host tests. The directory is created lazily.
@@ -873,6 +919,7 @@ static bool amp_source_open(streambridge_source_t *src, char *error, size_t erro
 		snprintf(error, error_size, "amp_cache_open_failed");
 		return false;
 	}
+	(void)setvbuf(st->out, NULL, _IOFBF, 32 * 1024);
 	uint8_t header[AMP_FILE_HEADER_SIZE];
 	amp_file_header(header, &st->init);
 	if (fwrite(header, 1, sizeof(header), st->out) != sizeof(header) || fflush(st->out) != 0) {
@@ -903,6 +950,20 @@ static bool amp_source_open(streambridge_source_t *src, char *error, size_t erro
 	if (have_est) {
 		total_est = (long)est;
 	}
+	st->pace_bytes = (size_t)AMP_PACE_MAX;
+	st->started_ms = amp_now_ms();
+	if (have_est && st->list.total_duration > 0.5 && total_est > AMP_FILE_HEADER_SIZE) {
+		st->pace_bytes = (size_t)AMP_PACE_MIN;
+		st->bytes_per_sec = (double)(total_est - AMP_FILE_HEADER_SIZE) / st->list.total_duration;
+		double ahead = st->bytes_per_sec * AMP_PACE_SECONDS;
+		if (ahead < (double)AMP_PACE_MIN) {
+			ahead = (double)AMP_PACE_MIN;
+		} else if (ahead > (double)AMP_PACE_MAX) {
+			ahead = (double)AMP_PACE_MAX;
+		}
+		st->pace_bytes = (size_t)ahead;
+	}
+	st->flushed_pos = st->file_pos;
 	growfile_announce(st->file_path, total_est);
 	growfile_progress(st->file_path, st->file_pos);
 	// Publish the codec and file readiness together: the decoder asks here
@@ -938,6 +999,86 @@ static bool amp_source_open(streambridge_source_t *src, char *error, size_t erro
 	return true;
 }
 
+// Make newly written frames visible to the decoder (and stat/growfile) when
+// we are about to pause, so a pacing wait can never hide audio already in the
+// stdio buffer.
+static bool amp_flush_visible(amp_source_t *st, char *error, size_t error_size) {
+	if (!st->out) {
+		snprintf(error, error_size, "amp_disk_write_failed");
+		return false;
+	}
+	if (st->flushed_pos == st->file_pos) {
+		return true;
+	}
+	if (fflush(st->out) != 0) {
+		snprintf(error, error_size, "amp_disk_write_failed");
+		return false;
+	}
+	growfile_progress(st->file_path, st->file_pos);
+	st->flushed_pos = st->file_pos;
+	return true;
+}
+
+static long amp_now_ms(void) {
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
+}
+
+// Keep the unread tail of the local file small enough to stay in the page
+// cache, so the audio thread reads RAM rather than waiting on the SD card.
+// Called on the producer thread; sleeps between 50 ms cancellation checks.
+static bool producer_pace(amp_source_t *st, streambridge_source_t *src, char *error,
+						  size_t error_size) {
+	if (!st->pace_bytes || st->slot_index < 0 || st->slot_index >= 2) {
+		return true;
+	}
+	long produced_now = st->file_pos - AMP_FILE_HEADER_SIZE;
+	if (__atomic_load_n(&slot_prefetching[st->slot_index], __ATOMIC_RELAXED) &&
+		st->bytes_per_sec > 0.0) {
+		long elapsed = amp_now_ms() - st->started_ms;
+		if (elapsed < 0) {
+			elapsed = 0;
+		}
+		long allowed = AMP_FILE_PRIME_BYTES + (64L * 1024L) +
+					   (long)((double)elapsed * st->bytes_per_sec * 1.5 / 1000.0);
+		if (produced_now > allowed) {
+			if (!amp_flush_visible(st, error, error_size)) {
+				return false;
+			}
+			if (src->stale(src)) {
+				snprintf(error, error_size, "canceled");
+				return false;
+			}
+			usleep(50 * 1000);
+			return true;
+		}
+	}
+	long target = (long)st->pace_bytes;
+	long window = target / 4;
+	if (window < 128L * 1024L) {
+		window = 128L * 1024L;
+	} else if (window > 512L * 1024L) {
+		window = 512L * 1024L;
+	}
+	long consumed = __atomic_load_n(&slot_consumed[st->slot_index], __ATOMIC_RELAXED);
+	if (produced_now - consumed < target) {
+		return true;
+	}
+	if (!amp_flush_visible(st, error, error_size)) {
+		return false;
+	}
+	while (produced_now - consumed > target - window) {
+		if (src->stale(src)) {
+			snprintf(error, error_size, "canceled");
+			return false;
+		}
+		usleep(50 * 1000);
+		consumed = __atomic_load_n(&slot_consumed[st->slot_index], __ATOMIC_RELAXED);
+	}
+	return true;
+}
+
 // Writes every decrypted frame directly to the local growfile and returns 0
 // only at the real end of the track. `out`/`bytes` are ignored: the bridge's
 // ring stays empty, and the decoder reads the file independently.
@@ -952,6 +1093,9 @@ static long amp_source_read(streambridge_source_t *src, void *out, size_t bytes,
 			snprintf(error, error_size, "canceled");
 			return -1;
 		}
+		if (!producer_pace(st, src, error, error_size)) {
+			return -1;
+		}
 		if (st->emit_len) {
 			if (!st->out || fwrite(st->emit, 1, st->emit_len, st->out) != st->emit_len) {
 				snprintf(error, error_size, "amp_disk_write_failed");
@@ -960,12 +1104,10 @@ static long amp_source_read(streambridge_source_t *src, void *out, size_t bytes,
 			st->file_pos += (long)st->emit_len;
 			since_flush += st->emit_len;
 			st->emit_len = 0;
-			if (since_flush >= 16384) {
-				if (!st->out || fflush(st->out) != 0) {
-					snprintf(error, error_size, "amp_disk_write_failed");
+			if (since_flush >= 32768) {
+				if (!amp_flush_visible(st, error, error_size)) {
 					return -1;
 				}
-				growfile_progress(st->file_path, st->file_pos);
 				since_flush = 0;
 			}
 			continue;
@@ -975,11 +1117,9 @@ static long amp_source_read(streambridge_source_t *src, void *out, size_t bytes,
 			return -1;
 		}
 		if (r == 0) {
-			if (!st->out || fflush(st->out) != 0) {
-				snprintf(error, error_size, "amp_disk_write_failed");
+			if (!amp_flush_visible(st, error, error_size)) {
 				return -1;
 			}
-			growfile_progress(st->file_path, st->file_pos);
 			growfile_finish(st->file_path, true);
 			st->file_finished = true;
 			return 0; // clean end of stream
@@ -1095,6 +1235,8 @@ static void clear_slot_locked(int i) {
 	memset(&slot_info[i], 0, sizeof(slot_info[i]));
 	pthread_mutex_unlock(&info_lock);
 	slots[i].path[0] = '\0';
+	__atomic_store_n(&slot_consumed[i], 0, __ATOMIC_RELAXED);
+	__atomic_store_n(&slot_prefetching[i], 0, __ATOMIC_RELAXED);
 	if (file[0]) {
 		unlink(file);
 	}
@@ -1317,6 +1459,8 @@ static int choose_slot(const char *path, bool prefetch) {
 		snprintf(last_error, sizeof(last_error), "amp_cache_unavailable");
 		return -1;
 	}
+	__atomic_store_n(&slot_consumed[free_slot], 0, __ATOMIC_RELAXED);
+	__atomic_store_n(&slot_prefetching[free_slot], prefetch ? 1 : 0, __ATOMIC_RELAXED);
 	pthread_mutex_lock(&info_lock);
 	slot_info_ready[free_slot] = false;
 	slot_file_ready[free_slot] = false;
@@ -1380,27 +1524,55 @@ bool ampstream_prepare(char *path, size_t path_size) {
 }
 
 void ampstream_prefetch(const char *path) {
-	// A second producer used to keep the next track 512 KiB ready, but on the
-	// V1600's memory budget two source contexts (two rings, two fragment
-	// buffers, two FairPlay/store sessions) could occupy more RAM than the
-	// device has free and starved the decoder/UI. The next track now starts
-	// when the current lease ends; the bag/SAP cache keeps that start quick.
-	// Still release any dead spare slot, so nothing stale lingers.
 	pthread_mutex_lock(&lock);
-	if (wanted_slot >= 0) {
-		for (int i = 0; i < 2; i++) {
-			if (i != wanted_slot && !slots[i].leased && slots[i].path[0]) {
-				streambridge_state_t state;
-				streambridge_state(slots[i].bridge, &state);
-				if (state.canceled || state.failed || state.eof) {
-					streambridge_cancel(slots[i].bridge);
-					clear_slot_locked(i);
-				}
-			}
+	// Release dead unused spares first, so a stale canceled source never holds
+	// the only free slot when the next track is worth preloading.
+	for (int i = 0; i < 2; i++) {
+		if (i == wanted_slot || slots[i].leased || !slots[i].path[0]) {
+			continue;
+		}
+		if (path && strcmp(slots[i].path, path) == 0) {
+			continue;
+		}
+		streambridge_state_t state;
+		streambridge_state(slots[i].bridge, &state);
+		if (!path || state.canceled || state.failed || state.eof) {
+			streambridge_cancel(slots[i].bridge);
+			clear_slot_locked(i);
+			continue;
+		}
+		// The wanted prefetch changed: an unused spare for another path is no
+		// longer the track the queue is about to play.
+		if (path) {
+			streambridge_cancel(slots[i].bridge);
+			clear_slot_locked(i);
 		}
 	}
+	if (!path || !ampstream_owns(path) || index_of(path) < 0) {
+		pthread_mutex_unlock(&lock);
+		return;
+	}
+	// Already prepared in a spare slot: nothing to do.
+	for (int i = 0; i < 2; i++) {
+		if (i != wanted_slot && !slots[i].leased && slots[i].path[0] &&
+			strcmp(slots[i].path, path) == 0) {
+			pthread_mutex_unlock(&lock);
+			return;
+		}
+	}
+	// Do not compete with the current track's own producer while it is still
+	// filling. With paced output it finishes a few seconds before the track
+	// ends; only then is the spare slot preloaded for a near-gapless handoff.
+	if (wanted_slot >= 0) {
+		streambridge_state_t state;
+		streambridge_state(slots[wanted_slot].bridge, &state);
+		if (!state.eof && !state.failed && !state.canceled) {
+			pthread_mutex_unlock(&lock);
+			return;
+		}
+	}
+	choose_slot(path, true);
 	pthread_mutex_unlock(&lock);
-	(void)path;
 }
 
 static void cancel_locked(void) {
@@ -1469,6 +1641,7 @@ streambridge_t *ampstream_acquire(const char *path, int *duration, int *bitrate)
 	streambridge_t *bridge = NULL;
 	if (index >= 0 && slot >= 0 && !slots[slot].leased && strcmp(slots[slot].path, path) == 0) {
 		slots[slot].leased = true;
+		__atomic_store_n(&slot_prefetching[slot], 0, __ATOMIC_RELAXED);
 		bridge = slots[slot].bridge;
 		if (duration) {
 			*duration = queue[index].song.duration_ms / 1000;
@@ -1510,6 +1683,7 @@ bool ampstream_info(const char *path, ampstream_info_t *out) {
 
 struct ampstream_file {
 	growfile_t *g;
+	int slot;
 	char amp_path[AMP_PATH_MAX];
 	char file_path[512];
 };
@@ -1542,6 +1716,7 @@ bool ampstream_file_open(const char *path, ampstream_info_t *out, ampstream_file
 	*file = NULL;
 	memset(out, 0, sizeof(*out));
 	char file_path[512] = "";
+	int slot_index = -1;
 	int waited = 0;
 	for (;;) {
 		bool have_slot = false, ready = false;
@@ -1549,6 +1724,7 @@ bool ampstream_file_open(const char *path, ampstream_info_t *out, ampstream_file
 		for (int i = 0; i < 2; i++) {
 			if (slots[i].path[0] && strcmp(slots[i].path, path) == 0) {
 				have_slot = true;
+				slot_index = i;
 				pthread_mutex_lock(&info_lock);
 				ready = slot_file_ready[i] && slot_file_path[i][0];
 				if (ready) {
@@ -1627,6 +1803,7 @@ bool ampstream_file_open(const char *path, ampstream_info_t *out, ampstream_file
 		return false;
 	}
 	f->g = g;
+	f->slot = slot_index;
 	snprintf(f->amp_path, sizeof(f->amp_path), "%s", path);
 	snprintf(f->file_path, sizeof(f->file_path), "%s", file_path);
 	*file = f;
@@ -1634,7 +1811,18 @@ bool ampstream_file_open(const char *path, ampstream_info_t *out, ampstream_file
 }
 
 size_t ampstream_file_read(ampstream_file_t *file, void *out, size_t bytes) {
-	return file && file->g ? growfile_read(file->g, out, bytes) : 0;
+	if (!file || !file->g) {
+		return 0;
+	}
+	size_t got = growfile_read(file->g, out, bytes);
+	if (got > 0 && file->slot >= 0 && file->slot < 2) {
+		long at = growfile_tell(file->g) - AMP_FILE_HEADER_SIZE;
+		if (at < 0) {
+			at = 0;
+		}
+		__atomic_store_n(&slot_consumed[file->slot], at, __ATOMIC_RELAXED);
+	}
+	return got;
 }
 
 void ampstream_file_close(ampstream_file_t *file) {

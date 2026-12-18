@@ -2821,6 +2821,8 @@ static decoder_t *decoder_open_buffered(const char *path, decode_format_t format
 }
 bool decoder_is_buffered(const decoder_t *dec) { return dec && dec->buffered; }
 
+bool decoder_is_amp_file(const decoder_t *dec) { return dec && dec->amp_file != NULL; }
+
 bool decoder_wait_buffered(decoder_t *dec, bool (*abort)(void)) {
 	if (!dec || !dec->buffered) {
 		return true;

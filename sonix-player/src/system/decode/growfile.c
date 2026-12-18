@@ -153,6 +153,9 @@ growfile_t *growfile_open(const char *path) {
 	if (!f) {
 		return NULL;
 	}
+	// One larger stdio buffer turns the tiny access-unit reads into fewer SD
+	// transactions; the playback thread must not fault in a page per frame.
+	(void)setvbuf(f, NULL, _IOFBF, 32 * 1024);
 
 	growfile_t *g = calloc(1, sizeof(*g));
 	if (!g) {

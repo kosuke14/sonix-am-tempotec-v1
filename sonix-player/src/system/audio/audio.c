@@ -403,6 +403,10 @@ void audio_park_output_before_suspend(void) {
 // True while the playback thread holds an open PCM handle. The suspend path
 // waits on this: no ALSA object may be alive when the SoC stops.
 static volatile bool pcm_device_open = false;
+// The driver's teardown settle is waited just before the next PCM open, not
+// immediately after the close: decoding/opening the next track can overlap it.
+static long pcm_reopen_at_ms;
+static int pcm_reopen_settle_ms;
 
 // How long a paused stream may keep the device -- and with it the CS43198 and
 // the amplifier -- powered before it is handed back. The usual way to leave the
@@ -2076,6 +2080,13 @@ static snd_pcm_t *open_pcm_device_now(int channels, int sample_rate, int bits_pe
 // Every PCM this player opens goes through here, so that audio_quiet_ms() knows
 // when one is being opened and when the last one was.
 static snd_pcm_t *open_pcm_device(int channels, int sample_rate, int bits_per_sample, snd_pcm_uframes_t *period_size_out) {
+	if (pcm_reopen_settle_ms > 0) {
+		long left = pcm_reopen_at_ms - log_ms();
+		if (left > 0) {
+			usleep((useconds_t)left * 1000);
+		}
+		pcm_reopen_settle_ms = 0;
+	}
 	pcm_opening = true;
 	last_open_err = 0;
 	snd_pcm_t *pcm = open_pcm_device_now(channels, sample_rate, bits_per_sample, period_size_out);
@@ -2808,7 +2819,21 @@ static bool retry_track_once(const char *filepath, const char *reason) {
 
 #define REBUFFER_LOW_SECS 2.0	// below this much ahead, stop
 #define REBUFFER_HIGH_SECS 8.0	// and do not resume before this much is back
+#define REBUFFER_AMP_LOW_SECS 1.5
+#define REBUFFER_AMP_HIGH_SECS 4.0
 #define REBUFFER_MAX_WAIT_MS 60000
+
+// Apple Music's paced growfile keeps only about seven seconds ahead in page
+// cache. Waiting for the generic eight-second reserve would never be satisfied
+// until the producer's whole window was full and would delay every track
+// start; four seconds still covers Bluetooth/LDAC comfortably.
+static double rebuffer_low_secs(decoder_t *dec) {
+	return decoder_is_amp_file(dec) ? REBUFFER_AMP_LOW_SECS : REBUFFER_LOW_SECS;
+}
+
+static double rebuffer_high_secs(decoder_t *dec) {
+	return decoder_is_amp_file(dec) ? REBUFFER_AMP_HIGH_SECS : REBUFFER_HIGH_SECS;
+}
 
 // Seconds of music ahead of the play position, or -1 when the file is no
 // longer growing (and there is then nothing to wait for).
@@ -2824,8 +2849,10 @@ static double growing_headroom_secs(decoder_t *dec, int sample_rate, uint64_t at
 }
 
 static void rebuffer_if_starved(decoder_t *dec, int sample_rate, uint64_t at_frame) {
+	double low = rebuffer_low_secs(dec);
+	double high = rebuffer_high_secs(dec);
 	double head = growing_headroom_secs(dec, sample_rate, at_frame);
-	if (head < 0 || head >= REBUFFER_LOW_SECS) {
+	if (head < 0 || head >= low) {
 		return;
 	}
 
@@ -2849,7 +2876,7 @@ static void rebuffer_if_starved(decoder_t *dec, int sample_rate, uint64_t at_fra
 		}
 
 		head = growing_headroom_secs(dec, sample_rate, at_frame);
-		if (head < 0 || head >= REBUFFER_HIGH_SECS) {
+		if (head < 0 || head >= high) {
 			fprintf(stderr, "audio[%ld]: resuming with %.1f s buffered\n", log_ms(), head);
 			return;
 		}
@@ -2883,8 +2910,10 @@ static void rebuffer_after_short_read(decoder_t *dec, int sample_rate, uint64_t 
 	// backwards seek. When there is already enough ahead of the play position
 	// there is no starvation to wait out, and waiting anyway would leave the
 	// music stuck at the seek target with the data already on disk.
+	double low = rebuffer_low_secs(dec);
+	double high = rebuffer_high_secs(dec);
 	double head = growing_headroom_secs(dec, sample_rate, at_frame);
-	if (head >= REBUFFER_LOW_SECS) {
+	if (head >= low) {
 		return;
 	}
 	uint64_t total_frames = decoder_total_pcm_frames(dec);
@@ -2897,7 +2926,7 @@ static void rebuffer_after_short_read(decoder_t *dec, int sample_rate, uint64_t 
 	}
 	double file_rate = (double)total / total_secs; // file bytes per second of music
 
-	long target = done + (long)(file_rate * REBUFFER_HIGH_SECS);
+	long target = done + (long)(file_rate * high);
 	if (target > total) {
 		target = total;
 	}
@@ -5044,24 +5073,22 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 		// off, then skipped) leaves the codec idle, and the driver wants a
 		// moment before it will hand out the device again. Without this the
 		// next track's open can come back busy, and that track never plays.
+		// The same settle applies over Bluetooth (bluealsa needs to hand the
+		// A2DP transport back to bluez) and to a normal replacement close.
+		// Waited just before the next PCM open instead of here, so decoding
+		// and preparing the next track overlap the driver's teardown and the
+		// gap between tracks is shorter.
+		int settle = 0;
 		if (was_paused) {
-			usleep(120 * 1000);
+			settle = 120;
 		} else if (was_bluetooth) {
-			// The same moment, for the same reason, at the other device. The
-			// close above does not end at the plugin: bluealsa still has to
-			// hand the A2DP transport back to bluez over D-Bus, and the next
-			// track's open has to make it take it again. Reopening into the
-			// middle of that is a race nobody wins, and on a card the identical
-			// race is already waited out three lines up.
-			//
-			// A fifth of a second, against a link that already carries the best
-			// part of a second of buffer. Only when the handle was not held for
-			// the next track.
-			usleep(BT_REOPEN_SETTLE_MS * 1000);
+			settle = BT_REOPEN_SETTLE_MS;
 		} else if (replacing || played_to_the_end) {
-			// The next track's open must not be glued to this close: the
-			// driver needs a moment to finish tearing the old stream down.
-			usleep(120 * 1000);
+			settle = 120;
+		}
+		if (settle > 0) {
+			pcm_reopen_settle_ms = settle;
+			pcm_reopen_at_ms = log_ms() + settle;
 		}
 	}
 	pcm_device_open = keep_open;

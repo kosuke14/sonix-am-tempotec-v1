@@ -166,6 +166,11 @@ uint64_t decoder_seekable_limit(decoder_t *dec);
 bool decoder_is_buffered(const decoder_t *dec);
 bool decoder_wait_buffered(decoder_t *dec, bool (*abort)(void));
 bool decoder_buffered_failed(const decoder_t *dec);
+// Apple Music's local growing-file stream (buffered lease + amp_file). It gets
+// a shorter rebuffer window than Qobuz/local downloads: the paced producer
+// keeps a smaller window in page cache, so waiting for 8 seconds at startup
+// would only lengthen the gap between tracks without improving stability.
+bool decoder_is_amp_file(const decoder_t *dec);
 
 // True if this file is still growing while being read.
 //

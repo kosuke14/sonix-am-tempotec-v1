@@ -4153,9 +4153,19 @@ static void poll_cb(lv_timer_t *timer) {
 		char current[512];
 		audio_get_current_file(current, sizeof(current));
 		if (ampstream_owns(current)) {
-			// No second source prefetch: the next track starts on demand,
-			// keeping peak memory to one stream context.
-			ampstream_prefetch(NULL);
+			// Near the end of a track, once its own paced producer has
+			// finished, warm the next queue entry into the spare slot. The
+			// handoff then has the codec header and opening reserve ready
+			// instead of starting the playback dispatch from scratch.
+			char next[512] = "";
+			double pos = 0.0, total = 0.0;
+			audio_get_progress(&pos, &total);
+			bool near_end = total > 0.0 && total - pos <= 8.0;
+			if (near_end && playlist_peek_auto(next, sizeof(next)) && ampstream_owns(next)) {
+				ampstream_prefetch(next);
+			} else {
+				ampstream_prefetch(NULL);
+			}
 		}
 	}
 	radio_refill_tick();
