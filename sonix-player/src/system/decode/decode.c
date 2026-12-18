@@ -2554,6 +2554,14 @@ static void buffered_open_fail(streambridge_t *source, const char *path,
 	}
 }
 
+static size_t bridge_read_dsd(void *source, void *out, size_t bytes) {
+	return streambridge_read(source, out, bytes);
+}
+
+static bool bridge_seek_dsd(void *source, uint64_t offset) {
+	return offset <= INT64_MAX && streambridge_seek(source, (int64_t)offset, false);
+}
+
 static decoder_t *decoder_open_buffered(const char *path, decode_format_t format) {
 	bool is_amp = ampstream_owns(path);
 	int duration = 0;
@@ -2631,6 +2639,9 @@ static decoder_t *decoder_open_buffered(const char *path, decode_format_t format
 			signature = have_amp_info;
 		} else if (format == DECODE_FORMAT_EC3_STREAM) {
 			signature = have_amp_info && amp_info.ec3;
+		} else if (format == DECODE_FORMAT_DSD) {
+			signature = (bytes >= 4 && memcmp(head, "DSD ", 4) == 0) ||
+				(bytes >= 16 && memcmp(head, "FRM8", 4) == 0 && memcmp(head + 12, "DSD ", 4) == 0);
 		}
 	}
 	if (!signature) {
@@ -2786,6 +2797,17 @@ static decoder_t *decoder_open_buffered(const char *path, decode_format_t format
 		break;
 	}
 #endif
+	case DECODE_FORMAT_DSD:
+		dec->impl.dsd = dsd_open_stream(source, bridge_read_dsd, bridge_seek_dsd);
+		if (!dec->impl.dsd) {
+			free(dec);
+			buffered_open_fail(source, path, ampfile, "subsonic_codec_mismatch");
+			return NULL;
+		}
+		dec->channels = dsd_channels(dec->impl.dsd);
+		dec->sample_rate = dsd_output_rate(dec->impl.dsd);
+		dec->total_pcm_frames = dsd_total_frames(dec->impl.dsd);
+		break;
 	default:
 		free(dec);
 		buffered_open_fail(source, path, ampfile, NULL);

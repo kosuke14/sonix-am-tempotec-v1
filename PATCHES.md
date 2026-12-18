@@ -5499,3 +5499,33 @@ The earlier Apple Music route — a wrapper daemon or an on-card qemu guest tree
 - **Tests** — `test_ampfairplay` covers D-function vectors, CKC unwrap parity and SPC shape; the updated amp suites cover native dispatch, HLS/ALAC/EC-3 selection, UI and download paths. The manual `hostplay.mk` harness runs the native pipeline against a real signed-in session.
 
 Lease and listening-history report calls are safely omitted: the player does not claim a store-side playback lease or post play activity to Apple.
+
+## DSD over USB DAC and Subsonic raw streams (issue #554)
+
+A USB-DAC DoP stream is reported by UAC as ordinary PCM; the native-DSD flag
+alone therefore missed HiFier's DoP output, leaving the LED in the PCM color and
+allowing DSP to corrupt the payload. The USB-DAC worker now validates the
+alternating DoP marker bytes in both channels at its supported 176.4/352.8 kHz
+carrier rates before any DSP, then latches the stream as DSD until the USB format
+changes. It normalizes right-aligned 24-bit DoP in S32 to the left-aligned form
+consumed by the onboard DAC, then bypasses software volume, visualization and
+DSP so the DSD payload cannot be altered. It updates `usbdac_state_t`, so the
+LED uses steady white and the DAC page reports the inferred DSD multiplier and
+source rate (for example, `DSD128 5.6 MHz`) instead of the carrier rate.
+
+Raw Subsonic streaming and downloads previously rejected DSF/DFF by suffix,
+even though the local DSD decoder already understands both containers. The DSD
+reader now accepts a caller-owned forward byte source as well as a file, using
+only forward absolute reads/seeks compatible with the bounded stream bridge.
+The Subsonic raw queue, buffered decoder and download naming now pass DSF/DFF
+through without server transcoding or PCM conversion; DoP remains the native
+output when the selected route supports it. Other raw formats without a
+streaming decoder remain rejected, and the existing RAM bound is unchanged.
+
+`make -C sonix-player/tests dsd-stream test subsonicdl tags led-telemetry`
+passes. The new forward-readable DSF/DFF fixtures verify header parsing and
+bit-exact alternating DoP markers; Subsonic tests check DSF/DFF queue and
+download-path acceptance; LED telemetry checks the white DSD indication. The
+USB-DAC test also confirms DoP marker recognition and DSP bypass. Physical
+V1/HiFier and Navidrome testing is still needed to confirm behavior on the
+reported setup.
