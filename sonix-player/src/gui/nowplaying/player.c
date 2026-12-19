@@ -2226,6 +2226,7 @@ static void lyrics_arrived(void *user) {
 
 static void *lyrics_worker(void *arg) {
 	lyrics_job_t *job = arg;
+	thread_set_background_level(true);
 	if (job->from_stream) {
 		// An Apple Music stream has no file to carry an .lrc beside and no
 		// tags to read: the catalog's own lyrics answer for the song, and the
@@ -2786,6 +2787,7 @@ static void lyrics_fetched(void *user) {
 
 static void *lyrics_fetch_worker(void *arg) {
 	lyrics_fetch_t *job = arg;
+	thread_set_background_level(true);
 	const lyrics_query_t *q = &job->query;
 	if (q->title_only) {
 		job->result = lrclib_search_title(q->title, q->album, q->duration, &job->records, &job->count);
@@ -3343,6 +3345,8 @@ static void lyrics_bg_arrived(void *user) {
 
 static void *lyrics_bg_worker(void *arg) {
 	lyrics_bg_job_t *job = arg;
+	// A full-screen blur is not worth competing with playback/Bluetooth.
+	thread_set_background_level(false);
 	cover_blur_fill(&job->src, job->w, job->h, &job->out);
 	cover_free(&job->src);
 	if (!gui_post(lyrics_bg_arrived, job)) {
@@ -3430,6 +3434,7 @@ static void glass_artwork_arrived(void *user) {
 
 static void *glass_artwork_worker(void *arg) {
 	glass_artwork_job_t *job = arg;
+	thread_set_background_level(false);
 	cover_blur_glass(&job->src, job->w, job->h, &job->out);
 	cover_free(&job->src);
 	if (!gui_post(glass_artwork_arrived, job)) {

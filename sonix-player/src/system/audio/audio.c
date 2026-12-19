@@ -33,6 +33,7 @@
 #include <sched.h>
 #include <poll.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <dirent.h>
 #include <alloca.h>
@@ -1032,6 +1033,10 @@ bool audio_get_gapless(void) { return gapless_enabled; }
 // frames; more than a period is queued and waited on, which is the same waiting
 // done in one piece.
 #define CHUNK_TARGET_MS 90
+// Bluetooth gets shorter turns: the encoder runs on the same single core, and
+// writing/decoding 60 ms slices keeps both the UI and the A2DP encoder served
+// without long monopolies from the playback thread.
+#define BT_CHUNK_TARGET_MS 60
 // JOC/EC-3 decoding does far more work per second than the other decoders.
 // Cap each turn to one 6-block E-AC-3 access unit (1536 frames = 32 ms at
 // 48 kHz) so playback does not batch three AUs into a single SCHED_RR burst
@@ -1069,6 +1074,54 @@ static snd_pcm_uframes_t chunk_for_ms(snd_pcm_uframes_t period, int sample_rate,
 static bool pcm_is_bluetooth(snd_pcm_t *pcm) {
 	const char *name = pcm ? snd_pcm_name(pcm) : NULL;
 	return name && strncmp(name, "bluealsa", 8) == 0;
+}
+
+// The playback thread normally runs SCHED_RR 10 so a UI/cover decode cannot
+// starve the DAC. Bluetooth is different: the stock bluealsa daemon leaves its
+// A2DP encoder threads at SCHED_OTHER, and an RT playback thread that stays
+// runnable through a decode turn prevents that encoder from producing packets
+// on time on the single core. On Bluetooth, hand the real-time slot to the
+// encoder (also promoted to FIFO when the daemon supports it) and run the
+// decoder/effects thread at normal priority, sharing the core fairly with the
+// interface. The deep bluealsa buffer absorbs normal scheduling jitter.
+static bool playback_rt_priority;
+static bool playback_sched_chosen;
+static bool playback_sched_bluetooth;
+
+static void playback_scheduling_update(bool bluetooth) {
+	if (playback_sched_chosen && playback_sched_bluetooth == bluetooth) {
+		return;
+	}
+	playback_sched_chosen = true;
+	playback_sched_bluetooth = bluetooth;
+	bool was_rt = playback_rt_priority;
+	struct sched_param sp;
+	memset(&sp, 0, sizeof(sp));
+	if (bluetooth) {
+		bluetooth_promote_encoder_threads();
+		if (pthread_setschedparam(pthread_self(), SCHED_OTHER, &sp) == 0) {
+			playback_rt_priority = false;
+			(void)setpriority(PRIO_PROCESS, 0, 0);
+			fprintf(stderr,
+					"audio[%ld]: Bluetooth output: playback thread yields real time to the encoder\n",
+					log_ms());
+		} else {
+			fprintf(stderr,
+					"audio[%ld]: Bluetooth output: could not leave RT scheduling (%s)\n",
+					log_ms(), strerror(errno));
+		}
+	} else {
+		(void)setpriority(PRIO_PROCESS, 0, 0);
+		sp.sched_priority = 10;
+		if (pthread_setschedparam(pthread_self(), SCHED_RR, &sp) == 0) {
+			playback_rt_priority = true;
+			if (!was_rt) {
+				fprintf(stderr, "audio[%ld]: playback thread restored to RT priority\n", log_ms());
+			}
+		} else {
+			playback_rt_priority = false;
+		}
+	}
 }
 
 // Plays out what the stream still holds, and comes back whatever happens.
@@ -2075,6 +2128,9 @@ static snd_pcm_t *open_pcm_device_now(int channels, int sample_rate, int bits_pe
 	}
 
 	log_pcm_chain(pcm_handle);
+	if (bluetooth) {
+		bluetooth_promote_encoder_threads();
+	}
 
 	*period_size_out = period_size;
 	pcm_device_open = true;
@@ -2472,6 +2528,9 @@ static void bt_start_probe_note(snd_pcm_t *pcm, snd_pcm_sframes_t written, int r
 	if (state == SND_PCM_STATE_RUNNING) {
 		bt_start_said = true;
 		bt_start_flow_at = now + BT_START_FLOW_MS;
+		// A bluealsa encoder thread may only exist once the transport is
+		// running; try the fallback promotion again here.
+		bluetooth_promote_encoder_threads();
 		// Asked again here so the line below reads an answer from after the
 		// stream started, not one from before the PCM was even open.
 		bluetooth_request_a2dp_streams();
@@ -2784,6 +2843,7 @@ static bool pcm_reroute(snd_pcm_t **pcm, int channels, int rate, int bits, snd_p
 	auto_set_output();
 	alsa_suspend_restore(); // also covers a route that did not need rewriting
 	*pcm = open_pcm_device(channels, rate, bits, period);
+	playback_scheduling_update(*pcm ? pcm_is_bluetooth(*pcm) : output_is_bluetooth());
 	return *pcm != NULL;
 }
 
@@ -3787,6 +3847,9 @@ static void play_wav_file(const char *filepath) {
 					// stopped, so nothing else has to move.
 					snd_pcm_uframes_t new_period = period_size;
 					pcm_handle = open_pcm_device(info.channels, info.sample_rate, info.out_bits, &new_period);
+					if (pcm_handle) {
+						playback_scheduling_update(pcm_is_bluetooth(pcm_handle));
+					}
 					if (!pcm_handle) {
 						fprintf(stderr, "Audio: cannot reopen the device after a pause\n");
 						audio_command = AUDIO_CMD_STOP;
@@ -4096,8 +4159,15 @@ static void play_wav_file(const char *filepath) {
 #define DECIMATED_TURN_MS 24
 
 static snd_pcm_uframes_t playback_chunk_frames(snd_pcm_uframes_t period, int out_rate, int decim, bool ec3_turn) {
-	int target_ms = ec3_turn ? EC3_TURN_MS : CHUNK_TARGET_MS;
+	bool bluetooth = output_is_bluetooth();
+	int target_ms = ec3_turn ? EC3_TURN_MS : (bluetooth ? BT_CHUNK_TARGET_MS : CHUNK_TARGET_MS);
 	snd_pcm_uframes_t chunk = chunk_for_ms(period, out_rate, target_ms);
+	if (!ec3_turn && bluetooth && out_rate > 0) {
+		snd_pcm_uframes_t cap = (snd_pcm_uframes_t)((long)out_rate * BT_CHUNK_TARGET_MS / 1000);
+		if (cap > 0 && chunk > cap) {
+			chunk = cap;
+		}
+	}
 	if (ec3_turn) {
 		snd_pcm_uframes_t cap = (snd_pcm_uframes_t)((long)out_rate * EC3_TURN_MS / 1000);
 		if (cap > 0 && chunk > cap) {
@@ -4676,6 +4746,9 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 				{
 					snd_pcm_uframes_t new_period = period_size;
 					pcm_handle = open_pcm_device(channels, out_rate, out_bits, &new_period);
+					if (pcm_handle) {
+						playback_scheduling_update(pcm_is_bluetooth(pcm_handle));
+					}
 					if (!pcm_handle) {
 						fprintf(stderr, "Audio: cannot reopen the device after a pause\n");
 						audio_command = AUDIO_CMD_STOP;
@@ -4853,8 +4926,10 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 		int64_t produced_us =
 			(ec3_turn && out_rate > 0) ? (int64_t)frames_read * 1000000LL / out_rate : 0;
 		bool nap_from_credit = false;
-		int64_t nap_us =
-			compute_turn_nap_us(ec3_turn, work_us, chunk_us, produced_us, &ec3_credit_us, &nap_from_credit);
+		int64_t nap_us = playback_rt_priority
+							 ? compute_turn_nap_us(ec3_turn, work_us, chunk_us, produced_us,
+												   &ec3_credit_us, &nap_from_credit)
+							 : 0;
 		(void)nap_from_credit;
 
 		// Has the decoder reached the edge of the download? Two signals:
@@ -5202,6 +5277,7 @@ static void play_file(const char *filepath) {
 	if (!reuse_held) {
 		auto_set_output();
 	}
+	playback_scheduling_update(output_is_bluetooth());
 
 	if (format == DECODE_FORMAT_UNKNOWN) {
 		play_wav_file(filepath);
@@ -5234,6 +5310,7 @@ static void *playback_thread_func(void *arg) {
 	// fine (the host build has no privilege for it).
 	struct sched_param rt = {.sched_priority = 10};
 	if (pthread_setschedparam(pthread_self(), SCHED_RR, &rt) == 0) {
+		playback_rt_priority = true;
 		fprintf(stderr, "audio: playback thread running at RT priority\n");
 	}
 

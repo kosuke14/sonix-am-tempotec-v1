@@ -165,6 +165,13 @@ void bluetooth_power_down_stack(void);
 // connected only confuses.
 bool bluetooth_audio_active(void);
 
+// Some firmware bluealsa daemons (stock 4.1.1) lack --io-rt-priority and
+// leave A2DP encoder threads at normal priority. Promote bluealsa's threads
+// to SCHED_FIFO at [bluetooth] io_rt_priority when permitted, so the encoder
+// cannot be starved by normal-priority loading or UI work. Returns true when
+// at least one thread was raised.
+bool bluetooth_promote_encoder_threads(void);
+
 // An A2DP PCM in either direction: headphones receiving from this player OR
 // a phone sending to its receiver. Unlike bluetooth_audio_active(), this is
 // for radio coexistence, not deciding where the player's own audio should go.

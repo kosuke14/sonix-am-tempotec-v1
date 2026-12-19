@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <poll.h>
+#include <sched.h>
 #include <strings.h>
 #include <signal.h>
 #include <sys/ioctl.h>
@@ -581,6 +582,69 @@ static bool process_running(const char *name) {
 	int found = 0;
 	for_each_process(name, count_one, &found);
 	return found > 0;
+}
+
+// Older bluealsa (the stock V1 daemon) has no --io-rt-priority option, so its
+// per-stream encoder threads stay SCHED_OTHER. On the one core that leaves the
+// encoder at the mercy of decode/UI/network bursts. Raise every bluealsa task
+// to the same FIFO priority the newer option would have given it; when the
+// daemon already did this itself the threads are already FIFO and nothing
+// changes.
+typedef struct {
+	int priority;
+	int total;
+	int raised;
+	pid_t first_pid;
+} bt_promote_t;
+
+static void promote_bluealsa_proc(pid_t pid, void *user) {
+	bt_promote_t *ctx = user;
+	if (ctx->first_pid <= 0) {
+		ctx->first_pid = pid;
+	}
+	char path[320];
+	snprintf(path, sizeof(path), "/proc/%d/task", (int)pid);
+	DIR *tasks = opendir(path);
+	if (!tasks) {
+		return;
+	}
+	struct sched_param sp;
+	memset(&sp, 0, sizeof(sp));
+	sp.sched_priority = ctx->priority;
+	struct dirent *de;
+	while ((de = readdir(tasks)) != NULL) {
+		if (de->d_name[0] < '0' || de->d_name[0] > '9') {
+			continue;
+		}
+		pid_t tid = (pid_t)strtol(de->d_name, NULL, 10);
+		ctx->total++;
+		int policy = sched_getscheduler(tid);
+		if (policy == SCHED_FIFO || policy == SCHED_RR) {
+			struct sched_param current;
+			if (sched_getparam(tid, &current) == 0 &&
+				current.sched_priority >= ctx->priority) {
+				continue;
+			}
+		}
+		if (sched_setscheduler(tid, SCHED_FIFO, &sp) == 0) {
+			ctx->raised++;
+		}
+	}
+	closedir(tasks);
+}
+
+bool bluetooth_promote_encoder_threads(void) {
+	int wanted = (int)config_get_int("bluetooth", "io_rt_priority", 12);
+	if (wanted <= 0 || wanted > 99) {
+		return false;
+	}
+	bt_promote_t ctx = {.priority = wanted, .first_pid = 0};
+	for_each_process("bluealsa", promote_bluealsa_proc, &ctx);
+	if (ctx.raised > 0) {
+		fprintf(stderr, "bluetooth: bluealsa threads raised to SCHED_FIFO %d (%d)\n",
+				wanted, ctx.raised);
+	}
+	return ctx.raised > 0;
 }
 
 // Kilobytes of resident memory held by the processes with this name. Only for
