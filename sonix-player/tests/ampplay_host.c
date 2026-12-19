@@ -2,6 +2,8 @@
 // session mints the tokens, calls Apple's playback dispatch and FPS, decrypts
 // every sample natively, and the player's own producer + buffered decoder turn
 // it into PCM. No guest tree, no mocks anywhere.
+// AMP_HOST_REPEAT=N loops the queue N times and prints RSS after each track;
+// AMP_HOST_NULL_PCM=1 discards PCM so long soak runs do not write files.
 #include "src/system/streaming/ampstream.h"
 #include "src/system/streaming/ampapi.h"
 #include "src/system/streaming/ampnative.h"
@@ -75,9 +77,12 @@ int main(void) {
 	long max_secs = getenv("AMP_HOST_MAX_SECS") ? atol(getenv("AMP_HOST_MAX_SECS")) : 0;
 	bool realtime = getenv("AMP_HOST_REALTIME") && atoi(getenv("AMP_HOST_REALTIME")) != 0;
 	double seek_secs = getenv("AMP_HOST_SEEK_SECS") ? atof(getenv("AMP_HOST_SEEK_SECS")) : 0.0;
-	bool sought = false;
+	int repeat = getenv("AMP_HOST_REPEAT") ? atoi(getenv("AMP_HOST_REPEAT")) : 1;
+	bool null_pcm = getenv("AMP_HOST_NULL_PCM") && atoi(getenv("AMP_HOST_NULL_PCM")) != 0;
 	bool any_failed = false;
+	for (int round = 0; round < repeat && !any_failed; round++) {
 	for (int ti = 0; ti < queued; ti++) {
+		bool sought = false;
 		struct timespec t0, t1;
 		clock_gettime(CLOCK_MONOTONIC, &t0);
 		ampstream_prepare(paths[ti], sizeof(paths[ti]));
@@ -100,8 +105,12 @@ int main(void) {
 		if (ready != AMPSTREAM_START_READY) {
 			any_failed = true;
 		}
-		char pcm_name[64];
-		snprintf(pcm_name, sizeof(pcm_name), "/tmp/ampplay-host-%d.pcm", ti);
+		char pcm_name[96];
+		if (null_pcm) {
+			snprintf(pcm_name, sizeof(pcm_name), "/dev/null");
+		} else {
+			snprintf(pcm_name, sizeof(pcm_name), "/tmp/ampplay-host-%d.pcm", ti);
+		}
 		FILE *out = fopen(pcm_name, "wb");
 		assert(out);
 		short pcm[4096 * 2];
@@ -139,7 +148,9 @@ int main(void) {
 			if (!got) {
 				break;
 			}
-			fwrite(pcm, sizeof(short), (size_t)got * 2, out);
+			if (!null_pcm) {
+				fwrite(pcm, sizeof(short), (size_t)got * 2, out);
+			}
 			frames += got;
 			if (realtime && rate > 0) {
 				usleep((useconds_t)((double)got * 1000000.0 / (double)rate));
@@ -162,12 +173,27 @@ int main(void) {
 		char why[192];
 		bool failed = decoder_buffered_failed(dec);
 		ampstream_take_error(why, sizeof(why));
-		printf("track %d done: %llu frames = %.3f s in %.2f s wall, failed=%d err=%s\n", ti,
-			   frames, (double)frames / rate, wall_s, failed, why);
+		if (repeat == 1) {
+			printf("track %d done: %llu frames = %.3f s in %.2f s wall, failed=%d err=%s\n", ti,
+				   frames, (double)frames / rate, wall_s, failed, why);
+		} else {
+			printf("track %d.%d done: %llu frames = %.3f s in %.2f s wall, failed=%d err=%s\n",
+				   round, ti, frames, (double)frames / rate, wall_s, failed, why);
+		}
 		decoder_close(dec);
 		if (failed) {
 			any_failed = true;
 		}
+		long rss_pages = 0, size_pages = 0;
+		FILE *sm = fopen("/proc/self/statm", "r");
+		if (sm) {
+			if (fscanf(sm, "%ld %ld", &size_pages, &rss_pages) != 2) {
+				rss_pages = 0;
+			}
+			fclose(sm);
+		}
+		printf("mem round %d: rss_kb=%ld\n", round, rss_pages * (sysconf(_SC_PAGESIZE) / 1024));
+	}
 	}
 	ampstream_reset();
 	return any_failed ? 1 : 0;

@@ -33,7 +33,6 @@
 #include <sched.h>
 #include <poll.h>
 #include <sys/prctl.h>
-#include <sys/resource.h>
 #include <sys/stat.h>
 #include <dirent.h>
 #include <alloca.h>
@@ -144,6 +143,21 @@ static void pcm_restart_after_pause(snd_pcm_t *pcm) {
 	fprintf(stderr, "audio[%ld]: restarting after pause (state %d, prepare %s)\n", log_ms(), (int)st,
 			err < 0 ? snd_strerror(err) : "ok");
 }
+
+// A sink's reported queue can be wrong (or larger than everything written so
+// far when a track has just started). Never rewind a pause by more than the
+// output buffer can plausibly hold, and never seek a paused track back to
+// frame zero after it was audibly playing: both showed up as "pausing starts
+// the song over".
+#define PAUSE_REWIND_MAX_MS 1500
+
+static int64_t pause_rewind_cap(int sample_rate, int frame_bytes) {
+	if (sample_rate <= 0 || frame_bytes <= 0) {
+		return 0;
+	}
+	return (int64_t)sample_rate * PAUSE_REWIND_MAX_MS / 1000 * frame_bytes;
+}
+
 
 
 // The sample encodings the WAV path reads. The device is opened at S16_LE for
@@ -1080,10 +1094,12 @@ static bool pcm_is_bluetooth(snd_pcm_t *pcm) {
 // starve the DAC. Bluetooth is different: the stock bluealsa daemon leaves its
 // A2DP encoder threads at SCHED_OTHER, and an RT playback thread that stays
 // runnable through a decode turn prevents that encoder from producing packets
-// on time on the single core. On Bluetooth, hand the real-time slot to the
-// encoder (also promoted to FIFO when the daemon supports it) and run the
-// decoder/effects thread at normal priority, sharing the core fairly with the
-// interface. The deep bluealsa buffer absorbs normal scheduling jitter.
+// on time on the single core. On Bluetooth, run the decoder/effects thread at
+// normal priority, sharing the core fairly with the encoder and interface.
+// Do not raise bluealsa itself to FIFO: it runs several threads (manager,
+// transport and codec), and making all of them real-time let the encoder or
+// manager starve the UI and playback thread on this single core. The deep
+// bluealsa buffer absorbs normal scheduling jitter.
 static bool playback_rt_priority;
 static bool playback_sched_chosen;
 static bool playback_sched_bluetooth;
@@ -1098,10 +1114,8 @@ static void playback_scheduling_update(bool bluetooth) {
 	struct sched_param sp;
 	memset(&sp, 0, sizeof(sp));
 	if (bluetooth) {
-		bluetooth_promote_encoder_threads();
 		if (pthread_setschedparam(pthread_self(), SCHED_OTHER, &sp) == 0) {
 			playback_rt_priority = false;
-			(void)setpriority(PRIO_PROCESS, 0, 0);
 			fprintf(stderr,
 					"audio[%ld]: Bluetooth output: playback thread yields real time to the encoder\n",
 					log_ms());
@@ -1111,7 +1125,6 @@ static void playback_scheduling_update(bool bluetooth) {
 					log_ms(), strerror(errno));
 		}
 	} else {
-		(void)setpriority(PRIO_PROCESS, 0, 0);
 		sp.sched_priority = 10;
 		if (pthread_setschedparam(pthread_self(), SCHED_RR, &sp) == 0) {
 			playback_rt_priority = true;
@@ -2128,9 +2141,6 @@ static snd_pcm_t *open_pcm_device_now(int channels, int sample_rate, int bits_pe
 	}
 
 	log_pcm_chain(pcm_handle);
-	if (bluetooth) {
-		bluetooth_promote_encoder_threads();
-	}
 
 	*period_size_out = period_size;
 	pcm_device_open = true;
@@ -2528,9 +2538,6 @@ static void bt_start_probe_note(snd_pcm_t *pcm, snd_pcm_sframes_t written, int r
 	if (state == SND_PCM_STATE_RUNNING) {
 		bt_start_said = true;
 		bt_start_flow_at = now + BT_START_FLOW_MS;
-		// A bluealsa encoder thread may only exist once the transport is
-		// running; try the fallback promotion again here.
-		bluetooth_promote_encoder_threads();
 		// Asked again here so the line below reads an answer from after the
 		// stream started, not one from before the PCM was even open.
 		bluetooth_request_a2dp_streams();
@@ -3756,19 +3763,28 @@ static void play_wav_file(const char *filepath) {
 				xfade_close(&xfade_next);
 				int64_t rewind_bytes = pause_stop_stream(pcm_handle, src_frame_bytes);
 				if (rewind_bytes > 0) {
-					// What was still in the buffer was never heard: wind the
-					// file back over it so resuming picks up where the sound
-					// actually stopped.
-					bytes_played -= rewind_bytes;
-					if (bytes_played < 0) {
-						bytes_played = 0;
+					int64_t cap = pause_rewind_cap(info.sample_rate, src_frame_bytes);
+					if (cap > 0 && rewind_bytes > cap) {
+						fprintf(stderr, "audio[%ld]: ignoring an implausible pause rewind (%ld bytes)\n",
+								log_ms(), (long)rewind_bytes);
+						rewind_bytes = 0;
+					} else if (rewind_bytes >= bytes_played) {
+						// Nothing has been heard yet, or the reported queue is
+						// bogus; keep the written position instead of restarting.
+						rewind_bytes = 0;
 					}
-					fseeko(f, (off_t)(info.data_offset + bytes_played), SEEK_SET);
-					read_pos = bytes_played;
-					pthread_mutex_lock(&audio_mutex);
-					progress_floor_secs = progress_current_secs; // the bar stays put
-					progress_current_secs = (double)bytes_played / bytes_per_sec;
-					pthread_mutex_unlock(&audio_mutex);
+					if (rewind_bytes > 0) {
+						// What was still in the buffer was never heard: wind the
+						// file back over it so resuming picks up where the sound
+						// actually stopped.
+						bytes_played -= rewind_bytes;
+						fseeko(f, (off_t)(info.data_offset + bytes_played), SEEK_SET);
+						read_pos = bytes_played;
+						pthread_mutex_lock(&audio_mutex);
+						progress_floor_secs = progress_current_secs; // the bar stays put
+						progress_current_secs = (double)bytes_played / bytes_per_sec;
+						pthread_mutex_unlock(&audio_mutex);
+					}
 				}
 			}
 
@@ -4580,7 +4596,10 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 
 				while (true) {
 					pthread_mutex_lock(&audio_mutex);
-					bool leave = audio_command != AUDIO_CMD_PLAY || play_request || seek_request;
+					// Paused and paused-restore seeks are valid states: keep
+					// filling toward the requested point while the pause
+					// command sits there; only STOP or a new request cancels.
+					bool leave = (audio_command == AUDIO_CMD_STOP) || play_request || seek_request;
 					pthread_mutex_unlock(&audio_mutex);
 					if (leave) {
 						break; // the top of the loop handles it
@@ -4671,16 +4690,29 @@ static void play_decoded_file(const char *filepath, decode_format_t format) {
 					// sound actually stopped instead of skipping a beat.
 					uint64_t played_frames = (uint64_t)(bytes_played / frame_bytes);
 					uint64_t rewind_frames = (uint64_t)(rewind_bytes / frame_bytes);
-					uint64_t resume_frame = played_frames > rewind_frames ? played_frames - rewind_frames : 0;
-					if (decoder_seek_to_frame(dec, resume_frame)) {
-						if (decim_factor > 1) {
-							decimate_reset(&decim);
+					int64_t cap_bytes = pause_rewind_cap(sample_rate, frame_bytes);
+					uint64_t cap_frames = cap_bytes > 0 ? (uint64_t)cap_bytes / (uint64_t)frame_bytes : 0;
+					if (cap_frames > 0 && rewind_frames > cap_frames) {
+						fprintf(stderr, "audio[%ld]: ignoring an implausible pause rewind (%llu frames)\n",
+								log_ms(), (unsigned long long)rewind_frames);
+						rewind_frames = 0;
+					} else if (played_frames > 0 && rewind_frames >= played_frames) {
+						// Never turn pause into "start the song over".
+						rewind_frames = 0;
+					}
+					if (rewind_frames > 0 || played_frames == 0) {
+						uint64_t resume_frame =
+							played_frames > rewind_frames ? played_frames - rewind_frames : 0;
+						if (decoder_seek_to_frame(dec, resume_frame)) {
+							if (decim_factor > 1) {
+								decimate_reset(&decim);
+							}
+							bytes_played = (int64_t)(resume_frame * frame_bytes);
+							pthread_mutex_lock(&audio_mutex);
+							progress_floor_secs = progress_current_secs; // the bar stays put
+							progress_current_secs = (double)bytes_played / bytes_per_sec;
+							pthread_mutex_unlock(&audio_mutex);
 						}
-						bytes_played = (int64_t)(resume_frame * frame_bytes);
-						pthread_mutex_lock(&audio_mutex);
-						progress_floor_secs = progress_current_secs; // the bar stays put
-						progress_current_secs = (double)bytes_played / bytes_per_sec;
-						pthread_mutex_unlock(&audio_mutex);
 					}
 				}
 			}

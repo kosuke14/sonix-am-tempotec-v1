@@ -2169,6 +2169,13 @@ static void lyrics_fill(void) {
 	lv_anim_delete(lyrics_view, lyrics_scroll_exec);
 	lv_obj_scroll_to_y(lyrics_view, 0, LV_ANIM_OFF);
 
+	// The words are parsed and ready even while the page is closed, but dozens
+	// of labels per track needlessly churn LVGL's heap when nobody is looking
+	// at them. Build the column when the page is actually shown.
+	if (!lyrics_pane || lv_obj_is_hidden(lyrics_pane)) {
+		return;
+	}
+
 	if (!lyrics_loaded) {
 		lyrics_note_show(NULL); // still being read
 		return;
@@ -2305,9 +2312,17 @@ static void lyrics_request(const device_state_t *state) {
 		job->duration = (int)state->progress_total_secs;
 	}
 	pthread_t thread;
-	if (pthread_create(&thread, NULL, lyrics_worker, job) == 0) {
-		pthread_detach(thread);
-	} else {
+	pthread_attr_t attr;
+	bool started = false;
+	if (pthread_attr_init(&attr) == 0) {
+		if (pthread_attr_setstacksize(&attr, 512 * 1024) == 0 &&
+			pthread_create(&thread, &attr, lyrics_worker, job) == 0) {
+			pthread_detach(thread);
+			started = true;
+		}
+		pthread_attr_destroy(&attr);
+	}
+	if (!started) {
 		free(job);
 	}
 }
@@ -2577,6 +2592,9 @@ static void lyrics_progress_apply(int32_t progress) {
 		lv_obj_move_foreground(lyrics_pane);
 	}
 	lv_obj_set_x(lyrics_pane, lyrics_pane_x + travel * (LYRICS_FULL - progress) / LYRICS_FULL);
+	if (sleeve_changed && !rest && lyrics_view && lv_obj_get_child_count(lyrics_view) == 0) {
+		lyrics_fill(); // the column was left unbuilt while the page was hidden
+	}
 	if (sleeve_changed) lyrics_look(!rest);
 }
 

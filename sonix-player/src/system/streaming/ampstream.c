@@ -70,16 +70,16 @@ __attribute__((weak)) const char *storage_sd_root(void);
 #define AMP_FILE_MAGIC "AMPSTRM1"
 #define AMP_FILE_HEADER_SIZE 56
 #define AMP_FILE_PRIME_BYTES (256 * 1024)
-// AAC and E-AC-3 slices stay in RAM (up to 2 MB): writing a 1.4 MB Atmos
-// segment to the card and mapping it back was extra SD I/O right beside
-// playback, especially costly over Bluetooth. Large ALAC slices still use the
-// card temp file so no multi-megabyte lossless scratch lives on the heap.
-#define AMP_RAM_SEGMENT_MAX (2 * 1024 * 1024)
+// Small AAC slices stay in RAM (a fraction of a megabyte); larger ALAC/EC-3
+// slices use the card temp file so no multi-megabyte scratch lives on the heap.
+// An Atmos segment is ~1.4 MB; keeping it mapped from the card instead of on
+// the 55 MB device's heap leaves room for the decoder and UI on E-AC-3.
+#define AMP_RAM_SEGMENT_MAX (768 * 1024)
 // Producer pacing: stay a few seconds ahead of playback instead of decrypting
 // the whole track at full speed. The unread tail then remains in the page
 // cache, so the Bluetooth playback thread never has to wait on an SD read,
 // and the CPU/network work is spread across the track instead of one burst.
-#define AMP_PACE_SECONDS 10.0
+#define AMP_PACE_SECONDS 7.0
 #define AMP_PACE_MIN (512L * 1024L)
 #define AMP_PACE_MAX (5L * 1024 * 1024)
 // Seek checkpoints: one entry every so many access units. Walking at most 31

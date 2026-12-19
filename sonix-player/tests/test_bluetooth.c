@@ -59,6 +59,7 @@ bool btstack_bluealsa_version(char *out, size_t size) {
 	return false;
 }
 bool btlog_enabled(void) { return false; }
+audio_status_t audio_get_status(void) { return AUDIO_STATUS_STOPPED; }
 
 // What apply_output_routing() asked the player to play on. The routing is the
 // point of the case below: a radio being parked drives the same call a

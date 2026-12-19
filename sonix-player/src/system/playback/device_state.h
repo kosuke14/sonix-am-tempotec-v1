@@ -183,6 +183,15 @@ void device_state_refresh_normalization(void);
 // Commits queue/metadata/play-count state if the playback thread just completed
 // a seamless crossfade handoff into the next track. Returns true when a handoff
 // occurred so the UI can refresh Now Playing.
+// Reopens the currently loaded track at `position` without disturbing the
+// queue. Used when the output route changes under a playing or paused track:
+// unlike audio_play(), it runs the streaming prepare callbacks first (so an
+// Apple Music amp:// path gets a fresh producer before the decoder opens it),
+// and when `paused` is true it comes up paused at the same position through
+// audio_play_paused(). A paused seek in audio.c waits for the stream to reach
+// the point rather than clamping to zero.
+void device_state_reload_current_at(double position, bool paused);
+
 bool device_state_take_crossfade_handoff(void);
 
 // Returns true exactly once after the current track finished playing on its

@@ -22,6 +22,7 @@
 #include "src/system/audio/alsa-controls.h"
 #include "src/system/audio/audio.h"
 #include "src/system/bluetooth/bluetooth.h"
+#include "src/system/playback/device_state.h"
 #include "src/system/core/config.h"
 #include "src/system/core/lang.h"
 
@@ -68,11 +69,11 @@ static void restart_playback_if_running(void) {
 	double total = 0;
 	audio_get_progress(&position, &total);
 
-	audio_play(file);
-	audio_seek(position);
-	if (status == AUDIO_STATUS_PAUSED) {
-		audio_pause();
-	}
+	// Use the queue-aware reload so streaming sources (amp:// and the other
+	// cached services) run their prepare callbacks and reopen at this exact
+	// position. Calling audio_play() directly on an amp:// path lost its
+	// producer slot and turned a pause/route change into a restart.
+	device_state_reload_current_at(position, status == AUDIO_STATUS_PAUSED);
 	player_refresh_now_playing();
 }
 

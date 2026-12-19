@@ -698,6 +698,72 @@ int main(void) {
 	assert(ampstream_metadata(stale, &md2)); // still an amp name...
 	assert(!md2.title[0]);					 // ...but no track behind it
 
+	// ---- many natural transitions with the spare slot prefetched ----
+	// This is the shape of a long stream: lease the current track, warm the
+	// next one in the spare slot, release the old lease, prepare/acquire the
+	// next. Repeating it exercises slot reuse, checkpoint cleanup and the
+	// growfile slots; a leak or stale-slot state shows up as a failed acquire.
+	load_page();
+	assert(ampstream_prepare(g_paths[0], sizeof(g_paths[0])));
+	for (int cycle = 0; cycle < 64; cycle++) {
+		const char *cur = g_paths[cycle & 1];
+		char *next = g_paths[(cycle + 1) & 1];
+		streambridge_t *lease = ampstream_acquire(cur, &duration, &bitrate);
+		assert(lease);
+		assert(amp_read_some(cur, 4096));
+		ampstream_prefetch(next);
+		ampstream_release(lease);
+		assert(ampstream_prepare(next, sizeof(g_paths[0])));
+	}
+	streambridge_t *tail = ampstream_acquire(g_paths[0], &duration, &bitrate);
+	assert(tail);
+	assert(amp_read_some(g_paths[0], 4096));
+	ampstream_release(tail);
+
+	// ---- appending and forgetting a long station queue ----
+	// Station refill appends ten tracks and later drops played head entries
+	// while paths already handed to the playlist keep naming the same ids.
+	char station_paths[12][AMP_PATH_MAX];
+	memset(station_paths, 0, sizeof(station_paths));
+	unsigned gen2 = ampstream_generation();
+	int total_added = 0;
+	for (int round = 0; round < 8; round++) {
+		ampapi_song_t batch[10];
+		memset(batch, 0, sizeof(batch));
+		for (int i = 0; i < 10; i++) {
+			snprintf(batch[i].id, sizeof(batch[i].id), "4401234567");
+			snprintf(batch[i].title, sizeof(batch[i].title), "Station %d-%d", round, i);
+			batch[i].duration_ms = 5000;
+		}
+		char batch_paths[10][AMP_PATH_MAX];
+		const char *batch_ptrs[10];
+		int batch_n = 0;
+		char batch_err[192] = "";
+		assert(ampstream_append(batch, 10, batch_paths, batch_ptrs, &batch_n, batch_err,
+								sizeof(batch_err)));
+		assert(batch_n == 10);
+		assert(ampstream_generation() == gen2);
+		for (int i = 0; i < 10; i++) {
+			song_metadata_t sm;
+			assert(ampstream_metadata(batch_ptrs[i], &sm));
+			assert(strncmp(sm.title, "Station ", 8) == 0);
+			if (total_added < 12) {
+				snprintf(station_paths[total_added], AMP_PATH_MAX, "%s", batch_ptrs[i]);
+			}
+			total_added++;
+		}
+	}
+	// Forgetting an unleased historical entry must not disturb a live one.
+	if (station_paths[0][0]) {
+		assert(ampstream_forget(station_paths[0]));
+		song_metadata_t gone;
+		assert(ampstream_metadata(station_paths[0], &gone));
+		assert(!gone.title[0]);
+		song_metadata_t still;
+		assert(ampstream_metadata(station_paths[1], &still));
+		assert(strncmp(still.title, "Station ", 8) == 0);
+	}
+
 	// ---- teardown ----
 	ampstream_reset();
 	shutdown(http_fd, SHUT_RDWR);

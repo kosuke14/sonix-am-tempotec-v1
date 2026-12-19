@@ -546,8 +546,55 @@ static void reset_xfade_plan(void);
 // or the card exported to a computer. Both stop the engine, and from the
 // outside a stop is a stop -- pressing play afterwards started the track again
 // from zero, whatever it had been paused at. See device_state_note_storage_gone().
+static void apply_track_speed(void);
+
 static char interrupted_file[512];
 static double interrupted_pos = -1.0;
+
+// The same as load_and_play_at(), but for the track that is already loaded:
+// keeps the queue (and any streaming queue generation) untouched. Used when
+// the output route changes underneath playback; prepare callbacks restart the
+// stream source, then playback resumes at the same position.
+void device_state_reload_current_at(double position, bool paused) {
+	if (!current_metadata_file[0]) {
+		return;
+	}
+	scrub_cancel();
+	reset_xfade_plan();
+	radio_clear();
+	if (position < 0) {
+		position = 0;
+	}
+
+	metadata_read(current_metadata_file, &current_metadata);
+	audiobook_track_changed(current_metadata_file);
+	apply_track_normalization(current_metadata_file, &current_metadata);
+	apply_track_speed();
+
+	char prepared_path[sizeof(current_metadata_file)];
+	snprintf(prepared_path, sizeof(prepared_path), "%s", current_metadata_file);
+	for (int i = 0; i < prepare_cb_count; i++) {
+		if (!prepare_cbs[i](current_metadata_file, sizeof(current_metadata_file))) {
+			return;
+		}
+	}
+	if (strcmp(prepared_path, current_metadata_file) != 0) {
+		metadata_read(current_metadata_file, &current_metadata);
+		audiobook_track_changed(current_metadata_file);
+		apply_track_normalization(current_metadata_file, &current_metadata);
+		apply_track_speed();
+	}
+
+	if (paused) {
+		audio_play_paused(current_metadata_file, position);
+	} else if (position > 0.0) {
+		audio_play_at(current_metadata_file, position);
+	} else {
+		audio_play(current_metadata_file);
+	}
+	interrupted_file[0] = '\0';
+	interrupted_pos = -1.0;
+}
 
 void device_state_note_storage_gone(void) {
 	interrupted_file[0] = '\0';
