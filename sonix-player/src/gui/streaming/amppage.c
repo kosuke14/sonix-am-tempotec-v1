@@ -126,7 +126,8 @@ static const char *view_kind_key(list_view_t v) {
 // overwrite a list the GUI is reading.
 typedef enum { JOB_SEARCH, JOB_ALBUM, JOB_PREVIEW, JOB_ME, JOB_LOGIN, JOB_2FA, JOB_LOGOUT,
 			   JOB_DRILL, JOB_HOME, JOB_NEW, JOB_RADIO, JOB_STATION, JOB_ARTIST_TOP,
-			   JOB_ARTIST_CATALOG, JOB_PLAY_COLLECTION, JOB_CREDITS }
+			   JOB_ARTIST_CATALOG, JOB_COLLECTION_CATALOG, JOB_PLAY_COLLECTION,
+			   JOB_CREDITS }
 	job_kind_t;
 typedef struct {
 	unsigned serial;
@@ -174,6 +175,64 @@ static int shown_count;
 static list_view_t view_kind = VIEW_SEARCH_SONGS; // what the list screen shows
 static int search_kind_idx; // the pill the search runs under, 0..3
 static char search_term[64];
+#define AMP_RECENT_SEARCH_MAX 5
+static char recent_searches[AMP_RECENT_SEARCH_MAX][64];
+
+static void recent_searches_load(void) {
+	memset(recent_searches, 0, sizeof(recent_searches));
+	for (int i = 0; i < AMP_RECENT_SEARCH_MAX; i++) {
+		char key[32];
+		snprintf(key, sizeof(key), "recent_search_%d", i);
+		const char *v = config_get("applemusic", key, "");
+		if (v && v[0]) {
+			snprintf(recent_searches[i], sizeof(recent_searches[i]), "%.63s", v);
+		}
+	}
+	snprintf(search_term, sizeof(search_term), "%s", recent_searches[0]);
+}
+
+static void recent_searches_save(void) {
+	for (int i = 0; i < AMP_RECENT_SEARCH_MAX; i++) {
+		char key[32];
+		snprintf(key, sizeof(key), "recent_search_%d", i);
+		config_set("applemusic", key, recent_searches[i]);
+	}
+	config_save();
+}
+
+static void recent_searches_add(const char *term) {
+	if (!term || !term[0]) {
+		return;
+	}
+	char wanted[64];
+	snprintf(wanted, sizeof(wanted), "%.63s", term);
+	int found = -1;
+	for (int i = 0; i < AMP_RECENT_SEARCH_MAX; i++) {
+		if (recent_searches[i][0] && strcmp(recent_searches[i], wanted) == 0) {
+			found = i;
+			break;
+		}
+	}
+	if (found < 0) {
+		for (int i = AMP_RECENT_SEARCH_MAX - 1; i > 0; i--) {
+			snprintf(recent_searches[i], sizeof(recent_searches[i]), "%s", recent_searches[i - 1]);
+		}
+	} else {
+		for (int i = found; i > 0; i--) {
+			snprintf(recent_searches[i], sizeof(recent_searches[i]), "%s", recent_searches[i - 1]);
+		}
+	}
+	snprintf(recent_searches[0], sizeof(recent_searches[0]), "%s", wanted);
+	snprintf(search_term, sizeof(search_term), "%s", wanted);
+	recent_searches_save();
+}
+
+static void recent_searches_clear(void) {
+	memset(recent_searches, 0, sizeof(recent_searches));
+	search_term[0] = '\0';
+	recent_searches_save();
+}
+
 // What job rebuilds the current list: pagination and parent restoration use it.
 static job_kind_t list_source_kind;
 static bool list_source_library;
@@ -507,6 +566,26 @@ if (job.kind == JOB_SEARCH) {
 						snprintf(result->error, sizeof(result->error), "amp_album_failed");
 					}
 				}
+			} else if (job.kind == JOB_COLLECTION_CATALOG) {
+				const char *kind = job.view == VIEW_PLAYLIST_TRACKS ? "playlists" : "albums";
+				char catalog_id[64] = "", catalog_name[256] = "";
+				int rc = ampapi_library_catalog_item(me.dev_token, me.music_user_token, kind,
+													 job.album_id, catalog_id,
+													 sizeof(catalog_id), catalog_name,
+													 sizeof(catalog_name), result->error,
+													 sizeof(result->error));
+				if (rc == 0 && catalog_id[0]) {
+					snprintf(result->song.id, sizeof(result->song.id), "%s", catalog_id);
+					snprintf(result->song.title, sizeof(result->song.title), "%s",
+							 catalog_name[0] ? catalog_name : job.term);
+					result->count = 1;
+				} else {
+					result->count = -1;
+					if (!result->error[0] || strstr(result->error, "http_404")) {
+						snprintf(result->error, sizeof(result->error),
+								 "amp_show_in_apple_music_failed");
+					}
+				}
 			} else if (job.kind == JOB_ARTIST_TOP) {
 				result->songs = calloc(AMP_PAGE, sizeof(*result->songs));
 				result->count = result->songs
@@ -678,7 +757,8 @@ static bool submit(job_t *job) {
 	busy = true;
 	if (job->kind == JOB_SEARCH || job->kind == JOB_ALBUM || job->kind == JOB_DRILL ||
 		job->kind == JOB_STATION || job->kind == JOB_ARTIST_TOP ||
-		job->kind == JOB_ARTIST_CATALOG || job->kind == JOB_PREVIEW ||
+		job->kind == JOB_ARTIST_CATALOG || job->kind == JOB_COLLECTION_CATALOG ||
+		job->kind == JOB_PREVIEW ||
 		job->kind == JOB_PLAY_COLLECTION || job->kind == JOB_CREDITS) {
 		job_owner = list_screen;
 	} else if (job->kind == JOB_HOME || job->kind == JOB_NEW || job->kind == JOB_RADIO ||
@@ -1511,7 +1591,7 @@ static void run_search(const char *term) {
 	if (!wanted[0]) {
 		return;
 	}
-	snprintf(search_term, sizeof(search_term), "%s", wanted);
+	recent_searches_add(wanted);
 	list_reset(VIEW_SEARCH_SONGS + search_kind_idx);
 	view_library_source = false;
 	list_source_kind = JOB_SEARCH;
@@ -2204,7 +2284,7 @@ bool amppage_open_artist(const char *name) {
 	list_source_library = false;
 	list_source_id[0] = '\0';
 	snprintf(list_source_term, sizeof(list_source_term), "%.127s", name);
-	snprintf(search_term, sizeof(search_term), "%.63s", name);
+	recent_searches_add(name);
 	job_t job = {.kind = JOB_SEARCH, .view = VIEW_SEARCH_ARTISTS};
 	snprintf(job.term, sizeof(job.term), "%.127s", name);
 	submit(&job);
@@ -2354,6 +2434,76 @@ static void row_credits_cb(void *user) {
 		amppage_fetch_credits(row);
 	} else {
 		amppage_show_credits(row->title, row->artist, "", "");
+	}
+}
+
+static bool amp_queue_seed_or_append(const ampapi_song_t *songs, int count, char *err,
+									 size_t err_size) {
+	int queued = 0, selected = 0;
+	char e[192] = "";
+	const char **ptrs = calloc((size_t)count, sizeof(*ptrs));
+	char (*paths)[AMP_PATH_MAX] = calloc((size_t)count, sizeof(*paths));
+	if (!ptrs || !paths) {
+		free(ptrs);
+		free(paths);
+		if (err && err_size) {
+			snprintf(err, err_size, "amp_out_of_memory");
+		}
+		return false;
+	}
+	bool ok = ampstream_append(songs, count, paths, ptrs, &queued, e, sizeof(e));
+	if (!ok && strcmp(e, "amp_no_queue") == 0) {
+		ok = ampstream_queue(songs, count, 0, paths, ptrs, &queued, &selected, e, sizeof(e));
+	}
+	bool inserted = false;
+	if (ok && queued > 0) {
+		for (int i = 0; i < queued; i++) {
+			if (ptrs[i] && playlist_insert_next(ptrs[i])) {
+				inserted = true;
+			}
+		}
+	}
+	if (inserted) {
+		device_state_queue_changed();
+	} else if (err && err_size) {
+		snprintf(err, err_size, "%s", e[0] ? e : "amp_add_failed");
+	}
+	free(ptrs);
+	free(paths);
+	return inserted;
+}
+
+static void row_add_queue_cb(void *user) {
+	(void)user;
+	if (menu_index < 0 || menu_index >= shown_count) {
+		return;
+	}
+	if (!ampnative_signed_in()) {
+		toast_error("amp_not_authenticated");
+		return;
+	}
+	char error[192] = "";
+	if (amp_queue_seed_or_append(&shown[menu_index], 1, error, sizeof(error))) {
+		toast_success("added_to_the_queue");
+	} else {
+		toast_error(error[0] ? error : "amp_add_failed");
+	}
+}
+
+static void list_queue_all_action(void *user) {
+	(void)user;
+	if (!view_is_track_list(view_kind) || shown_count <= 0) {
+		return;
+	}
+	if (!ampnative_signed_in()) {
+		toast_error("amp_not_authenticated");
+		return;
+	}
+	char error[192] = "";
+	if (amp_queue_seed_or_append(shown, shown_count, error, sizeof(error))) {
+		toast_success("added_to_the_queue");
+	} else {
+		toast_error(error[0] ? error : "amp_add_failed");
 	}
 }
 
@@ -2551,6 +2701,50 @@ static void row_show_in_apple_music_cb(void *user) {
 	show_artist_in_apple_music_start(shown[menu_index].id, shown[menu_index].title);
 }
 
+static void show_collection_in_apple_music_start(list_view_t target, const char *library_id,
+												 const char *name) {
+	if (busy || switcher_back_drag_active()) {
+		return;
+	}
+	if (!ampnative_signed_in()) {
+		toast_error("amp_not_authenticated");
+		return;
+	}
+	if (!library_id || !library_id[0]) {
+		toast_error("amp_show_in_apple_music_failed");
+		return;
+	}
+	job_t job = {.kind = JOB_COLLECTION_CATALOG, .view = (int)target};
+	snprintf(job.album_id, sizeof(job.album_id), "%s", library_id);
+	snprintf(job.term, sizeof(job.term), "%s", name ? name : "");
+	submit(&job);
+}
+
+static void collection_show_in_apple_music_cb(void *user) {
+	(void)user;
+	if (!view_library_source || !list_source_id[0] ||
+		(view_kind != VIEW_ALBUM_TRACKS && view_kind != VIEW_PLAYLIST_TRACKS)) {
+		return;
+	}
+	show_collection_in_apple_music_start(view_kind, list_source_id,
+										 list_source_term[0] ? list_source_term
+															 : lv_label_get_text(list_title));
+}
+
+static void row_show_collection_in_apple_music_cb(void *user) {
+	(void)user;
+	if (menu_index < 0 || menu_index >= shown_count) {
+		return;
+	}
+	if (view_kind == VIEW_LIBRARY_ALBUMS) {
+		show_collection_in_apple_music_start(VIEW_ALBUM_TRACKS, shown[menu_index].id,
+											 shown[menu_index].title);
+	} else if (view_kind == VIEW_LIBRARY_PLAYLISTS) {
+		show_collection_in_apple_music_start(VIEW_PLAYLIST_TRACKS, shown[menu_index].id,
+											 shown[menu_index].title);
+	}
+}
+
 static void list_more_cb(lv_event_t *e) {
 	lv_obj_t *anchor = lv_event_get_current_target(e);
 	popover_item_t items[12] = {0};
@@ -2562,14 +2756,21 @@ static void list_more_cb(lv_event_t *e) {
 	bool artist_rows = view_kind == VIEW_SEARCH_ARTISTS || view_kind == VIEW_LIBRARY_ARTISTS;
 	bool library_artist_page = view_kind == VIEW_ARTIST_ALBUMS && view_library_source &&
 							   list_source_id[0];
+	bool library_collection_page = view_library_source && list_source_id[0] &&
+								   (view_kind == VIEW_ALBUM_TRACKS ||
+									view_kind == VIEW_PLAYLIST_TRACKS);
 	if (!selecting && library_artist_page) {
 		items[n++] = (popover_item_t){"amp_show_in_apple_music",
 									  artist_show_in_apple_music_cb, NULL, false, false};
+	} else if (!selecting && library_collection_page) {
+		items[n++] = (popover_item_t){"amp_show_in_apple_music",
+									  collection_show_in_apple_music_cb, NULL, false, false};
 	}
 	if (!selecting) {
 		if (tracks) {
 			items[n++] = (popover_item_t){"amp_play", list_play_all_action, NULL, false, false};
 			items[n++] = (popover_item_t){"amp_shuffle_play", list_shuffle_all_action, NULL, false, false};
+			items[n++] = (popover_item_t){"add_to_queue", list_queue_all_action, NULL, false, false};
 		}
 		if (!artist_rows && !account_lib) {
 			items[n++] = (popover_item_t){"amp_add_to_library", list_add_btn_click, NULL, false, false};
@@ -2650,7 +2851,7 @@ static bool open_album_by_name(const char *name) {
 	list_source_library = false;
 	list_source_id[0] = '\0';
 	snprintf(list_source_term, sizeof(list_source_term), "%.127s", name);
-	snprintf(search_term, sizeof(search_term), "%.63s", name);
+	recent_searches_add(name);
 	search_kind_idx = 1; // albums
 	job_t job = {.kind = JOB_SEARCH, .view = VIEW_SEARCH_ALBUMS};
 	snprintf(job.term, sizeof(job.term), "%.127s", name);
@@ -2708,9 +2909,16 @@ static void row_menu_cb(lv_event_t *e) {
 		shown[index].id[0]) {
 		items[n++] = (popover_item_t){"amp_show_in_apple_music",
 									  row_show_in_apple_music_cb, NULL, false, false};
+	} else if ((view_kind == VIEW_LIBRARY_ALBUMS || view_kind == VIEW_LIBRARY_PLAYLISTS) &&
+			   index >= 0 && index < shown_count && shown[index].id[0]) {
+		items[n++] = (popover_item_t){"amp_show_in_apple_music",
+									  row_show_collection_in_apple_music_cb, NULL, false, false};
 	}
 	if (!artist_rows && index >= 0 && index < shown_count) {
 		ampapi_song_t *row = &shown[index];
+		if (tracks) {
+			items[n++] = (popover_item_t){"add_to_queue", row_add_queue_cb, NULL, false, false};
+		}
 		if (album_rows && !artist_is_various(row->artist)) {
 			items[n++] = (popover_item_t){"amp_go_artist", row_go_artist_cb, NULL, false, false};
 		} else if (tracks) {
@@ -3516,9 +3724,23 @@ static void build_library_tab(void) {
 }
 
 static void recent_search_cb(lv_event_t *e) {
+	int idx = (int)(intptr_t)lv_event_get_user_data(e);
+	if (idx < 0 || idx >= AMP_RECENT_SEARCH_MAX || !recent_searches[idx][0]) {
+		return;
+	}
+	char term[64];
+	snprintf(term, sizeof(term), "%s", recent_searches[idx]);
+	run_search(term);
+}
+
+static void recent_search_clear_cb(lv_event_t *e) {
 	(void)e;
-	if (search_term[0]) {
-		run_search(search_term);
+	recent_searches_clear();
+	if (edit_field) {
+		lv_textarea_set_text(edit_field, "");
+	}
+	if (active_tab == AMP_TAB_SEARCH && lv_screen_active() == amp_screen) {
+		main_rebuild();
 	}
 }
 
@@ -3550,37 +3772,61 @@ static void build_search_tab(void) {
 	lv_obj_set_style_text_font(slbl, &font_ui_18, 0);
 	lv_obj_add_style(slbl, search_term[0] ? &theme_style_text : &theme_style_text_dim, 0);
 
-	if (search_term[0]) {
-		lv_obj_t *rh = lv_label_create(main_content);
+	if (search_term[0] || recent_searches[0][0]) {
+		lv_obj_t *rhead = lv_obj_create(main_content);
+		lv_obj_remove_style_all(rhead);
+		lv_obj_set_width(rhead, lv_pct(100));
+		lv_obj_set_height(rhead, LV_SIZE_CONTENT);
+		lv_obj_set_flex_flow(rhead, LV_FLEX_FLOW_ROW);
+		lv_obj_set_flex_align(rhead, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
+							  LV_FLEX_ALIGN_CENTER);
+		lv_obj_set_scrollable(rhead, false);
+		lv_obj_t *rh = lv_label_create(rhead);
 		lv_label_set_text(rh, tr("amp_recent_search"));
 		lv_obj_set_style_text_font(rh, &font_ui_14, 0);
 		lv_obj_add_style(rh, &theme_style_text_dim, 0);
-		lv_obj_set_width(rh, lv_pct(100));
-		lv_obj_t *rrow = lv_btn_create(main_content);
-		lv_obj_set_width(rrow, lv_pct(100));
-		lv_obj_set_height(rrow, bp_pick(40, 58));
-		lv_obj_add_style(rrow, &theme_style_card, 0);
-		lv_obj_add_style(rrow, &theme_style_card_pressed, LV_STATE_PRESSED);
-		lv_obj_set_style_pad_hor(rrow, 12, 0);
-		lv_obj_set_style_border_width(rrow, 0, 0);
-		lv_obj_set_style_shadow_width(rrow, 0, 0);
-		lv_obj_set_flex_flow(rrow, LV_FLEX_FLOW_ROW);
-		lv_obj_set_flex_align(rrow, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
-							  LV_FLEX_ALIGN_CENTER);
-		lv_obj_set_style_pad_column(rrow, 10, 0);
-		lv_obj_set_scrollable(rrow, false);
-		lv_obj_add_event_cb(rrow, recent_search_cb, LV_EVENT_SHORT_CLICKED, NULL);
-		lv_obj_t *ric = lv_image_create(rrow);
-		icon_box(ric, &icon_search, 18);
-		lv_obj_set_style_image_recolor(ric, theme()->accent, 0);
-		lv_obj_set_style_image_recolor_opa(ric, LV_OPA_COVER, 0);
-		lv_obj_t *rl = lv_label_create(rrow);
-		lv_label_set_text(rl, search_term);
-		lv_label_set_long_mode(rl, LV_LABEL_LONG_DOT);
-		lv_obj_set_flex_grow(rl, 1);
-		lv_obj_set_width(rl, 0);
-		lv_obj_set_style_text_font(rl, &font_ui_18, 0);
-		lv_obj_add_style(rl, &theme_style_text, 0);
+		lv_obj_set_flex_grow(rh, 1);
+		lv_obj_t *clear_btn = lv_btn_create(rhead);
+		lv_obj_set_size(clear_btn, LV_SIZE_CONTENT, bp_pick(26, 34));
+		lv_obj_set_style_bg_opa(clear_btn, LV_OPA_TRANSP, 0);
+		lv_obj_set_style_border_width(clear_btn, 0, 0);
+		lv_obj_set_style_shadow_width(clear_btn, 0, 0);
+		lv_obj_set_style_pad_hor(clear_btn, 8, 0);
+		lv_obj_set_style_pad_ver(clear_btn, 2, 0);
+		lv_obj_add_event_cb(clear_btn, recent_search_clear_cb, LV_EVENT_CLICKED, NULL);
+		lv_obj_t *cl = lv_label_create(clear_btn);
+		lv_label_set_text(cl, tr("amp_clear_recent"));
+		lv_obj_set_style_text_font(cl, &font_ui_14, 0);
+		lv_obj_set_style_text_color(cl, theme()->accent, 0);
+		lv_obj_center(cl);
+		for (int ri = 0; ri < AMP_RECENT_SEARCH_MAX && recent_searches[ri][0]; ri++) {
+			lv_obj_t *rrow = lv_btn_create(main_content);
+			lv_obj_set_width(rrow, lv_pct(100));
+			lv_obj_set_height(rrow, bp_pick(40, 58));
+			lv_obj_add_style(rrow, &theme_style_card, 0);
+			lv_obj_add_style(rrow, &theme_style_card_pressed, LV_STATE_PRESSED);
+			lv_obj_set_style_pad_hor(rrow, 12, 0);
+			lv_obj_set_style_border_width(rrow, 0, 0);
+			lv_obj_set_style_shadow_width(rrow, 0, 0);
+			lv_obj_set_flex_flow(rrow, LV_FLEX_FLOW_ROW);
+			lv_obj_set_flex_align(rrow, LV_FLEX_ALIGN_START, LV_FLEX_ALIGN_CENTER,
+								  LV_FLEX_ALIGN_CENTER);
+			lv_obj_set_style_pad_column(rrow, 10, 0);
+			lv_obj_set_scrollable(rrow, false);
+			lv_obj_add_event_cb(rrow, recent_search_cb, LV_EVENT_SHORT_CLICKED,
+								(void *)(intptr_t)ri);
+			lv_obj_t *ric = lv_image_create(rrow);
+			icon_box(ric, &icon_search, 18);
+			lv_obj_set_style_image_recolor(ric, theme()->accent, 0);
+			lv_obj_set_style_image_recolor_opa(ric, LV_OPA_COVER, 0);
+			lv_obj_t *rl = lv_label_create(rrow);
+			lv_label_set_text(rl, recent_searches[ri]);
+			lv_label_set_long_mode(rl, LV_LABEL_LONG_DOT);
+			lv_obj_set_flex_grow(rl, 1);
+			lv_obj_set_width(rl, 0);
+			lv_obj_set_style_text_font(rl, &font_ui_18, 0);
+			lv_obj_add_style(rl, &theme_style_text, 0);
+		}
 	}
 
 	lv_obj_t *ch = lv_label_create(main_content);
@@ -3847,6 +4093,7 @@ void amppage_init(gui_config_t *cfg) {
 		config_set_int("applemusic", "atmos", 1);
 		config_save();
 	}
+	recent_searches_load();
 	creds_path_init(); // the remembered credentials have a place to live now
 	ampnative_set_root(storage_sd_root());
 	anisette_set_root(storage_sd_root());
@@ -4218,6 +4465,17 @@ static void poll_cb(lv_timer_t *timer) {
 							   result->song.title[0] ? result->song.title
 													 : list_source_term);
 				}
+			} else if (result->job.kind == JOB_COLLECTION_CATALOG) {
+				if (result->count > 0 && result->song.id[0]) {
+					const char *name = result->song.title[0] ? result->song.title
+															  : result->job.term;
+					if (result->job.view == VIEW_PLAYLIST_TRACKS) {
+						drill_open(JOB_DRILL, VIEW_PLAYLIST_TRACKS, false, result->song.id,
+								   name);
+					} else {
+						drill_open(JOB_ALBUM, VIEW_ALBUM_TRACKS, false, result->song.id, name);
+					}
+				}
 			} else if (result->job.kind == JOB_PLAY_COLLECTION) {
 				if (result->count > 0) {
 					int start = result->job.shuffle && result->count > 1
@@ -4293,7 +4551,7 @@ static void poll_cb(lv_timer_t *timer) {
 				clear_tab_caches();
 				station_playback_begin(false);
 				active_tab = AMP_TAB_HOME;
-				search_term[0] = '\0';
+				recent_searches_clear();
 				if (lv_screen_active() != amp_screen) {
 					switch_screen_return_to(amp_screen);
 				}

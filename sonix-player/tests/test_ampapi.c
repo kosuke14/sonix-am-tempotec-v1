@@ -101,6 +101,10 @@ static const char *LIBRARY_ALBUM_TRACKS_JSON =
 	"\"name\":\"Owned Track\",\"artistName\":\"Owned Artist\","
 	"\"albumName\":\"Owned Album\",\"durationInMillis\":3000}}]}";
 
+static const char *LIBRARY_ALBUM_CATALOG_JSON =
+	"{\"data\":[{\"id\":\"1648875799\",\"type\":\"albums\",\"attributes\":"
+	"{\"name\":\"Catalog Album Name\"}}]}";
+
 static const char *LIBRARY_ARTIST_CATALOG_JSON =
 	"{\"data\":[{\"id\":\"1633174846\",\"type\":\"artists\",\"attributes\":"
 	"{\"name\":\"Catalog Artist Name\"}}]}";
@@ -339,6 +343,8 @@ static void *http_serve(void *arg) {
 			body = ARTIST_ALBUMS_JSON;
 		} else if (strstr(req, "/v1/me/library/albums/lABC/tracks")) {
 			body = LIBRARY_ALBUM_TRACKS_JSON;
+		} else if (strstr(req, "/v1/me/library/albums/lABC/catalog")) {
+			body = LIBRARY_ALBUM_CATALOG_JSON;
 		} else if (strstr(req, "/v1/me/library/artists/r.lib1/catalog")) {
 			body = LIBRARY_ARTIST_CATALOG_JSON;
 		} else if (strstr(req, "/v1/me/library/artists/lART/albums")) {
@@ -729,6 +735,14 @@ int main(void) {
 	CHECK(strstr(req, "GET /v1/me/library/artists/r.lib1/catalog") != NULL);
 	CHECK(ampapi_library_artist_catalog(dev, user, "bad/id", cat_id, sizeof(cat_id), cat_name,
 									   sizeof(cat_name), error, sizeof(error)) == -1);
+	CHECK(ampapi_library_catalog_item(dev, user, "albums", "lABC", cat_id, sizeof(cat_id),
+									  cat_name, sizeof(cat_name), error, sizeof(error)) == 0);
+	CHECK(strcmp(cat_id, "1648875799") == 0);
+	CHECK(strcmp(cat_name, "Catalog Album Name") == 0);
+	last_req(req, sizeof(req));
+	CHECK(strstr(req, "GET /v1/me/library/albums/lABC/catalog") != NULL);
+	CHECK(ampapi_library_catalog_item(dev, user, "songs", "lABC", cat_id, sizeof(cat_id),
+									  cat_name, sizeof(cat_name), error, sizeof(error)) == -1);
 
 	// --- credits and enhancedHls-first playback ----------------------------
 	char composer[128] = "";

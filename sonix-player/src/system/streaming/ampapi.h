@@ -162,6 +162,13 @@ int ampapi_library_artist_catalog(const char *dev_token, const char *music_user_
 								  const char *library_id, char *catalog_id,
 								  size_t catalog_id_size, char *catalog_name,
 								  size_t catalog_name_size, char *error, size_t error_size);
+// Same resolution for a library album or playlist: kind is "albums" or
+// "playlists" (or "artists"). User-created playlists may have no catalog
+// counterpart and answer HTTP 404.
+int ampapi_library_catalog_item(const char *dev_token, const char *music_user_token,
+								const char *kind, const char *library_id, char *catalog_id,
+								size_t catalog_id_size, char *catalog_name,
+								size_t catalog_name_size, char *error, size_t error_size);
 
 // "Show credits": catalog metadata for one song, including composer and
 // release/album information when Apple supplies it. `out` is the same song

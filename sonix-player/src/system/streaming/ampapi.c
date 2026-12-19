@@ -1337,10 +1337,10 @@ int ampapi_song_status(const char *dev_token, const char *music_user_token,
 	return 0;
 }
 
-int ampapi_library_artist_catalog(const char *dev_token, const char *music_user_token,
-								  const char *library_id, char *catalog_id,
-								  size_t catalog_id_size, char *catalog_name,
-								  size_t catalog_name_size, char *error, size_t error_size) {
+int ampapi_library_catalog_item(const char *dev_token, const char *music_user_token,
+								const char *kind, const char *library_id, char *catalog_id,
+								size_t catalog_id_size, char *catalog_name,
+								size_t catalog_name_size, char *error, size_t error_size) {
 	if (error && error_size) {
 		error[0] = '\0';
 	}
@@ -1350,15 +1350,22 @@ int ampapi_library_artist_catalog(const char *dev_token, const char *music_user_
 	if (catalog_name && catalog_name_size) {
 		catalog_name[0] = '\0';
 	}
+	const char *section = kind;
+	if (kind && strcmp(kind, "album") == 0) section = "albums";
+	if (kind && strcmp(kind, "playlist") == 0) section = "playlists";
+	if (kind && strcmp(kind, "artist") == 0) section = "artists";
 	if (!dev_token || !dev_token[0] || !music_user_token || !music_user_token[0] ||
-		!library_id || !safe_id(library_id) || !catalog_id || catalog_id_size == 0) {
+		!library_id || !safe_id(library_id) || !catalog_id || catalog_id_size == 0 || !section ||
+		(strcmp(section, "albums") != 0 && strcmp(section, "playlists") != 0 &&
+		 strcmp(section, "artists") != 0)) {
 		snprintf(error, error_size, "ampapi_bad_args");
 		return -1;
 	}
 	char headers[2812];
 	auth_headers(dev_token, music_user_token, headers, sizeof(headers));
 	char url[768];
-	snprintf(url, sizeof(url), "%s/v1/me/library/artists/%.100s/catalog", api_base, library_id);
+	snprintf(url, sizeof(url), "%s/v1/me/library/%s/%.100s/catalog", api_base, section,
+			 library_id);
 	char *body = NULL;
 	size_t len = 0;
 	int status = 0;
@@ -1398,11 +1405,20 @@ int ampapi_library_artist_catalog(const char *dev_token, const char *music_user_
 	free(body);
 	if (!ok) {
 		if (error && error_size) {
-			snprintf(error, error_size, "amp_album_failed");
+			snprintf(error, error_size, "ampapi_http_404");
 		}
 		return -2;
 	}
 	return 0;
+}
+
+int ampapi_library_artist_catalog(const char *dev_token, const char *music_user_token,
+								  const char *library_id, char *catalog_id,
+								  size_t catalog_id_size, char *catalog_name,
+								  size_t catalog_name_size, char *error, size_t error_size) {
+	return ampapi_library_catalog_item(dev_token, music_user_token, "artists", library_id,
+									   catalog_id, catalog_id_size, catalog_name,
+									   catalog_name_size, error, error_size);
 }
 
 // ---------------------------------------------------------------------------

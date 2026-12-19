@@ -173,6 +173,7 @@ void streamturn_abandon_all(void) {}
 void device_state_add_prepare_cb(bool (*prepare)(char *path, size_t path_size)) { (void)prepare; }
 void device_state_queue_changed(void) {}
 int playlist_count(void) { return 0; }
+bool playlist_insert_next(const char *path) { (void)path; return true; }
 int playlist_current_index(void) { return -1; }
 bool playlist_insert_at(const char *path, int slot) { (void)path; (void)slot; return true; }
 bool playlist_path_at(int index, char *out, size_t size) { (void)index; (void)out; (void)size; return false; }
@@ -389,6 +390,18 @@ int ampapi_library_artist_catalog(const char *dev_token, const char *music_user_
 	if (catalog_id && catalog_id_size) { snprintf(catalog_id, catalog_id_size, "%s", "999"); }
 	if (catalog_name && catalog_name_size) {
 		snprintf(catalog_name, catalog_name_size, "%s", "Full Artist");
+	}
+	return 0;
+}
+int ampapi_library_catalog_item(const char *dev_token, const char *music_user_token,
+								const char *kind, const char *library_id, char *catalog_id,
+								size_t catalog_id_size, char *catalog_name,
+								size_t catalog_name_size, char *error, size_t error_size) {
+	(void)dev_token; (void)music_user_token; (void)kind; (void)library_id;
+	if (error && error_size) { error[0] = '\0'; }
+	if (catalog_id && catalog_id_size) { snprintf(catalog_id, catalog_id_size, "%s", "777"); }
+	if (catalog_name && catalog_name_size) {
+		snprintf(catalog_name, catalog_name_size, "%s", "Catalog Album");
 	}
 	return 0;
 }
@@ -953,6 +966,19 @@ static void test_search_pills_menus_and_artist_pages(void) {
 	lv_obj_t *refield = current_textarea();
 	assert(refield);
 	assert(strcmp(lv_textarea_get_text(refield), "Test Artist") == 0);
+	assert(strcmp(config_get("applemusic", "recent_search_0", ""), "Test Artist") == 0);
+	assert(strcmp(config_get("applemusic", "recent_search_1", ""), "Yorushika") == 0);
+
+	// The recent-search list can be cleared from its header.
+	load_main_again();
+	search_tab = button_with_label(lv_screen_active(), tr("amp_tab_search"));
+	assert(search_tab);
+	press(search_tab);
+	lv_obj_t *clear = button_with_label(lv_screen_active(), tr("amp_clear_recent"));
+	assert(clear);
+	press(clear);
+	assert(strcmp(config_get("applemusic", "recent_search_0", "x"), "") == 0);
+	assert(find_label_with_text(lv_screen_active(), tr("amp_search_hint")));
 	printf("PASS search category pills/recent, row Go-to-artist/album, artist Top Songs/album tracks, query persistence\n");
 }
 
@@ -1010,6 +1036,28 @@ static void test_library_artist_show_in_apple_music(void) {
 	printf("PASS library artist three-dot opens the full catalog artist page\n");
 }
 
+static void test_library_album_show_in_apple_music(void) {
+	test_signed_in = true;
+	load_main_again();
+	lv_obj_t *lib_tab = button_with_label(lv_screen_active(), tr("amp_tab_library"));
+	assert(lib_tab);
+	press(lib_tab);
+	lv_obj_t *albums_kind = button_with_label(lv_screen_active(), tr("amp_kind_albums"));
+	assert(albums_kind);
+	press(albums_kind);
+	assert(wait_for_text("Library Song"));
+	lv_obj_t *row = button_with_label(lv_screen_active(), "Library Song");
+	assert(row);
+	lv_obj_t *menu = button_with_icon(row, &icon_ellipsis_vertical);
+	assert(menu);
+	press(menu);
+	lv_obj_t *show = button_with_label(lv_layer_top(), tr("amp_show_in_apple_music"));
+	assert(show);
+	press(show);
+	assert(wait_for_text("Track Row"));
+	printf("PASS library album three-dot opens the catalog album page\n");
+}
+
 int main(int argc, char **argv) {
 	assert(argc == 2);
 	char card[] = "/tmp/sonix-ampui-XXXXXX";
@@ -1036,6 +1084,7 @@ int main(int argc, char **argv) {
 	test_signed_in_tabs();
 	test_search_pills_menus_and_artist_pages();
 	test_library_artist_show_in_apple_music();
+	test_library_album_show_in_apple_music();
 
 	printf("ampui tests passed\n");
 	return 0;
